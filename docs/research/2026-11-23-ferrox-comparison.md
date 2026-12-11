@@ -1,6 +1,6 @@
 # Ferrox vs leas: implemented protocols, functional gaps, memory efficiency
 
-Read of [`thirdparty/ferrox`](../../thirdparty/ferrox) (clone of `github.com/ferroxdev/ferrox`, `main`, 2026-11-23) against this tree. It is a core-and-server rewrite; leas is a native-only client with a persistent profile store and a TUI. The shared surface is the client-side protocol engine, and that is where parity and the gaps below are judged. Server-role claims are recorded only where they explain a capability difference.
+Read of `thirdparty/ferrox` (clone of `github.com/ferroxdev/ferrox`, `main`, 2026-11-23) against this tree. It is a core-and-server rewrite; leas is a native-only client with a persistent profile store and a TUI. The shared surface is the client-side protocol engine, and that is where parity and the gaps below are judged. Server-role claims are recorded only where they explain a capability difference.
 
 Not authoritative. Every claim names the file or page it was read from; nothing here was benchmarked on this machine.
 

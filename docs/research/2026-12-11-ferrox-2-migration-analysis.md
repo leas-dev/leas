@@ -1,8 +1,8 @@
 # ferrox-2: what the repo contains, and what leas can learn or borrow
 
-Full read of [`thirdparty/ferrox-2`](../../thirdparty/ferrox-2) (shallow clone,
+Full read of `thirdparty/ferrox-2` (shallow clone,
 `github.com/ferroxdev/ferrox-2`, `main@3133ebb`, 2026-12-10) against the previous
-pin [`thirdparty/ferrox`](../../thirdparty/ferrox) (`main@0ec73b1`, 2026-11-23)
+pin `thirdparty/ferrox` (`main@0ec73b1`, 2026-11-23)
 and against current leas code. Supersedes the migration-only draft of this file;
 the earlier [`2026-11-23-ferrox-comparison.md`](2026-11-23-ferrox-comparison.md)
 still holds for the pre-migration tree.

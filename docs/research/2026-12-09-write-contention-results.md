@@ -1,6 +1,6 @@
 # 2026-12-09 — Write-contention fixes: implementation results
 
-Plan: [`../aegis/plans/2026-12-09-write-contention-fixes.md`](../aegis/plans/2026-12-09-write-contention-fixes.md).
+Plan: `../aegis/plans/2026-12-09-write-contention-fixes.md` (offline archive).
 Evidence base: [`2026-12-09-write-contention-triage.md`](2026-12-09-write-contention-triage.md).
 
 Status: **T2, T3, T4, T5, T6, T8 implemented, tested, and measured in a debug

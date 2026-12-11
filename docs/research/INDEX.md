@@ -2,6 +2,10 @@
 
 Ad-hoc studies and evidence that informed decisions. Not authoritative.
 
+References below to `docs/aegis/plans/`, `docs/aegis/specs/`, or
+`thirdparty/` clones point to material outside this repository (offline
+archive or local clones). They are historical pointers, not links.
+
 | File | Contents |
 | --- | --- |
 | `amiabot-roster-report.md` | The TLS profile roster tested against Cloudflare's bot detector |
