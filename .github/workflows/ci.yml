@@ -1,44 +1,186 @@
 name: ci
 
+# Properties this file exists to guarantee:
+#
+#   1. Linux builds run inside an `ubuntu:22.04` container on a current
+#      runner, so the glibc 2.35 floor is a property of the container image,
+#      not of a runner label GitHub can retire.
+#   2. Toolchain is pinned (`rust-toolchain.toml` = 1.100.1). Bumps are
+#      deliberate commits (toolchain + lock + gates); there is no floating
+#      stable and no drift job. MSRV (workspace `rust-version`) is proven
+#      by its own job via `mbx +<msrv>`.
+#   3. mbx everywhere a build is expected: every build job installs mbx and
+#      runs `mbx setup` (plain cargo then routes through mbx) before any
+#      cargo invocation; steps that bypass `just` call `mbx <cargo-cmd>`
+#      explicitly. Never `mbx cargo …` — mbx forwards the subcommand.
+#   4. Mold on Linux only, via install-action `tool: mold` (rui314 prebuilt)
+#      enabled CI-only through RUSTFLAGS. Never committed to
+#      `.cargo/config.toml` (clean machines without mold must not break).
+#      Prior measurement put mold at/below noise (linking is not the
+#      bottleneck); keep or drop based on runner timings, not folklore.
+#   5. No job enables `just fast` (`-Ctarget-cpu=native` must never enter a
+#      distributed artifact).
+#
+# Caching: Swatinem/rust-cache caches registry + target (never workspace
+# crates), keyed by rustc version and lock/toolchain/config hashes, after
+# the toolchain exists. The Windows job additionally caches `~/.rustup`
+# keyed on the toolchain file hash. The ubuntu:22.04 container job does not
+# cache its toolchain (measured: restore ~250 MB costs what install does,
+# and a host-seeded toolchain cache risks glibc mismatch). The deps job has
+# no toolchain cache either (measured slower with one).
+#
+# Thirdparty freshness and the tree scan run on the Ubuntu deps job only
+# (python3/git assumptions; a clean clone has no `thirdparty/` clones, so
+# the full drift report is local-only by design).
+
 on:
   push:
-    branches: [master]
   pull_request:
+  workflow_dispatch:
 
-permissions:
-  contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, windows-2022]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+  code-linux:
+    name: code (linux, glibc 2.35 floor)
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:22.04
+      # A container inherits the runner's resolver when it is created; when that
+      # proxy is unhealthy the image cannot even install its own prerequisites
+      # (2026-11-11: every `apt-get update` in the job failed with `Could not
+      # resolve 'archive.ubuntu.com'` while the host-side action downloads
+      # worked). Pin public resolvers so the job does not depend on the host's.
+      options: --dns 1.1.1.1 --dns 8.8.8.8
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
+      - name: Prerequisites (C toolchain for ring, zstd-sys, libsqlite3-sys; cmake for mimalloc-sys)
+        run: |
+          # Mirror/DNS blips are infrastructure, not this repository: retry the
+          # whole step a few times before letting the job go red.
+          ok=0
+          for attempt in 1 2 3; do
+            if apt-get -o Acquire::Retries=3 update && \
+               apt-get install -y --no-install-recommends \
+                 build-essential ca-certificates cmake curl git pkg-config; then
+              ok=1
+              break
+            fi
+            echo "apt attempt ${attempt} failed; retrying in 10s" >&2
+            sleep 10
+          done
+          [ "$ok" = 1 ]
       - uses: actions/checkout@v7
+      - name: Toolchain + task runners (prebuilt, verified)
+        uses: taiki-e/install-action@v2
         with:
-          persist-credentials: false
+          tool: rust+rustfmt+clippy,just,cargo-nextest,mold
       - uses: jdx/mr-boxington-action@v1
-      - uses: taiki-e/install-action@v2
+      - name: mbx setup (shim cargo through mbx)
+        run: mbx setup
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
         with:
-          tool: nextest
-      - run: mbx nextest run --workspace --locked --no-tests pass
+          cache-on-failure: "true"
+      - name: Gate — fmt, clippy, tests
+        run: just quality-gate-ci code
 
-  audit:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 10
+      # The `code` gate never produces `target/release/leas`, so the floor this
+      # container exists to hold would otherwise be an unverified claim. Assert
+      # it against a real optimized binary.
+      - name: Release binary stays runnable on the 2.35 floor
+        run: |
+          mbx build --release -p leas
+          max="$(objdump -T target/release/leas | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+          echo "highest required symbol: ${max:-none}"
+          test "$(printf '%s\n' GLIBC_2.35 "$max" | sort -V | tail -1)" = "GLIBC_2.35"
+
+  code-windows:
+    name: code (windows-2022, x86_64-pc-windows-msvc)
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
+      - name: Cache the rustup toolchain (Windows pays the same download)
+        uses: actions/cache@v6
         with:
-          persist-credentials: false
-      - uses: taiki-e/install-action@v2
+          path: ~/.rustup
+          key: rustup-windows2022-${{ hashFiles('rust-toolchain.toml') }}
+      # Pinned toolchain: `rust-toolchain.toml` names an exact release, so
+      # the cache key above cannot restore a different compiler.
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - name: nasm (ring assembles its perlasm with it on Windows)
+        run: |
+          choco install -y nasm
+          echo "/c/Program Files/NASM" >> "$GITHUB_PATH"
+      - name: unzip (install-action extracts prebuilt .zip tools with it)
+        run: choco install -y unzip
+      - name: Task runners (prebuilt, verified)
+        uses: taiki-e/install-action@v2
         with:
-          tool: cargo-audit,cargo-shear
-      - run: cargo audit
-      - run: cargo shear
+          tool: just,cargo-nextest
+      - uses: jdx/mr-boxington-action@v1
+      - name: mbx setup (shim cargo through mbx)
+        run: mbx setup
+      - name: Toolchain components (the runner ships rustup already)
+        run: rustup component add rustfmt clippy
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: "true"
+      - name: Gate — fmt, clippy, tests
+        run: just quality-gate-ci code
+
+  deps:
+    name: deps (single-homed on linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mr-boxington-action@v1
+      - name: mbx setup (shim cargo through mbx)
+        run: mbx setup
+      # No toolchain cache here, on measurement: run #4 did this job in 0:36
+      # without one and run #5 took 1:16 with a restore, i.e. fetching and
+      # unpacking ~250 MB costs more than the install the runner has already
+      # done. It also removes the only way a host job (glibc 2.39) could seed a
+      # toolchain cache that the 2.35 container job then restores.
+      - name: Gate tools (prebuilt where listed, cargo-binstall otherwise)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: |
+            just
+            cargo-deny
+            cargo-shear
+            cargo-audit
+            cargo-hakari
+            cargo-outdated
+      - name: "Cache the cargo registry only (nothing is built in this job)"
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: "false"
+      - name: Gate — hakari, deny, shear, outdated, audit
+        run: just quality-gate-ci deps
+      - name: Thirdparty INDEX freshness (manifest -> INDEX only)
+        run: |
+          python3 refresh.py --index
+          git diff --exit-code -- thirdparty/INDEX.md
+      - name: Tree scan (Tier C generic; Tier S if LEAS_SCAN_PATTERNS secret set)
+        env:
+          LEAS_SCAN_PATTERNS: ${{ secrets.LEAS_SCAN_PATTERNS }}
+        run: bash scripts/check-tree.sh
+
+  msrv:
+    name: msrv (rust-version)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mr-boxington-action@v1
+      - name: Install MSRV toolchain
+        run: rustup toolchain install 1.100.0
+      - name: Build at MSRV via mbx
+        run: mbx +1.100.0 build --workspace --exclude leas-oracles --locked
