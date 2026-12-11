@@ -1,0 +1,14 @@
+# TUI scenario index
+
+- [narrow-80x24](2026-10-14-132534-scenario-narrow-80x24.md) — leas at 80x24 (table columns, status-bar hints) and at 80x19, where the <20-row layout switches to the compact one-line actions bar instead of the 8-row panel
+- [profiles-import-and-table](2026-10-14-132534-scenario-profiles-import-and-table.md) — leas Profiles tab from the empty state through a clipboard batch import (8 share URLs → 7 endpoints) to the populated table and an expanded multi-variant endpoint
+- [profiles-menus-states](2026-10-14-132534-scenario-profiles-menus-states.md) — leas Profiles tab overlays and modal states — help, speed-test menu, export scope, delete confirmation, and the prefix-search filter including its filtered-empty state
+- [settings-forms](2026-10-14-132534-scenario-settings-forms.md) — leas Settings tab — the 20-node section tree, opening a section into the right pane, field focus and the cursor, and what q does inside a settings form
+- [tiny-80x14](2026-10-14-132534-scenario-tiny-80x14.md) — leas at 80x14 — the compact one-line actions bar the <20-row layout selects, a table viewport that clips one endpoint, and F1's overlay that replaces the content area
+- [colour-focus-audit](2026-10-14-144700-scenario-colour-focus-audit.md) — leas colour and focus audit with get_cell_style/screenshot, the Dracula palette as actually emitted (tabs, selection, failure marker, chrome), the hardcoded popup/status colours that ignore the theme, and the same cells under a light theme
+- [live-resize](2026-10-14-144700-scenario-live-resize.md) — leas driven through live resizes with the resize tool, 120x40 to 80x24 to 80x19 (the overlay branch a fresh small launch never reaches) back to 120x40, checking the layout and any residue
+- [settings-xrat-parity](2026-10-16-093000-scenario-settings-xrat-parity.md) — leas Settings popup, the four-band xrat-parity reskin: filter bar, Sections n/N list, Values i/n rows with provenance markers, Help box, status band, and hints in the modal border
+- [details-panel](2026-10-23-scenario-details-panel.md) — leas pane-2 Details tab, the selected server's static fact sheet plus the DB aggregate status, two columns that stack below 100 cols, and the facts column's own scroll offset
+- [tasks-pane](2026-10-23-scenario-tasks-pane.md) — leas pane-2 Tasks tab, the running task's progress bar on top, the queued tasks below, and the d/s/r keys scoped to the tab
+- [routing-rules-audit](2026-11-12-154049-scenario-routing-rules-audit.md) — The Settings Routing Rules pane at 120x40 and 80x24 — header controls, rule list columns, the add-rule form, and what narrow width clips
+- [routing-sources-verify](2026-11-12-162000-scenario-routing-sources-verify.md) — Post-implementation verification of the Routing Rules rework and the new Sources pane-1 tab (header controls, clamped rows, read-only notice, tab entry)

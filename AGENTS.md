@@ -123,5 +123,7 @@ tests, and the docs named in External References below.
 | NapsterV `.npvt` / `.npvs` exchange formats | `docs/reference/npvt.md` |
 | Glossary | `docs/reference/glossary.md` |
 | Architecture decision records | `docs/aegis/adr/` |
+| TUI manual, scenarios, and transcripts | `docs/guides/tui-manual.md`; scenarios under `docs/guides/tui/` |
+| Research audits (memory, DB, probing) | `docs/research/` |
 | Thirdparty reference index (start here for ANY agentic research/task that consults vendored refs) | `thirdparty/INDEX.md` (pins + history: root `thirdparty.toml`; after hand edits regenerate with `python3 refresh.py --index`, never `--sync` from a clean clone) |
 | Reference repos (read-only) | `thirdparty/Xray-core`, `thirdparty/sing-box`, `thirdparty/v2rayN` — see `thirdparty/INDEX.md` for the full inventory, exact tags/revisions and frozen status |

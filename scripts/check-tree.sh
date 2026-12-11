@@ -26,7 +26,7 @@ report_cred() {
     --include='*.txt' --include='*.yaml' --include='*.yml' \
     --include='*.json' --include='*.toml' --include='*.md' \
     -- '://[^[:space:]]*[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' . 2>/dev/null \
-    | grep -v -E '@(example\.com|127\.0\.0\.1|0\.0\.0\.0|10\.|192\.168\.|localhost|\[::\])' \
+    | grep -v -E '@([^/@[:space:]]*\.example\b|127\.0\.0\.1|0\.0\.0\.0|10\.|192\.168\.|localhost|\[::\])' \
     | grep -v 'Example\*\*:' \
     | head -20 || true)"
   if [ -n "$hits" ]; then
