@@ -204,7 +204,7 @@ Total: 77 (gone: 2, frozen: 0, private-host: 0, ad-hoc-research: 0, pinned-tag: 
 | `Xray-core` | git | pinned-tag | github | `v26.11.9` | `676eaf66f8f0` |
 | `yamux` | git | pinned-tag | github | `v0.1.2` | `17017e907efc` |
 | `zellij` | git | reference | github | `main@9e7be20f5c15` | `9e7be20f5c15` |
-| `ZeroNet` | git | pinned-tag | github | `v0.3.6` | `29e7a95eaaf7` |
+| `ZeroNet` | git | pinned-tag | github | `v0.4.4` | `186469844ef7` |
 
 ## Frozen / archival detail
 
