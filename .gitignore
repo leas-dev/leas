@@ -1,1 +1,17 @@
 /target
+.memelord/
+.codegraph/
+.omp/
+__pycache__/
+ralph.yml
+/thirdparty/**
+!/thirdparty/*.md
+*.zip
+*.tar.gz
+.worktrees/
+.benchmarks/
+
+# SDD scratch (per-plan workspaces, briefs, review packages)
+.superpowers/
+mem-audit/
+/target-mt

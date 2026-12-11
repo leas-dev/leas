@@ -1,0 +1,31 @@
+# cargo-audit project configuration.
+# Location is tool-fixed: .cargo/audit.toml (cargo-audit has no --config flag and ignores .config/).
+# `path`/`url` omitted: a literal `~` in a config path is NOT expanded by cargo-audit
+# (rustsec issue #585 — it creates a literal `./~` directory); the built-in defaults
+# (~/.cargo/advisory-db via home_dir, github.com/rustsec/advisory-db) are correct.
+
+[advisories]
+
+# One documented exception; every other advisory the lockfile carries must
+# stay visible.
+ignore = [
+    # chrono (RUSTSEC-2026-0543, unmaintained): the workspace's direct edge is
+    # gone, but turso_core 0.9.0-pre.8 still depends on it unconditionally.
+    # No workspace bump removes it — re-evaluate on the next turso pin.
+    "RUSTSEC-2026-0543",
+]
+informational_warnings = ["unmaintained", "unsound", "notice"]
+severity_threshold = "low"
+
+[database]
+fetch = true
+stale = false
+
+[output]
+format = "terminal"
+quiet = false
+show_tree = true
+
+[yanked]
+enabled = true
+update_index = true

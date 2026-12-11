@@ -1,0 +1,54 @@
+[package]
+name = "leas-dns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Secure DNS resolution for leas via DNSCrypt stamps (DNSCrypt/DoH/DoT/DoQ)"
+readme.workspace = true
+keywords = ["dns", "dnscrypt", "doh"]
+categories = ["network-programming"]
+rust-version.workspace = true
+
+[dependencies]
+# ============ DNS ============
+hickory-resolver = { version = "0.26.3", features = ["tls-ring", "https-ring", "quic-ring", "webpki-roots"] }
+dns-stamp-parser = "3.0.1"
+# The live pool swap: reads are one atomic load (`load_full`), writes are rare.
+# Already in the lock transitively; direct here because only this crate uses it.
+arc-swap = "1.9"
+# DNSCrypt v2 (crates/leas-dns/src/dnscrypt.rs). The AEAD is NaCl secretbox,
+# which no RustCrypto AEAD crate implements: `chacha20poly1305` follows RFC
+# 8439's Poly1305 input, DNSCrypt does not. See docs/reference/crypto-dependencies.md.
+chacha20 = { version = "0.10.2", features = ["xchacha", "zeroize"] }
+salsa20 = { version = "0.11.0", features = ["zeroize"] }
+poly1305 = { version = "0.9.1", features = ["zeroize"] }
+subtle = { version = "2.6.1", default-features = false }
+base64.workspace = true
+ring.workspace = true
+zeroize.workspace = true
+
+# ============ Async Runtime & I/O ============
+tokio = { workspace = true, features = ["sync", "fs", "io-util", "net", "time", "macros", "rt"] }
+
+# One WARN when the permitted local fallback is taken (policy lives here).
+tracing.workspace = true
+
+# ============ Networking ============
+reqwest.workspace = true
+url.workspace = true
+# ring provider install before reqwest Client::build (rustls-no-provider)
+rustls = { workspace = true, features = ["ring"] }
+
+# ============ Error Handling ============
+anyhow.workspace = true
+futures-util.workspace = true
+
+leas-hakari = { version = "0.1", path = "../leas-hakari" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -1,0 +1,120 @@
+[package]
+name = "leas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "A feature-rich terminal client for modern VPN and proxy protocols"
+readme.workspace = true
+keywords = ["vpn", "proxy", "tui", "terminal"]
+categories = ["command-line-utilities", "network-programming"]
+
+[dependencies]
+leas-core = { path = "../leas-core", version = "0.1.0" }
+leas-db = { path = "../leas-db", version = "0.1.0" }
+leas-linkstate = { path = "../leas-linkstate", version = "0.1.0" }
+leas-config = { path = "../leas-config", version = "0.1.0" }
+leas-proto = { path = "../leas-proto", version = "0.1.0" }
+leas-route = { path = "../leas-route", version = "0.1", features = ["dns"] }
+leas-geoip = { path = "../leas-geoip", version = "0.1.0" }
+leas-dns = { path = "../leas-dns", version = "0.1.0" }
+leas-host-features = { path = "../leas-host-features", version = "0.1.0" }
+leas-native = { path = "../leas-native", version = "0.1.0" }
+toasty = { workspace = true, features = ["serde"] }
+jiff.workspace = true
+
+# ============ Async Runtime & I/O ============
+tokio.workspace = true
+tokio.features = ["fs", "io-util", "rt-multi-thread", "macros", "signal", "sync"]
+dashmap.workspace = true
+
+# Process-wide allocator — owned here, not by a dependency (see `src/alloc.rs`).
+# `rustfs-mimalloc` vendors mimalloc 3.6.2 and builds it with `cc` on every
+# target, so `x86_64-pc-windows-gnu` installs without CMake (`mimalloc-safe`
+# 0.1.70 built through CMake everywhere except windows-msvc). The older
+# `mimalloc` crate's 3.3.2 is slower on the batch shape and cannot reclaim
+# abandoned thread heaps.
+mimalloc = { package = "rustfs-mimalloc", version = "0.7.4", optional = true }
+
+# Per-module memory tracing allocator (optional, `mem-trace`).
+leas-memtrace = { path = "../leas-memtrace", version = "0.1.0", optional = true }
+
+# ============ Serialization ============
+serde_json.workspace = true
+
+# ============ Networking ============
+reqwest.workspace = true
+reqwest.features = ["gzip", "socks"]
+bytes.workspace = true
+# rustls ring: process-level CryptoProvider::install_default() at startup
+# (main.rs install_tls_provider) — reqwest 0.13 rustls-no-provider requires it.
+rustls = { workspace = true, features = ["ring"] }
+
+# ============ HTML ============
+# Servo html5ever + selectors: parses the `t.me/s/<channel>` public web preview
+# for the Telegram source (`ops/telegram.rs`). Single-crate dep, so it lives
+# here rather than in `[workspace.dependencies]`.
+scraper = "0.29.0"
+
+# ============ Config & Filesystem ============
+dirs.workspace = true
+
+# ============ TUI Framework ============
+ratatui = "0.30.2"
+crossterm = "0.29.0"
+unicode-width = "0.2.3"
+ratatui-cheese = "0.7.0"
+tui-popup = "0.7.7"
+tui-scrollbar = "0.2.8"
+arboard = "3.7.0"
+
+# ============ Error Handling ============
+	anyhow.workspace = true
+
+# ============ Text / Search / Hash ============
+uuid.workspace = true
+
+# ============ Logging ============
+tracing.workspace = true
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "registry", "json"] }
+url.workspace = true
+parking_lot.workspace = true
+# Sniffer pane: inline host keys and the allocation-free snapshot row list
+# (spec 2026-11-03-sniffer-pane D13)
+compact_str.workspace = true
+smallvec.workspace = true
+# per-host rate lookup between samples
+rapidhash.workspace = true
+# Memory-diet Task 6 (B-slice gate): the ONLY new-dep allowance. `lru` is
+# already in Cargo.lock (toasty's transitive dep), so no new CRATE enters the
+# tree — direct edges only for the TUI's bounded caches. The VERSION is ours:
+# lru 0.19 coexists with the 0.18.x copy `ratatui-core` pins and the 0.16.x
+# copy `tantivy` pins; both are upstream-forced, not a choice made here.
+lru.workspace = true
+leas-hakari = { version = "0.1", path = "../leas-hakari" }
+opaline = { version = "0.4.2", default-features = false, features = ["builtin-themes", "ratatui", "gradients", "discovery", "widgets"] }
+
+[features]
+# mimalloc, the shipped allocator (see `src/alloc.rs`).
+default = ["mimalloc"]
+# Cost-lab probes (`ops::ping::flow_cost`): measurement harnesses that print
+# tables and assert nothing, so they are not tests. Off by default to keep them
+# out of the test list; run with
+# `cargo test -p leas --release --lib --features perf-lab -- --ignored --nocapture`.
+perf-lab = []
+# `System` instead of mimalloc: external profilers (heaptrack, valgrind, dhat)
+# only see per-allocation events through the system allocator.
+std-alloc = []
+# The workspace tracer becomes the process allocator: per-module live/peak
+# bytes, written to `target/mem-trace` at each job boundary. Implies
+# `std-alloc` — two `#[global_allocator]`s do not compile.
+mem-trace = ["std-alloc", "dep:leas-memtrace"]
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+base64-simd.workspace = true
+rstest.workspace = true

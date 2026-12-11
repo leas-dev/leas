@@ -1,0 +1,57 @@
+[package]
+name = "leas-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Configuration for leas — AppConfig, import/export parsers, form fields, subscription handling"
+readme.workspace = true
+keywords = ["configuration", "proxy", "vpn"]
+categories = ["config"]
+
+[dependencies]
+# ============ Serialization ============
+serde.workspace = true
+serde_json.workspace = true
+
+# ============ Error Handling ============
+thiserror.workspace = true
+
+# ============ Config & Filesystem ============
+dirs.workspace = true
+
+# ============ Time / Duration Parsing ============
+jiff.workspace = true
+
+# ============ Encoding ============
+base64-simd.workspace = true
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+hkdf = "0.13.0"
+pbkdf2 = "0.13.0"
+sha2.workspace = true
+zeroize.workspace = true
+escape8259.workspace = true
+urlencoding.workspace = true
+url.workspace = true
+
+# ============ Enum Utilities ============
+strum = { version = "0.28.0", default-features = false, features = ["derive"] }
+
+# ============ Text / Search / Hash ============
+	daachorse.workspace = true
+memchr.workspace = true
+
+# ============ Memory ============
+smallvec.workspace = true
+
+# ============ Internal ============
+leas-proto = { path = "../leas-proto", version = "0.1.0" }
+leas-hakari = { version = "0.1", path = "../leas-hakari" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "leas-linkstate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Pure link lifecycle, evidence, rank, scope and pair-gate law for leas"
+readme.workspace = true
+keywords = ["proxy", "state-machine", "ordering"]
+categories = ["network-programming"]
+
+[dependencies]
+# The only dependency by design: `no_std`, zero allocation, no workspace edge.
+bitflags = { version = "2.13.2", default-features = false }
+# Workspace feature-unification edge; no logic dependency.
+leas-hakari = { version = "0.1", path = "../leas-hakari" }
+
+[dev-dependencies]
+
+[lints]
+workspace = true
