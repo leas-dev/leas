@@ -58,6 +58,8 @@ jobs:
         run: |
           ld="$(command -v ld.mold)" && [ -n "$ld" ] \
             && echo "MBX_LINKER=path:$ld" >> "$GITHUB_ENV"
+      - name: Mark workspace safe for git (container runs as root)
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: jdx/mr-boxington-action@v1
       - name: mbx setup (shim cargo through mbx)
         run: mbx setup
