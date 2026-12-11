@@ -29,3 +29,16 @@ jobs:
         with:
           tool: nextest
       - run: mbx nextest run --workspace --locked --no-tests pass
+
+  audit:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-shear
+      - run: cargo audit
+      - run: cargo shear
