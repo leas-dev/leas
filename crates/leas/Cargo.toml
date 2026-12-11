@@ -30,12 +30,12 @@ tokio.features = ["fs", "io-util", "rt-multi-thread", "macros", "signal", "sync"
 dashmap.workspace = true
 
 # Process-wide allocator — owned here, not by a dependency (see `src/alloc.rs`).
-# `rustfs-mimalloc` vendors mimalloc 3.6.2 and builds it with `cc` on every
+# `rustfs-mimalloc` 0.8 vendors mimalloc 3.7.3 and builds it with `cc` on every
 # target, so `x86_64-pc-windows-gnu` installs without CMake (`mimalloc-safe`
 # 0.1.70 built through CMake everywhere except windows-msvc). The older
 # `mimalloc` crate's 3.3.2 is slower on the batch shape and cannot reclaim
 # abandoned thread heaps.
-mimalloc = { package = "rustfs-mimalloc", version = "0.7.4", optional = true }
+mimalloc = { workspace = true, optional = true }
 
 # Per-module memory tracing allocator (optional, `mem-trace`).
 leas-memtrace = { path = "../leas-memtrace", version = "0.1.0", optional = true }

@@ -719,27 +719,30 @@ async fn handle_connect(
                     let target = override_addr
                         .map(|a| net_to_target(&a))
                         .unwrap_or(request.target);
-                    let mut upstream =
-                        match outbound::dial(kind, &target, &config.mux_pool, &config.mux_policy)
-                            .await
-                        {
-                            Ok(stream) => stream,
-                            Err(error) => {
-                                tracing::warn!(
-                                    %tag,
-                                    ?target,
-                                    %error,
-                                    "socks5 inbound: outbound dial failed"
-                                );
-                                fail(TraceFailReason::Dial, Some(&outbound.tag));
-                                if sniffing {
-                                    return Ok(());
-                                }
-                                socks5::write_reply(&mut conn, reply_for(&error), &BIND_ZERO)
-                                    .await?;
+                    let mut upstream = match Box::pin(outbound::dial(
+                        kind,
+                        &target,
+                        &config.mux_pool,
+                        &config.mux_policy,
+                    ))
+                    .await
+                    {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            tracing::warn!(
+                                %tag,
+                                ?target,
+                                %error,
+                                "socks5 inbound: outbound dial failed"
+                            );
+                            fail(TraceFailReason::Dial, Some(&outbound.tag));
+                            if sniffing {
                                 return Ok(());
                             }
-                        };
+                            socks5::write_reply(&mut conn, reply_for(&error), &BIND_ZERO).await?;
+                            return Ok(());
+                        }
+                    };
                     if !sniffing {
                         socks5::write_reply(&mut conn, socks5::ReplyCode::Succeeded, &BIND_ZERO)
                             .await?;

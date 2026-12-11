@@ -13,6 +13,9 @@
 //! DNS (and every unimplemented stamp kind) is refused. A refused stamp never
 //! becomes a candidate.
 
+// rustls 0.23.48 deprecates `ring::default_provider` (no PQ key exchange).
+// Ring-only is deliberate here (workspace standard); see leas-core.
+#![allow(deprecated)]
 use std::collections::HashSet;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};

@@ -12,6 +12,9 @@
 //! single source of truth for the versions, asset names and checksums.
 
 #![forbid(unsafe_code)]
+// rustls 0.23.48 deprecates `ring::default_provider` (no PQ key exchange).
+// Ring-only is deliberate here (workspace standard); see leas-core.
+#![allow(deprecated)]
 
 pub mod e2e;
 pub mod oracle_adapters;

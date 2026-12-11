@@ -201,7 +201,7 @@ pub async fn run_against(
             // tls_echo recording) — then skip the probe (there is no tunnel
             // to probe). Accepting *any* connect error here would let an
             // unrelated failure (server not up, timeout) pass the case.
-            match leas_native::connect(params).await {
+            match Box::pin(leas_native::connect(params)).await {
                 Ok(_) => {
                     return Err(format!(
                         "{}: expected RealityFallback, got a connection",
@@ -315,7 +315,7 @@ pub async fn run_against(
             );
             continue;
         }
-        let mut tunnel = match leas_native::connect(params).await {
+        let mut tunnel = match Box::pin(leas_native::connect(params)).await {
             Ok(t) => t,
             Err(e) => {
                 eprintln!(

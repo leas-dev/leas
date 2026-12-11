@@ -130,7 +130,7 @@ pub(crate) async fn dial(
             if crate::mux_pool::effective_mux(&params, mux_policy) {
                 return mux_pool.open_session(&params, target, mux_policy).await;
             }
-            Ok(Box::new(crate::connect(params).await?))
+            Ok(Box::new(Box::pin(crate::connect(params)).await?))
         }
     }
 }
@@ -668,6 +668,10 @@ mod tests {
         );
     }
 
+    #[allow(
+        clippy::large_futures,
+        reason = "test helper drives the whole dial future"
+    )]
     async fn command_byte(cfg: &ProtocolConfig) -> u8 {
         use leas_proto::proto_spec::EndpointEssentials;
 
@@ -706,6 +710,7 @@ mod tests {
 
     /// A dead first answer still connects on the live one beside it, under
     /// the direct dial's single budget (issues 054/130).
+    #[allow(clippy::large_futures, reason = "test drives the whole dial future")]
     #[tokio::test]
     async fn a_dead_direct_answer_falls_through_to_the_next() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -752,6 +757,7 @@ mod tests {
     /// mismatched kind must be refused by the family's own rule and open no
     /// A `WireGuard` row is refused by its own value-bearing gate and never by
     /// `KIND_UNSUPPORTED_REASON` / `protocol::connect`'s `not_impl` arm.
+    #[allow(clippy::large_futures, reason = "test drives the whole dial future")]
     #[tokio::test]
     async fn a_wireguard_row_is_dispatched_to_the_device_pool() {
         use leas_proto::proto_spec::{ProtocolKind, WireguardConfig};
@@ -793,6 +799,7 @@ mod tests {
     }
 
     /// socket; the matching kind must get all the way to connecting.
+    #[allow(clippy::large_futures, reason = "test drives the whole dial future")]
     #[tokio::test]
     async fn the_outbound_kind_is_what_the_gate_actually_reads() {
         use leas_proto::proto_spec::SsConfig;
@@ -875,6 +882,7 @@ mod tests {
     /// message; this is about the wire — a refusal that still dialled, and only
     /// then reported itself, would leak a connection attempt (and a SNI) to a
     /// server the client has already decided it cannot serve.
+    #[allow(clippy::large_futures, reason = "test drives the whole dial future")]
     #[tokio::test]
     async fn a_refused_row_never_reaches_the_socket() {
         use crate::capability;
@@ -987,6 +995,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::large_futures, reason = "test drives the whole dial future")]
     #[tokio::test]
     async fn a_vless_mux_row_dials_the_mux_branch() {
         use crate::protocol::vless::header::{CMD_MUX, CMD_TCP};

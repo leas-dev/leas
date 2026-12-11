@@ -278,6 +278,10 @@ where
 /// `install_default` and is ignored. rustls 0.23 also auto-selects when the
 /// crate features name exactly one backend — the workspace pins ring only —
 /// but reqwest checks `get_default()` explicitly and never auto-installs.
+#[allow(
+    deprecated,
+    reason = "ring-only provider is the workspace standard (see install note above); rustls 0.23.48 deprecates it only for missing PQ key exchange, which leas-tls supplies itself"
+)]
 fn install_tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

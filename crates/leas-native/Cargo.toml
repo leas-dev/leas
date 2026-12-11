@@ -40,22 +40,22 @@ webpki-roots.workspace = true
 # (which hold the VMess cmd key and every KDF subkey) are dropped unwiped.
 aes = { workspace = true, features = ["zeroize"] }
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
-chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+chacha20poly1305.workspace = true
 # Legacy Shadowsocks `chacha20-ietf` / `xchacha20` keystreams (the AEAD crate
 # above only exposes the combined construction). `zeroize` wipes the state.
-chacha20 = { version = "0.10.2", features = ["xchacha", "zeroize"] }
+chacha20.workspace = true
 ctr = { version = "0.10.1", features = ["zeroize"] }
 hmac = { version = "0.13.0", features = ["zeroize"] }
 sha2 = { workspace = true, features = ["zeroize"] }
-crc32fast = "1.5.5"
+crc32fast = "1.5.6"
 md-5 = { workspace = true, features = ["zeroize"] }
 blake2 = { version = "0.11.0", features = ["zeroize"] }
 # Classic-AEAD subkey KDF: HKDF-SHA1(psk, salt, b"ss-subkey").
 sha1 = { version = "0.11.0", features = ["zeroize"] }
-hkdf = "0.13.0"
+hkdf.workspace = true
 # 2022-blake3 session subkey: blake3::derive_key("shadowsocks 2022 session subkey",
 # psk || salt). Promoted from dev-dependency (b3.rs cross-validation uses it too).
-blake3 = { version = "1.8.7", features = ["zeroize"] }
+blake3 = { version = "1.8.9", features = ["zeroize"] }
 # VMess chunk masking / global padding: SHAKE128 keystream (Xray
 # `ShakeSizeParser`). `shake` is the XOF half of RustCrypto's hash family and
 # is already compiled for this crate via ml-kem; `sha3` 0.12 no longer carries
@@ -99,22 +99,22 @@ smoltcp = { version = "0.14.0", default-features = false, features = [
 ] }
 
 # WebSocket transport framing (RFC 6455) over the engine stream — no TLS
-tokio-tungstenite = "0.30.0"
-futures-core = "0.3.34"
+tokio-tungstenite.workspace = true
+futures-core.workspace = true
 futures-sink = "0.3.34"
 bytes.workspace = true
 
 # gRPC transport framing (HTTP/2, RFC 7540) over the engine stream
-h2 = "0.4.20"
-http = "1.5.0"
+h2 = "0.4.21"
+http = "1.6.0"
 
 # HTTP/1.1 + HTTP/2 client framing (hyper) — minimal features, latest minor.
 # We own the stream + timeouts; hyper owns request/response/chunked/101 framing.
-hyper = { version = "1.12.0", default-features = false, features = ["client", "http1", "http2"] }
+hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "http2"] }
 # tokio↔hyper IO bridge: hyper's own rt::Read/Write traits take a different
 # buffer type than tokio's, so BoxStream goes through TokioIo (hyper-util's
 # standard adapter). TokioExecutor spawns hyper's h2 driver tasks.
-hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
 http-body = "1.1.0"
 # Channel (live request-body pipe) is feature-gated in http-body-util.
 http-body-util = { version = "0.1.5", features = ["channel"] }

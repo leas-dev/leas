@@ -56,13 +56,13 @@ tokio = { version = "1.54.1" }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 
 # ============ Serialization ============
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157" }
 
 # ============ Error Handling ============
 thiserror = { version = "2.0.21" }
-yaml-rust2 = "0.13.0"
-anyhow = "1.0.104"
+yaml-rust2 = "0.13.2"
+anyhow = "1.0.105"
 
 # ============ Networking ============
 # QUIC (RFC 9000/9001/9002) + HTTP/3 — the xhttp h3 mode (SP5). quinn
@@ -72,8 +72,8 @@ anyhow = "1.0.104"
 # quinn 0.11.x) is the maintained quinn transport for the h3 crate — the
 # h3-quinn↔quinn version pairing is the lockstep constraint here.
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 
 # reqwest 0.13 (latest minor) has no ring feature: `rustls` = aws-lc-rs only,
 # `rustls-no-provider` defers to the process default. Workspace standard is
@@ -93,7 +93,7 @@ reqwest = { version = "^0.13.5", default-features = false, features = ["rustls-n
 dirs = { version = "^7.0.0" }
 
 # ============ Text / Search / Hash ============
-uuid = { version = "1.29.2", features = ["v4"] }
+uuid = { version = "1.29.3", features = ["v4"] }
 
 # ============ Encoding ============
 # Persisted protocol configs: rmp-serde keeps struct-as-map, so added fields
@@ -105,8 +105,8 @@ urlencoding = "2.1.3"
 # option; call sites that need it lowercase the haystack with
 # `to_ascii_lowercase` (byte-length-preserving, so match ranges map 1:1).
 daachorse = "5.1.0"
-memchr = "2.8.3"
-smallvec = { version = "1.16.5", default-features = false, features = ["const_new"] }
+memchr = "2.8.4"
+smallvec = { version = "1.16.6", default-features = false, features = ["const_new"] }
 # Inline host keys / per-host accounting without an allocation for the common
 # short hostname (spec 2026-11-03-sniffer-pane D13). Already in the lock via
 # toasty's dependency graph; this promotes it to a direct edge.
@@ -119,7 +119,7 @@ hex = "0.4.3"
 rapidhash = { version = "4.5.1", features = ["std", "unsafe"] }
 
 # ============ Test ============
-rstest = "0.28.0"
+rstest = "0.29.1"
 # Benchmark harness (`harness = false` targets in native/tls/route; run via
 # `cargo criterion`, results in ./.benchmarks — see criterion.toml).
 criterion = { version = "0.8.2" }
@@ -131,7 +131,7 @@ criterion = { version = "0.8.2" }
 # aws_lc_rs (leas-core pins it default-features = false + ring/tls12 —
 # that pin is the reason aws-lc-rs stays out of the lockfile; check with
 # `cargo tree -i aws-lc-rs` after any dependency change).
-rustls = { version = "0.23.46", default-features = false }
+rustls = { version = "0.23.48", default-features = false }
 
 # ============ Crypto ============
 # Shared by leas-tls / leas-native / leas-route (ring) and
@@ -145,7 +145,7 @@ aes = "0.9.4"
 # direct dep adds no tree entry. `derive` brings the `ZeroizeOnDrop` macro.
 # Shared by leas-tls (key schedule, ML-KEM, REALITY auth) and
 # leas-native (protocol key material).
-zeroize = { version = "1.9.1", features = ["derive"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
 
 # ============ TUI ============
 
@@ -159,10 +159,10 @@ tracing = { version = "0.1.44" }
 
 # ============ Time / Duration Parsing ============
 url = "2.5.8"
-jiff = "1.0.3"
+jiff = "1.1.1"
 
 # ============ ORM (Turso backend only — no other drivers enabled) ============
-toasty = { version = "0.11", default-features = false }
+toasty = { version = "0.12", default-features = false }
 
 # ============ Shared archive/encoding/crypto edges (2+ crates) ============
 # base64: leas-proto (URL credentials) + leas-native (pinSHA256).
@@ -170,20 +170,20 @@ base64 = "0.23.1"
 # base64-simd: leas-config (fast decode) + leas (dev).
 base64-simd = "0.8.0"
 # bytes: payload buffers shared by the route engine, the native datapath and the TUI.
-bytes = "1.12.1"
+bytes = "1.12.2"
 # flate2: RFC 8879 cert decompression (leas-tls) + core binary archives.
 flate2 = "1.1.11"
 # lru: bounded caches in the TUI, geoip and the routing engine.
-lru = "0.19.0"
+lru = "0.19.2"
 # md-5 / sha2: JA3/JA4 fingerprints (tls) + VMess/VLESS wire crypto (native).
 md-5 = "0.11.0"
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 # parking_lot: infallible sync locks across the TUI, route, native and tls.
 # 0.13 here; the TUI's own crates (arboard/crossterm/opaline) still pin 0.12,
 # so the graph carries both — upstream-forced, not a choice made here.
 parking_lot = "0.13.0"
 # rcgen: rustls server doubles in the tls test suites + the native e2e harness.
-rcgen = "0.14.10"
+rcgen = "0.14.12"
 # tempfile: every crate's test scratch dirs.
 tempfile = "3.27.0"
 # tokio-rustls: the ring-only pin (see the rustls note above) lives here now.
@@ -199,4 +199,13 @@ x25519-dalek = { version = "3.0.0", default-features = false, features = ["stati
 async-trait = "0.1.92"
 # dashmap: leas (scheduler registries) + leas-db (write-behind queues).
 dashmap = "6.2.1"
+# Lifted 2026-12-11: each crossed the 2-crate threshold.
+chacha20 = { version = "0.10.2", features = ["xchacha", "zeroize"] }
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+hkdf = "0.13.0"
+subtle = { version = "2.6.1", default-features = false }
+futures-core = "0.3.34"
+tokio-tungstenite = "0.30.0"
+# Process allocator crate (binary + leas-db lab dev-dep). 0.8 vendors mimalloc 3.7.3; mi_option indices unchanged from 3.6.2.
+mimalloc = { package = "rustfs-mimalloc", version = "0.8.0" }
 

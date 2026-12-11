@@ -7,7 +7,8 @@
 //! and the single `#[global_allocator]` lives here — the one place a different
 //! allocator (a tracing allocator for a profile run, say) has to be put.
 //!
-//! Version: `rustfs-mimalloc` 0.7.4 (mimalloc 3.6.2). Its sys crate compiles
+//! Version: `rustfs-mimalloc` 0.8.0 (mimalloc 3.7.3; `mi_option_e` indices
+//! unchanged from 3.6.2 — verified against both vendored headers). Its sys crate compiles
 //! `static.c` with `cc` on every target, so `windows-gnu` builds without `CMake`;
 //! `mimalloc-safe` 0.1.70 (3.6.1) took the `CMake` path everywhere except
 //! windows-msvc and could not install there. The older `mimalloc` 0.1.52 crate
@@ -164,7 +165,7 @@ mod mimalloc_alloc {
     #[global_allocator]
     static GLOBAL: MiMalloc = MiMalloc;
 
-    // Option indices from mimalloc 3.6.2's `mi_option_e`
+    // Option indices from mimalloc 3.6.2's `mi_option_e` (unchanged in 3.7.3)
     // (`c_src/mimalloc3/include/mimalloc.h`), 0-based. The C API takes the enum as
     // an `int`; [`tests::retention_options_index_are_stable`] reads every one back
     // so a dependency bump that renumbers the enum fails a test instead of

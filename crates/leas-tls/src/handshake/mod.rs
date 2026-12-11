@@ -1530,10 +1530,9 @@ mod tests {
 
     fn server_config(cert: &rcgen::Certificate, key: &rcgen::KeyPair) -> rustls::ServerConfig {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        // Workspace feature unification compiles rustls with BOTH backends
-        // (ring via our crates, aws-lc-rs via reqwest/hickory/quinn), so
-        // rustls cannot auto-select a provider here — install ring
-        // explicitly, matching `install_tls_provider()` in the binary.
+        // Install ring explicitly, matching `install_tls_provider()` in the
+        // binary: the workspace is ring-only, but `builder()` still needs a
+        // process provider when no backend feature names exactly one.
         // Idempotent: a concurrent/earlier install returns `Err`, ignored.
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut config = rustls::ServerConfig::builder()
@@ -1618,9 +1617,19 @@ mod tests {
     /// switched key schedule, none of which the scripted tests can reach.
     #[tokio::test]
     async fn hello_retry_request_completes_against_a_rustls_server() {
-        let certified =
-            rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
-                .unwrap();
+        // Pin the key algorithm: rcgen 0.14.12 changed `KeyPair::generate()`
+        // from ECDSA P-256 to P-384, and the client hello below offers only
+        // `ecdsa_secp256r1_sha256` (0x0403) + `rsa_pss_rsae_sha256` (0x0804)
+        // — a P-384 cert needs 0x0503 and the server answered
+        // `NoSignatureSchemesInCommon`. Explicit P-256 keeps the offered
+        // scheme list the constraint under test, not rcgen's default.
+        let signing_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert_params =
+            rcgen::CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+        let certified = rcgen::CertifiedKey {
+            cert: cert_params.self_signed(&signing_key).unwrap(),
+            signing_key,
+        };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let cfg = server_config(&certified.cert, &certified.signing_key);

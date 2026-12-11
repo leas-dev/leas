@@ -21,7 +21,7 @@ zeroize.workspace = true
 # Constant-time comparison for the REALITY certificate HMAC
 # (`reality::verify`). `subtle` is the audited primitive; the previous
 # hand-rolled XOR fold is gone.
-subtle = { version = "2.6.1", default-features = false }
+subtle.workspace = true
 # REALITY's ephemeral keypair must agree TWICE (auth with the static pbk,
 # TLS with the server's ephemeral keyshare) — ring 0.17's
 # EphemeralPrivateKey is single-use and cannot be serialized, so the
@@ -55,11 +55,11 @@ hex.workspace = true
 # `zeroize` wipes the decapsulation key on drop; `default-features = false`
 # keeps ciphertexts and shared secrets inline (no heap), which the
 # allocation-free `encapsulate_into` path depends on.
-ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"] }
+ml-kem = { version = "0.3.7", default-features = false, features = ["zeroize"] }
 # REALITY's ML-DSA-65 certificate extension verification (Xray
 # `realitySettings.mldsa65Verify`, FIPS 204). Verify-only: no signing key is
 # ever constructed, so the RNG/PKCS#8 default features are off.
-ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc"] }
 # RNG trait for the adapter in `crypto::mlkem`: `RingRng` bridges ring's CSPRNG
 # into `encapsulate_with_rng`, so ML-KEM key material keeps the workspace's one
 # RNG provider instead of a second OS-RNG path.
@@ -70,8 +70,8 @@ rand_core = { version = "0.10.1", default-features = false }
 # message; the client must decompress the offered algorithms. flate2/zstd
 # are already in the workspace lockfile; brotli is new.
 flate2.workspace = true
-brotli = "9.1.1"
-zstd = "0.14.4"
+brotli = "9.1.5"
+zstd = "0.14.5"
 leas-hakari = { version = "0.1", path = "../leas-hakari" }
 [lints]
 workspace = true

@@ -26,9 +26,11 @@
 //! Where a line matches upstream it costs nothing and helps a reader diff a
 //! puzzling spot against `thirdparty/toasty`; where our needs differ, ours win.
 //!
-//! The vendored code owns all NINE required trait methods — `Driver::{url,
-//! capability, connect, generate_migration, reset_db}` and
+//! The vendored code owns all EIGHT required trait methods — `Driver::{url,
+//! capability, connect, reset_db}` and
 //! `Connection::{exec, push_schema, applied_migrations, apply_migration}`.
+//! (`Driver::generate_migration` was required until toasty 0.12 removed
+//! it from the trait; the fork's copy went with it.)
 //!
 //! The pedantic lints below are style preferences this code does not follow
 //! (builder methods returning `Self`, bool-flag structs); they are not defects.
@@ -70,7 +72,7 @@ use toasty_core::{
             IsolationLevel, Operation, RawSqlRet, Transaction, TransactionMode, TypedValue,
         },
     },
-    schema::db::{self, Migration, Table},
+    schema::db::{self, Table},
     stmt,
 };
 use toasty_sql::{self as sql};
@@ -493,17 +495,6 @@ impl Driver for Turso {
             prepared: HashMap::new(),
             prepared_order: VecDeque::new(),
         }))
-    }
-
-    fn generate_migration(&self, schema_diff: &toasty_core::schema::diff::Schema<'_>) -> Migration {
-        let statements = sql::MigrationStatement::from_diff(schema_diff, &Capability::SQLITE);
-
-        let sql_strings: Vec<String> = statements
-            .iter()
-            .map(|stmt| sql::Serializer::sqlite(stmt.schema()).serialize(stmt.statement()))
-            .collect();
-
-        Migration::new_sql_with_breakpoints(&sql_strings)
     }
 
     async fn reset_db(&self) -> Result<()> {

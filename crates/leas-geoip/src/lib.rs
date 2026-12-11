@@ -1,3 +1,6 @@
+// rustls 0.23.48 deprecates `ring::default_provider` (no PQ key exchange).
+// Ring-only is deliberate here (workspace standard); see leas-core.
+#![allow(deprecated)]
 use std::future::Future;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};

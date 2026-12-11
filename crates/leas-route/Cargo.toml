@@ -21,7 +21,7 @@ thiserror.workspace = true
 # ============ Text / Search / Hash ============
 daachorse.workspace = true
 memchr.workspace = true
-regex = "1.13.1"
+regex = "1.13.2"
 # hot-path maps and the sniffed SNI (the telemetry pattern)
 rapidhash.workspace = true
 compact_str.workspace = true

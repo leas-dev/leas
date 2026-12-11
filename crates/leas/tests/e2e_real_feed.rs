@@ -8,6 +8,10 @@ use leas_config::import_export::ValidationSettings;
 
 const FEED: &str = "https://raw.githubusercontent.com/kort0881/vpn-checker-backend/refs/heads/main/checked/RU_Best/ru_white_all_WHITE.txt";
 
+#[allow(
+    deprecated,
+    reason = "ring-only provider is the workspace standard; see leas/src/main.rs install_tls_provider"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "network + real feed"]
 async fn streaming_import_real_feed_completes() {

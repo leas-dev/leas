@@ -10,6 +10,9 @@
 //! Like `leas-geoip` and `leas-dns`, this crate downloads any file that
 //! is not present when it loads — no data is vendored into the repo.
 
+// rustls 0.23.48 deprecates `ring::default_provider` (no PQ key exchange).
+// Ring-only is deliberate here (workspace standard); see leas-core.
+#![allow(deprecated)]
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::net::Ipv4Addr;

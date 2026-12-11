@@ -7,6 +7,8 @@
 //! one TCP connection so the number includes resolution, hello build, key
 //! schedule and certificate verification.
 
+// rustls 0.23.48 deprecates `ring::default_provider` (no PQ key exchange); ring-only is deliberate (see leas-tls lib.rs).
+#![allow(deprecated)]
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

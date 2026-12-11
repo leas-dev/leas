@@ -9,6 +9,10 @@
 // that true — a future edit cannot add hand-rolled unsafe to the crypto core
 // silently (a genuine need would move the code out of this crate instead).
 #![forbid(unsafe_code)]
+// rustls 0.23.48 deprecates `ring::default_provider` (no PQ key exchange).
+// Ring-only is deliberate here (workspace standard); PQ key exchange is this
+// crate's own ml-kem engine, the provider only serves the rustls doubles.
+#![allow(deprecated)]
 
 pub mod fingerprints;
 pub mod profiles;

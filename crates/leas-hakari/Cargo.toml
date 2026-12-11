@@ -21,8 +21,6 @@ publish = false
 [dependencies]
 aes = { version = "0.9", default-features = false, features = ["zeroize"] }
 base64 = { version = "0.23" }
-bit-set = { version = "0.11", features = ["serde"] }
-bit-vec = { version = "0.10", default-features = false, features = ["serde", "std"] }
 bitflags = { version = "2", default-features = false, features = ["serde", "std"] }
 block-buffer = { version = "0.12", default-features = false, features = ["zeroize"] }
 bumpalo = { version = "3", features = ["collections"] }
@@ -31,6 +29,7 @@ byteorder = { version = "1" }
 chacha20 = { version = "0.10", features = ["rng", "xchacha", "zeroize"] }
 cipher = { version = "0.5", default-features = false, features = ["stream-wrapper", "zeroize"] }
 compact_str = { version = "0.10", features = ["serde"] }
+constant_time_eq = { version = "0.6" }
 crc32fast = { version = "1" }
 criterion = { version = "0.8", features = ["async_tokio"] }
 crossbeam-epoch = { version = "0.9" }
@@ -42,12 +41,12 @@ either = { version = "1", features = ["use_std"] }
 fastrand = { version = "2" }
 flate2 = { version = "1", features = ["zlib-rs"] }
 form_urlencoded = { version = "1" }
-futures-channel = { version = "0.3", features = ["sink"] }
+futures-channel = { version = "0.3" }
 futures-core = { version = "0.3" }
 futures-io = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
-futures-util = { version = "0.3", default-features = false, features = ["async-await-macro", "channel", "io", "sink"] }
-getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
+futures-util = { version = "0.3", default-features = false, features = ["async-await-macro", "io", "sink"] }
+getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 h2 = { version = "0.4", default-features = false, features = ["stream"] }
 hashbrown = { version = "0.17" }
 hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
@@ -65,7 +64,7 @@ lock_api = { version = "0.4", features = ["arc_lock"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
 md-5 = { version = "0.11", features = ["zeroize"] }
 memchr = { version = "2" }
-num-traits = { version = "0.2" }
+num-traits = { version = "0.2", features = ["i128"] }
 once_cell = { version = "1", features = ["critical-section"] }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
@@ -98,8 +97,8 @@ strum = { version = "0.28", default-features = false, features = ["derive", "std
 subtle = { version = "2", default-features = false, features = ["const-generics"] }
 time = { version = "0.3", default-features = false, features = ["local-offset"] }
 tinystr = { version = "0.8", default-features = false, features = ["alloc", "zerovec"] }
-toasty = { version = "0.11", default-features = false, features = ["serde"] }
-toasty-core = { version = "0.11", features = ["migration"] }
+toasty = { version = "0.12", default-features = false, features = ["serde"] }
+toasty-core = { version = "0.12", features = ["migration"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["early-data", "logging", "ring", "tls12"] }
 tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
@@ -126,13 +125,12 @@ zstd-sys = { version = "2", default-features = false, features = ["legacy", "std
 [build-dependencies]
 aes = { version = "0.9", default-features = false, features = ["zeroize"] }
 base64 = { version = "0.23" }
-bit-set = { version = "0.11", features = ["serde"] }
-bit-vec = { version = "0.10", default-features = false, features = ["serde", "std"] }
 bitflags = { version = "2", default-features = false, features = ["serde", "std"] }
 block-buffer = { version = "0.12", default-features = false, features = ["zeroize"] }
 bumpalo = { version = "3", features = ["collections"] }
 cc = { version = "1", default-features = false, features = ["parallel"] }
 cipher = { version = "0.5", default-features = false, features = ["stream-wrapper", "zeroize"] }
+constant_time_eq = { version = "0.6" }
 crc32fast = { version = "1" }
 crypto-common = { version = "0.2", default-features = false, features = ["getrandom", "zeroize"] }
 digest = { version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
@@ -141,7 +139,7 @@ fastrand = { version = "2" }
 flate2 = { version = "1", features = ["zlib-rs"] }
 form_urlencoded = { version = "1" }
 futures-core = { version = "0.3" }
-getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
+getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown = { version = "0.17" }
 hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
 http = { version = "1" }
@@ -153,6 +151,7 @@ memchr = { version = "2" }
 once_cell = { version = "1", features = ["critical-section"] }
 percent-encoding = { version = "2" }
 portable-atomic = { version = "1", features = ["std"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4" }
@@ -169,7 +168,7 @@ siphasher = { version = "1" }
 subtle = { version = "2", default-features = false, features = ["const-generics"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit", "visit-mut"] }
-toasty-core = { version = "0.11", features = ["migration"] }
+toasty-core = { version = "0.12", features = ["migration"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "test-util"] }
 tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
 toml_datetime = { version = "1", features = ["serde"] }
@@ -187,7 +186,6 @@ zstd-sys = { version = "2", default-features = false, features = ["legacy", "std
 
 [target.x86_64-unknown-linux-gnu.dependencies]
 bytemuck = { version = "1", default-features = false, features = ["extern_crate_alloc"] }
-getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 http-body-util = { version = "0.1", features = ["channel"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"] }
 ipnet = { version = "2", features = ["serde"] }
@@ -203,7 +201,6 @@ tower-http = { version = "0.6", default-features = false, features = ["decompres
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
 chacha20 = { version = "0.10", features = ["rng", "xchacha", "zeroize"] }
-getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "io_uring", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
 miniz_oxide = { version = "0.9", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
@@ -213,7 +210,6 @@ time = { version = "0.3", default-features = false, features = ["formatting", "l
 
 [target.x86_64-pc-windows-msvc.dependencies]
 bytemuck = { version = "1", default-features = false, features = ["extern_crate_alloc"] }
-getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 http-body-util = { version = "0.1", features = ["channel"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"] }
 ipnet = { version = "2", features = ["serde"] }
@@ -227,14 +223,12 @@ windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_Fil
 
 [target.x86_64-pc-windows-msvc.build-dependencies]
 chacha20 = { version = "0.10", features = ["rng", "xchacha", "zeroize"] }
-getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 simd-adler32 = { version = "0.3" }
 time = { version = "0.3", default-features = false, features = ["formatting", "local-offset", "parsing"] }
 windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_IO", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Networking_WinSock", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_Shell"] }
 
 [target.x86_64-pc-windows-gnu.dependencies]
 bytemuck = { version = "1", default-features = false, features = ["extern_crate_alloc"] }
-getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 http-body-util = { version = "0.1", features = ["channel"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"] }
 ipnet = { version = "2", features = ["serde"] }
@@ -249,7 +243,6 @@ windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_Fil
 
 [target.x86_64-pc-windows-gnu.build-dependencies]
 chacha20 = { version = "0.10", features = ["rng", "xchacha", "zeroize"] }
-getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 miniz_oxide = { version = "0.9", features = ["simd"] }
 simd-adler32 = { version = "0.3" }
 time = { version = "0.3", default-features = false, features = ["formatting", "local-offset", "parsing"] }

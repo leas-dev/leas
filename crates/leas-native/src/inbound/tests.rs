@@ -1523,6 +1523,7 @@ fn reply_code_maps_io_kinds() {
     );
 }
 
+#[allow(clippy::large_futures, reason = "test drives the whole dial future")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_dial_disables_nagle() {
     use std::any::Any;

@@ -45,7 +45,6 @@ struct Server {
     echo_port: u16,
     child: Child,
     config: std::path::PathBuf,
-    #[expect(dead_code, reason = "kept for post-mortem; Drop reaps the process")]
     log: std::path::PathBuf,
 }
 

@@ -21,7 +21,7 @@ experimental = []
 # ============ Serialization ============
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-serde_with = { version = "^3.24.0", default-features = false, features = ["macros"] }
+serde_with = { version = "^3.25.0", default-features = false, features = ["macros"] }
 
 # ============ URL & Encoding ============
 url = { workspace = true }
@@ -51,8 +51,8 @@ toasty.workspace = true
 smallvec.workspace = true
 
 # ============ Public-suffix DNS split (db-rewamp D2/D6) ============
-psl2 = "0.1.43"
-bstr = { version = "^1.13.1", default-features = false, features = ["std"] }
+psl2 = "0.1.63"
+bstr = { version = "^1.14.0", default-features = false, features = ["std"] }
 daachorse.workspace = true
 # Small inline string for URL/credential text. `compact_str` replaces the
 # unmaintained `smartstring` (RUSTSEC-2026-0249). 0.10 carries upstream's

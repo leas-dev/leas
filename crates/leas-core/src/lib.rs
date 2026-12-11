@@ -1,3 +1,7 @@
+// rustls 0.23.48 deprecates `ring::default_provider` (no PQ key exchange).
+// Ring-only is deliberate here (workspace standard); PQ for the proxy
+// datapath is leas-tls's own ml-kem, this provider only feeds reqwest/quinn.
+#![allow(deprecated)]
 pub mod grpc_client;
 pub mod http;
 pub mod log_heed;

@@ -23,7 +23,15 @@ use sha2::{Digest as _, Sha256};
 #[path = "src/pins.rs"]
 mod pins;
 
+#[allow(
+    deprecated,
+    reason = "ring-only provider is the workspace standard; see Cargo.toml note above main"
+)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // ureq is built `rustls-no-provider` (see Cargo.toml): without a process
+    // provider its first TLS config build panics. Ring is the workspace
+    // standard; the ignore covers a hypothetical second install.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     // Oracle adapters' gRPC Stats client (moved from `leas-core`): `protox`
     // parses the .proto in-process, so `protoc` is not a build prerequisite.
     let fds = protox::compile(["proto/stats.proto"], ["proto"])?;

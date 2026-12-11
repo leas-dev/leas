@@ -319,30 +319,34 @@ async fn handle_connect(
                 }
                 kind => {
                     let target = override_addr.map(|a| net_to_target(&a)).unwrap_or(target);
-                    let mut upstream =
-                        match outbound::dial(kind, &target, &config.mux_pool, &config.mux_policy)
-                            .await
-                        {
-                            Ok(stream) => stream,
-                            Err(error) => {
-                                tracing::warn!(
-                                    %tag,
-                                    ?target,
-                                    %error,
-                                    "http inbound: outbound dial failed"
-                                );
-                                trace_failure(
-                                    config,
-                                    &dest,
-                                    TraceFailReason::Dial,
-                                    Some(&outbound.tag),
-                                );
-                                if sniffing {
-                                    return Ok(());
-                                }
-                                return write_refusal(&mut conn, Refusal::BadGateway).await;
+                    let mut upstream = match Box::pin(outbound::dial(
+                        kind,
+                        &target,
+                        &config.mux_pool,
+                        &config.mux_policy,
+                    ))
+                    .await
+                    {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            tracing::warn!(
+                                %tag,
+                                ?target,
+                                %error,
+                                "http inbound: outbound dial failed"
+                            );
+                            trace_failure(
+                                config,
+                                &dest,
+                                TraceFailReason::Dial,
+                                Some(&outbound.tag),
+                            );
+                            if sniffing {
+                                return Ok(());
                             }
-                        };
+                            return write_refusal(&mut conn, Refusal::BadGateway).await;
+                        }
+                    };
                     if !sniffing {
                         write_established(&mut conn).await?;
                     }

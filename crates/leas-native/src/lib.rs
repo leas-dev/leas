@@ -30,6 +30,9 @@
 // keeps that true — a future edit cannot add hand-rolled unsafe to the
 // protocol engine silently.
 #![forbid(unsafe_code)]
+// rustls 0.23.48 deprecates `ring::default_provider` (no PQ key exchange).
+// Ring-only is deliberate here (workspace standard); see leas-core.
+#![allow(deprecated)]
 
 /// Byte-stream capability: readable, writable, `Unpin`, `Send` — the seam
 /// between layers.
