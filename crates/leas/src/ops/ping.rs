@@ -2016,7 +2016,7 @@ pub(crate) fn summary_line(shared: &BatchShared) -> String {
     // that no longer exists.
     if shared.real_phase {
         format!(
-            "batch summary: links={} plan={} ms untestable={} queue-full={} deferred={} | probes ok={} failed={} {} retired-unreachable={} groups-dropped={} groups-released={} | wall={} ms stopped={} flushes={} staged-left={}",
+            "batch summary: links={} plan={} ms untestable={} queue-full={} deferred={} | probes ok={} failed={} {} retired-unreachable={} groups-dropped={} groups-released={} | wall={} ms stopped={} flushes={} staged-left={} dropped={}",
             shared.plan_len(),
             shared.plan_ms.load(Ordering::Relaxed),
             load(&counters.untestable),
@@ -2032,10 +2032,11 @@ pub(crate) fn summary_line(shared: &BatchShared) -> String {
             shared.stop.load(Ordering::Relaxed),
             shared.writer.flush_count(),
             shared.writer.staged_len(),
+            shared.writer.dropped_count(),
         )
     } else {
         format!(
-            "batch summary: links={} plan={} ms untestable={} queue-full={} deferred={} | fast ok={} hard-fail={} soft-fail={} {} | wall={} ms stopped={} flushes={} staged-left={}",
+            "batch summary: links={} plan={} ms untestable={} queue-full={} deferred={} | fast ok={} hard-fail={} soft-fail={} {} | wall={} ms stopped={} flushes={} staged-left={} dropped={}",
             shared.plan_len(),
             shared.plan_ms.load(Ordering::Relaxed),
             load(&counters.untestable),
@@ -2049,6 +2050,7 @@ pub(crate) fn summary_line(shared: &BatchShared) -> String {
             shared.stop.load(Ordering::Relaxed),
             shared.writer.flush_count(),
             shared.writer.staged_len(),
+            shared.writer.dropped_count(),
         )
     }
 }
@@ -5656,6 +5658,7 @@ mod tests {
             "probes ok=2 failed=4 [tls=1] retired-unreachable=5",
             "stopped=false",
             "staged-left=0",
+            "dropped=0",
         ] {
             assert!(line.contains(expected), "missing {expected:?} in: {line}");
         }

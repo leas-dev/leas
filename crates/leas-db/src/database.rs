@@ -495,6 +495,9 @@ impl Database {
             if let Err(e) = db.repair_hysteria2_pins_once().await {
                 tracing::warn!(target: "leas_db", "hysteria2 pin repair: {e}");
             }
+            if let Err(e) = db.clear_name_markers_once().await {
+                tracing::warn!(target: "leas_db", "name-marker clear: {e}");
+            }
         }
         Ok(db)
     }
@@ -930,10 +933,24 @@ impl Database {
     /// Non-blocking WAL drain for the idle monitor (T6). Returns the engine's
     /// status row count; callers ignore it.
     pub async fn checkpoint_passive(&self) -> Result<()> {
-        // Serialize with writers: the idle check is advisory, the gate is the
-        // guarantee. A long transaction that started >2 s ago makes the check
-        // due; this waits for it instead of running PASSIVE beside it.
-        let _gate = self.write_gate.lock().await;
+        // Bounded gate acquisition (2026-12-12 DB optimization T5): the idle
+        // monitor calls this only when `checkpoint_due` saw the gate free,
+        // but a writer can take it in between. Waiting for it here would
+        // then hold the gate for the whole checkpoint beside that writer —
+        // and a checkpoint under load measured 73 s in the 2026-12-11
+        // export. Skip instead; the next idle tick retries. EXCEPT when
+        // the WAL is over its 128 MiB cap (`checkpoint_due` is then
+        // unconditional and autocheckpoint is off, so repeated skips
+        // would never drain — the ENOSPC mechanism of invariant 8): over
+        // cap, wait for the gate like the pre-T5 code did. The gate is
+        // still held across the checkpoint itself: dropping it needs the
+        // T5 lab's writer-concurrency proof, which was inconclusive
+        // (coarse-grained writer batches), so serialization stays.
+        let _gate = match self.write_gate.try_lock() {
+            Ok(gate) => gate,
+            Err(_) if self.wal_bytes() > 128 << 20 => self.write_gate.lock().await,
+            Err(_) => return Ok(()),
+        };
         let mut conn = self.conn().await?;
         let _ = toasty::sql::query("PRAGMA wal_checkpoint(PASSIVE)")
             .exec(&mut conn)
@@ -2415,11 +2432,15 @@ impl Database {
 
     // ── Purge / delete ───────────────────────────────────────────────────
 
-    /// Rows per keyset page of the never-observed sweep. A page is short enough
-    /// that one statement cannot hold a pool connection for minutes behind a
-    /// batch's writers (the 2026-11-20 run measured 143.7 s on the unpaged
-    /// form against a 0.36 s cold cost).
-    const SWEEP_PAGE: usize = 10_000;
+    /// Endpoints SCANNED per keyset window of the never-observed sweep. The
+    /// window bounds scanned probes per statement (2026-12-12 T2): the old
+    /// `LIMIT` counted *candidates*, so at steady state (candidates rare)
+    /// one statement still walked nearly the whole `endpoints` table —
+    /// 176 s loaded in the 2026-12-11 export against 148 ms idle. A page is
+    /// short enough that one statement cannot hold a pool connection for
+    /// minutes behind a batch's writers (the 2026-11-20 run measured
+    /// 143.7 s on the unpaged form against a 0.36 s cold cost).
+    const SWEEP_PAGE: usize = 2_000;
 
     /// One keyset page of the never-observed candidates after `after`.
     ///
@@ -2432,22 +2453,46 @@ impl Database {
     /// §3.5). Raw because toasty's `.all()` quantifier compiled to a
     /// whole-table projection (145 ms, dump-3.log); this is an indexed
     /// NOT EXISTS on `profile_stats.last_seen_at`.
-    async fn never_observed_candidates_page(
+    async fn never_observed_window(
         conn: &mut toasty::Connection,
         cutoff: i64,
         after: i64,
-        page: usize,
-    ) -> Result<Vec<EndpointId>> {
-        debug_assert!(page > 0);
+        scan: usize,
+    ) -> Result<(Vec<EndpointId>, i64, bool)> {
+        debug_assert!(scan > 0);
         let rows = toasty::sql::query(format!(
-            "SELECT e.id FROM endpoints e WHERE e.id > {after} AND NOT EXISTS \
-             (SELECT 1 FROM profile_stats p WHERE p.endpoint_id = e.id \
-             AND p.last_seen_at >= {cutoff}) \
-             ORDER BY e.id LIMIT {page}"
+            "SELECT id FROM endpoints WHERE id > {after} ORDER BY id LIMIT {scan}"
         ))
         .exec(&mut *conn)
         .await?;
-        Ok(rows
+        let window: Vec<i64> = rows
+            .iter()
+            .filter_map(|row| match row {
+                toasty_core::stmt::Value::Record(record) => record.fields.first().cloned(),
+                _ => None,
+            })
+            .filter_map(|value| match value {
+                toasty_core::stmt::Value::I64(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        let Some(tail) = window.last().copied() else {
+            return Ok((Vec::new(), after, true));
+        };
+        let exhausted = window.len() < scan;
+        let list = window
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let rows = toasty::sql::query(format!(
+            "SELECT e.id FROM endpoints e WHERE e.id IN ({list}) AND NOT EXISTS \
+             (SELECT 1 FROM profile_stats p WHERE p.endpoint_id = e.id \
+             AND p.last_seen_at >= {cutoff}) ORDER BY e.id"
+        ))
+        .exec(&mut *conn)
+        .await?;
+        let candidates = rows
             .iter()
             .filter_map(|row| match row {
                 toasty_core::stmt::Value::Record(record) => record.fields.first().cloned(),
@@ -2457,7 +2502,8 @@ impl Database {
                 toasty_core::stmt::Value::I64(id) => Some(EndpointId::new(id)),
                 _ => None,
             })
-            .collect())
+            .collect();
+        Ok((candidates, tail, exhausted))
     }
 
     /// The keyset-paged candidate scan behind the test seam; production pages
@@ -2471,17 +2517,11 @@ impl Database {
         let mut out: Vec<EndpointId> = Vec::new();
         let mut last = i64::MIN;
         loop {
-            let ids = Self::never_observed_candidates_page(conn, cutoff, last, page).await?;
-            let short = ids.len() < page;
-            // A page that parsed no id must not re-query the same key forever
-            // (this schema always returns I64; the guard turns a malformed row
-            // into a stop rather than a spin).
-            if ids.is_empty() {
-                break;
-            }
-            last = ids.last().map_or(last, |id| id.get());
+            let (ids, scanned_to, exhausted) =
+                Self::never_observed_window(conn, cutoff, last, page).await?;
+            last = scanned_to;
             out.extend(ids);
-            if short {
+            if exhausted {
                 break;
             }
         }
@@ -2522,16 +2562,23 @@ impl Database {
         let mut deleted = 0usize;
         let mut transactions = 0usize;
         loop {
-            let candidates = {
+            let (candidates, scanned_to, exhausted) = {
                 let mut conn = self.conn().await?;
-                Self::never_observed_candidates_page(&mut conn, cutoff, last, page).await?
+                Self::never_observed_window(&mut conn, cutoff, last, page).await?
             };
-            let Some(tail) = candidates.last() else {
+            // Advance by SCANNED id, not last candidate: a window with no
+            // candidates still moves the keyset, and `exhausted` (short
+            // window) is the only end condition — the old candidate-`LIMIT`
+            // form could also stop after a full candidate page mid-table and
+            // resume correctly, this form stops only at the table tail.
+            last = scanned_to;
+            if !candidates.is_empty() {
+                deleted += self.purge_candidates_page(cutoff, &candidates).await?;
+                transactions += 1;
+            }
+            if exhausted {
                 break;
-            };
-            last = tail.get();
-            deleted += self.purge_candidates_page(cutoff, &candidates).await?;
-            transactions += 1;
+            }
         }
         Ok((deleted, transactions))
     }
@@ -3185,6 +3232,10 @@ impl Database {
     }
 }
 
+#[cfg(test)]
+pub(crate) static FAIL_NAME_CLEAR_AFTER_CHUNKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
 impl Database {
     /// The endpoints whose links carry a failure marker older than `cutoff` —
     /// the error-TTL sweep's id set.
@@ -3226,6 +3277,64 @@ impl Database {
             .unwrap_or(0))
     }
 
+    /// One-time clear of the legacy `error_kind = 'name'` population
+    /// (2026-12-12 DB optimization T1).
+    ///
+    /// No current writer creates `name` rows (DNS failures book as
+    /// `fast`/`dial`/`io`), so the stored population only shrinks — but
+    /// the per-event `clear_name_markers` write stayed hot clearing an
+    /// empty set (1,951 slow UPDATE lines in the 2026-12-11 export).
+    /// This DATA step (no schema bump) clears the backlog once, stamp
+    /// `app_meta.name_markers_cleared`, and refreshes the touched ranks;
+    /// the live `clear_name_markers` keeps its semantics behind a
+    /// partial-index probe so a future `name` writer would still be
+    /// cleared correctly. Same clearing statement as the live path.
+    async fn clear_name_markers_once(&self) -> Result<()> {
+        const MARKER: &str = "name_markers_cleared";
+        const MARKER_VERSION: i64 = 1;
+        let mut conn = self.conn().await?;
+        if crate::schema::rekey::marker_value(&mut conn, MARKER).await? >= MARKER_VERSION {
+            return Ok(());
+        }
+        let rows = toasty::sql::query(
+            "SELECT DISTINCT endpoint_id FROM profile_stats WHERE error_kind = 'name'",
+        )
+        .exec(&mut conn)
+        .await?;
+        let mut ids: Vec<EndpointId> = Vec::new();
+        for row in &rows {
+            if let toasty_core::stmt::Value::Record(record) = row
+                && let Some(toasty_core::stmt::Value::I64(id)) = record.fields.first()
+            {
+                ids.push(EndpointId::new(*id));
+            }
+        }
+        if ids.is_empty() {
+            crate::schema::rekey::stamp_marker(&mut conn, MARKER, MARKER_VERSION).await?;
+        } else {
+            let now = crate::models_toasty::now_epoch();
+            for chunk in ids.chunks(500) {
+                let list = chunk
+                    .iter()
+                    .map(|id| id.get().to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                toasty::sql::query(format!(
+                    "UPDATE profile_stats SET error = NULL, error_kind = NULL, error_text = NULL, \
+                     error_stage = NULL, error_cause = NULL, updated_at = {now} \
+                     WHERE error_kind = 'name' AND endpoint_id IN ({list})"
+                ))
+                .exec(&mut conn)
+                .await?;
+            }
+            drop(conn);
+            let _ = self.refresh_endpoint_ranks(&ids).await;
+            let mut conn = self.conn().await?;
+            crate::schema::rekey::stamp_marker(&mut conn, MARKER, MARKER_VERSION).await?;
+        }
+        Ok(())
+    }
+
     /// Clear the DNS-derived failure marker on every link of `endpoint_ids`
     /// (spec `2026-11-19-probe-truth-and-ingest-boundary` S4).
     ///
@@ -3241,11 +3350,38 @@ impl Database {
     /// touches ONLY the name class: a real marker, a measurement and a purge
     /// verdict are left exactly as they were.
     ///
-    /// The caller owes a `refresh_endpoint_ranks` for the same ids — the page
-    /// reads the derived keys, not this table.
-    pub async fn clear_name_markers(&self, endpoint_ids: &[EndpointId]) -> Result<()> {
+    /// Returns the number of rows actually cleared. The caller should run
+    /// `refresh_endpoint_ranks` only when the count is non-zero — the page
+    /// reads the derived keys, not this table, and a zero-row clear must
+    /// not take the write gate for rank chunks.
+    pub async fn clear_name_markers(&self, endpoint_ids: &[EndpointId]) -> Result<u64> {
         if endpoint_ids.is_empty() {
-            return Ok(());
+            return Ok(0);
+        }
+        // Fast path (2026-12-12 DB optimization T1): no writer has created
+        // an `error_kind = 'name'` row since the legacy classifier retired,
+        // so the common case is zero matching rows. One partial-index probe
+        // (`profile_stats_name_kind`) replaces a chunked write transaction
+        // per `NamesResolved` event — those UPDATEs were 1,951 of the slow
+        // lines in the 2026-12-11 export. When rows DO match (a legacy row
+        // the one-time step has not reached, or a future writer), the
+        // original UPDATE path below runs unchanged.
+        {
+            let mut conn = self.conn().await?;
+            let list = endpoint_ids
+                .iter()
+                .map(|id| id.get().to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let probe = toasty::sql::query(format!(
+                "SELECT 1 FROM profile_stats WHERE error_kind = 'name' \
+                 AND endpoint_id IN ({list}) LIMIT 1"
+            ))
+            .exec(&mut conn)
+            .await?;
+            if probe.is_empty() {
+                return Ok(0);
+            }
         }
         // This is a write the events handler fires per `NamesResolved` event,
         // so it lands in exactly the burst a batch's flushes are also writing
@@ -3254,12 +3390,22 @@ impl Database {
         // `refresh_endpoint_ranks` uses.
         let db = self;
         let ids = endpoint_ids.to_vec();
+        // Accumulate across `retry_on_busy` attempts: chunk UPDATEs
+        // autocommit, so an attempt that clears early chunks and then hits
+        // busy leaves those rows NULL — a retry recounts only its own
+        // chunks and could return 0 with rows cleared, skipping the
+        // caller's rank refresh and stranding stale S4 bins.
+        let cleared_total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let total = std::sync::Arc::clone(&cleared_total);
         crate::retry_on_busy(
             move || {
                 let ids = ids.clone();
+                let total = std::sync::Arc::clone(&total);
                 async move {
                     let mut conn = db.conn().await?;
                     let now = crate::models_toasty::now_epoch();
+                    #[cfg(test)]
+                    let mut chunks_done = 0usize;
                     for chunk in ids.chunks(500) {
                         let list = chunk
                             .iter()
@@ -3273,13 +3419,41 @@ impl Database {
                         ))
                         .exec(&mut conn)
                         .await?;
+                        // Rows actually cleared, so the caller can skip the
+                        // rank refresh when nothing changed (the recurring
+                        // write this optimization exists to kill).
+                        let rows = toasty::sql::query("SELECT changes()")
+                            .exec(&mut conn)
+                            .await?;
+                        if let Some(toasty_core::stmt::Value::Record(record)) = rows.first()
+                            && let Some(toasty_core::stmt::Value::I64(n)) = record.fields.first()
+                            && *n > 0
+                        {
+                            total.fetch_add(
+                                u64::try_from(*n).unwrap_or(0),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                        #[cfg(test)]
+                        {
+                            chunks_done += 1;
+                            if FAIL_NAME_CLEAR_AFTER_CHUNKS
+                                .swap(usize::MAX, std::sync::atomic::Ordering::SeqCst)
+                                == chunks_done
+                            {
+                                return Err(crate::DatabaseError::Toasty(
+                                    toasty::Error::serialization_failure("database is locked"),
+                                ));
+                            }
+                        }
                     }
                     Ok(())
                 }
             },
             5,
         )
-        .await
+        .await?;
+        Ok(cleared_total.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     pub async fn endpoint_ids_with_errors_before(&self, cutoff: i64) -> Result<Vec<EndpointId>> {
@@ -4393,6 +4567,397 @@ mod tests {
         );
     }
 
+    /// T0 attribution: the logged sweep literals idle vs WAL-grown vs a
+    /// concurrent gated writer, on a seeded file DB at live cardinality
+    /// (24k old rows). Prints a table; asserts nothing.
+    #[cfg(feature = "perf-lab")]
+    #[ignore = "timing probe; prints a table, asserts nothing"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn wc_sweep_loaded_ab() {
+        use std::sync::Arc as StdArc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const N: i64 = 24_000;
+        const CUTOFF: i64 = 100;
+        async fn time_q(conn: &mut toasty::Connection, sql: &str) -> (usize, u128) {
+            let t = std::time::Instant::now();
+            let rows = toasty::sql::query(sql.to_owned())
+                .exec(conn)
+                .await
+                .expect("sweep");
+            (rows.len(), t.elapsed().as_micros())
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = StdArc::new(
+            Database::open(dir.path().join("sweep.db"))
+                .await
+                .expect("db"),
+        );
+        let mut conn = db.connection().await.expect("conn");
+        let endpoints: Vec<Endpoint> = (1..=N)
+            .map(|id| endpoint_struct(id, "1.2.3.4", HostType::Ipv4, 443))
+            .collect();
+        for chunk in endpoints.chunks(1000) {
+            let mut tx = conn.transaction().await.expect("tx");
+            upsert_endpoints_bulk(&mut tx, chunk).await.expect("eps");
+            tx.commit().await.expect("commit");
+        }
+        let mut tx = conn.transaction().await.expect("proto");
+        upsert_protocols_bulk(&mut tx, std::slice::from_ref(&protocol_struct(1001)))
+            .await
+            .expect("proto");
+        tx.commit().await.expect("commit");
+        let links: Vec<ProfileStats> = (1..=N).map(|id| link_struct(1001, id, 50)).collect();
+        for chunk in links.chunks(500) {
+            let mut tx = conn.transaction().await.expect("links tx");
+            upsert_links_bulk(&mut tx, chunk).await.expect("links");
+            tx.commit().await.expect("commit");
+        }
+        let ids: Vec<EndpointId> = (1..=N).map(EndpointId::new).collect();
+        db.refresh_endpoint_ranks(&ids).await.expect("rank");
+        toasty::sql::statement("UPDATE link_state SET domain = 0")
+            .exec(&mut conn)
+            .await
+            .expect("domain");
+        db.checkpoint_passive().await.expect("checkpoint");
+
+        let reband = format!(
+            "SELECT DISTINCT ps.endpoint_id FROM profile_stats ps \
+             WHERE ps.last_seen_at < {CUTOFF} AND EXISTS (SELECT 1 FROM link_state ls \
+             WHERE ls.protocol_id = ps.protocol_id AND ls.endpoint_id = ps.endpoint_id \
+             AND ls.domain = 0)"
+        );
+        let orphan = format!(
+            "SELECT e.id FROM endpoints e WHERE e.id > {} AND NOT EXISTS \
+             (SELECT 1 FROM profile_stats p WHERE p.endpoint_id = e.id \
+             AND p.last_seen_at >= {CUTOFF}) ORDER BY e.id LIMIT 10000",
+            i64::MIN
+        );
+        for trial in 0..2 {
+            let (n, us) = time_q(&mut conn, &reband).await;
+            println!("wc_sweep arm=idle trial={trial} q=reband rows={n} us={us}");
+            let (n, us) = time_q(&mut conn, &orphan).await;
+            println!("wc_sweep arm=idle trial={trial} q=orphan rows={n} us={us}");
+        }
+        // WAL-grown arm: churn whole-table updates without checkpointing.
+        for _ in 0..30 {
+            toasty::sql::statement("UPDATE profile_stats SET updated_at = updated_at + 1")
+                .exec(&mut conn)
+                .await
+                .expect("churn");
+        }
+        println!("wc_sweep arm=wal_grown wal_bytes={}", db.wal_bytes());
+        for trial in 0..2 {
+            let (n, us) = time_q(&mut conn, &reband).await;
+            println!("wc_sweep arm=wal_grown trial={trial} q=reband rows={n} us={us}");
+            let (n, us) = time_q(&mut conn, &orphan).await;
+            println!("wc_sweep arm=wal_grown trial={trial} q=orphan rows={n} us={us}");
+        }
+        db.checkpoint_passive().await.expect("checkpoint2");
+        // Concurrent gated writer arm.
+        let stop = StdArc::new(AtomicBool::new(false));
+        let writer = {
+            let stop = StdArc::clone(&stop);
+            let db = StdArc::clone(&db);
+            tokio::spawn(async move {
+                let patches: Vec<crate::LinkPatch> = (1..=4_000)
+                    .map(|id| crate::LinkPatch {
+                        link: link_struct(1001, id, 60),
+                        groups: crate::LinkGroups::RESULT,
+                    })
+                    .collect();
+                let mut round = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = db.apply_link_patches(&patches).await;
+                    round += 1;
+                    if round.is_multiple_of(8) {
+                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    }
+                }
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        for trial in 0..3 {
+            let (n, us) = time_q(&mut conn, &reband).await;
+            println!("wc_sweep arm=concurrent trial={trial} q=reband rows={n} us={us}");
+            let (n, us) = time_q(&mut conn, &orphan).await;
+            println!("wc_sweep arm=concurrent trial={trial} q=orphan rows={n} us={us}");
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = writer.await;
+        println!("wc_sweep arm=concurrent wal_bytes={}", db.wal_bytes());
+    }
+
+    /// T3 gate: 400-row rank chunks, REPLACE vs guard-form upsert of
+    /// *unchanged* tuples. Metrics: wall, WAL delta, `changes()`.
+    #[cfg(feature = "perf-lab")]
+    #[ignore = "timing probe; prints a table, asserts nothing"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wc_rank_chunk_ab() {
+        const N: i64 = 4_000;
+        fn lit(v: &toasty_core::stmt::Value) -> String {
+            match v {
+                toasty_core::stmt::Value::I64(n) => n.to_string(),
+                toasty_core::stmt::Value::String(s) => {
+                    format!("'{}'", s.replace('\'', "''"))
+                }
+                toasty_core::stmt::Value::Bytes(b) => {
+                    const HEX: &[u8] = b"0123456789abcdef";
+                    let mut hex = String::with_capacity(b.len() * 2);
+                    for x in b {
+                        hex.push(HEX[(x >> 4) as usize] as char);
+                        hex.push(HEX[(x & 0xf) as usize] as char);
+                    }
+                    format!("X'{hex}'")
+                }
+                _ => "NULL".to_owned(),
+            }
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path().join("rank.db"))
+            .await
+            .expect("db");
+        let mut conn = db.connection().await.expect("conn");
+        let endpoints: Vec<Endpoint> = (1..=N)
+            .map(|id| endpoint_struct(id, "1.2.3.4", HostType::Ipv4, 443))
+            .collect();
+        for chunk in endpoints.chunks(1000) {
+            let mut tx = conn.transaction().await.expect("tx");
+            upsert_endpoints_bulk(&mut tx, chunk).await.expect("eps");
+            tx.commit().await.expect("commit");
+        }
+        let mut tx = conn.transaction().await.expect("proto");
+        upsert_protocols_bulk(&mut tx, std::slice::from_ref(&protocol_struct(1001)))
+            .await
+            .expect("proto");
+        tx.commit().await.expect("commit");
+        let links: Vec<ProfileStats> = (1..=N).map(|id| link_struct(1001, id, 50)).collect();
+        for chunk in links.chunks(500) {
+            let mut tx = conn.transaction().await.expect("links tx");
+            upsert_links_bulk(&mut tx, chunk).await.expect("links");
+            tx.commit().await.expect("commit");
+        }
+        let ids: Vec<EndpointId> = (1..=N).map(EndpointId::new).collect();
+        db.refresh_endpoint_ranks(&ids).await.expect("rank seed");
+        db.checkpoint_passive().await.expect("checkpoint");
+
+        // Arm REFRESH (production shape today): refresh recomputes
+        // identical tuples through the shipped guard-form RANK_SPEC. Its
+        // wall is gate-held time (one immediate tx per drain call).
+        for trial in 0..3 {
+            db.checkpoint_passive().await.expect("ckpt");
+            let before = db.wal_bytes();
+            let t = std::time::Instant::now();
+            db.refresh_endpoint_ranks(&ids).await.expect("refresh");
+            println!(
+                "wc_rank arm=refresh_guard trial={trial} us={} wal_delta={}",
+                t.elapsed().as_micros(),
+                db.wal_bytes().saturating_sub(before)
+            );
+        }
+        // Arm GUARD: one multi-row guard-form statement with the stored tuples.
+        let rows = toasty::sql::query(
+            "SELECT endpoint_id, rank_bin, rank_stab, rank_proven, rank_weight, \
+             rank_domain, rank_sub_domain, rank_addr, rank_newest_seen, rank_alive, band \
+             FROM endpoint_rank ORDER BY endpoint_id",
+        )
+        .exec(&mut conn)
+        .await
+        .expect("read ranks");
+        let mut tuples: Vec<String> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let toasty_core::stmt::Value::Record(fields) = row else {
+                continue;
+            };
+            let mut tup = String::from("(");
+            for (i, f) in fields.iter().enumerate() {
+                if i > 0 {
+                    tup.push(',');
+                }
+                tup.push_str(&lit(f));
+            }
+            tup.push(')');
+            tuples.push(tup);
+        }
+        let guard_sql = |chunk: &[String]| {
+            format!(
+                "INSERT INTO endpoint_rank (endpoint_id, rank_bin, rank_stab, rank_proven, \
+                 rank_weight, rank_domain, rank_sub_domain, rank_addr, rank_newest_seen, \
+                 rank_alive, band) VALUES {} \
+                 ON CONFLICT(endpoint_id) DO UPDATE SET \
+                 rank_bin = excluded.rank_bin, rank_stab = excluded.rank_stab, \
+                 rank_proven = excluded.rank_proven, rank_weight = excluded.rank_weight, \
+                 rank_domain = excluded.rank_domain, rank_sub_domain = excluded.rank_sub_domain, \
+                 rank_addr = excluded.rank_addr, rank_newest_seen = excluded.rank_newest_seen, \
+                 rank_alive = excluded.rank_alive, band = excluded.band \
+             WHERE endpoint_rank.rank_bin IS NOT excluded.rank_bin \
+                OR endpoint_rank.rank_stab IS NOT excluded.rank_stab \
+                OR endpoint_rank.rank_proven IS NOT excluded.rank_proven \
+                OR endpoint_rank.rank_weight IS NOT excluded.rank_weight \
+                OR endpoint_rank.rank_domain IS NOT excluded.rank_domain \
+                OR endpoint_rank.rank_sub_domain IS NOT excluded.rank_sub_domain \
+                OR endpoint_rank.rank_addr IS NOT excluded.rank_addr \
+                OR endpoint_rank.rank_newest_seen IS NOT excluded.rank_newest_seen \
+                OR endpoint_rank.rank_alive IS NOT excluded.rank_alive \
+                OR endpoint_rank.band IS NOT excluded.band",
+                chunk.join(",")
+            )
+        };
+        for trial in 0..3 {
+            db.checkpoint_passive().await.expect("ckpt");
+            let before = db.wal_bytes();
+            let t = std::time::Instant::now();
+            let mut tx = conn.transaction().await.expect("guard tx");
+            for chunk in tuples.chunks(400) {
+                toasty::sql::statement(guard_sql(chunk))
+                    .exec(&mut tx)
+                    .await
+                    .expect("guard");
+            }
+            tx.commit().await.expect("guard commit");
+            println!(
+                "wc_rank arm=guard trial={trial} us={} wal_delta={}",
+                t.elapsed().as_micros(),
+                db.wal_bytes().saturating_sub(before)
+            );
+        }
+        // Arm REPLACE_RAW: the PRE-T3 production shape as a raw statement
+        // (RANK_SPEC is guard-form now, so `refresh_endpoint_ranks` above
+        // no longer measures REPLACE — this arm keeps the comparison
+        // reproducible from HEAD).
+        let replace_sql = |chunk: &[String]| {
+            format!(
+                "INSERT OR REPLACE INTO endpoint_rank (endpoint_id, rank_bin, rank_stab, \
+                 rank_proven, rank_weight, rank_domain, rank_sub_domain, rank_addr, \
+                 rank_newest_seen, rank_alive, band) VALUES {}",
+                chunk.join(",")
+            )
+        };
+        for trial in 0..3 {
+            db.checkpoint_passive().await.expect("ckpt");
+            let before = db.wal_bytes();
+            let t = std::time::Instant::now();
+            let mut tx = conn.transaction().await.expect("replace tx");
+            for chunk in tuples.chunks(400) {
+                toasty::sql::statement(replace_sql(chunk))
+                    .exec(&mut tx)
+                    .await
+                    .expect("replace");
+            }
+            tx.commit().await.expect("replace commit");
+            println!(
+                "wc_rank arm=replace_raw trial={trial} us={} wal_delta={}",
+                t.elapsed().as_micros(),
+                db.wal_bytes().saturating_sub(before)
+            );
+        }
+    }
+
+    /// T5 gate: PASSIVE checkpoint beside a live gated writer — gate-held
+    /// (`checkpoint_passive`) vs raw PASSIVE on a separate connection.
+    #[cfg(feature = "perf-lab")]
+    #[ignore = "timing probe; prints a table, asserts nothing"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn wc_checkpoint_writer_arm() {
+        use std::sync::Arc as StdArc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const N: i64 = 8_000;
+        async fn run_arm(db: &std::sync::Arc<Database>, raw: bool) -> (u128, usize, usize, u128) {
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let errors = std::sync::Arc::new(AtomicUsize::new(0));
+            let samples = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u128>::new()));
+            let writer = {
+                let stop = std::sync::Arc::clone(&stop);
+                let errors = std::sync::Arc::clone(&errors);
+                let samples = std::sync::Arc::clone(&samples);
+                let db = std::sync::Arc::clone(db);
+                tokio::spawn(async move {
+                    let patches: Vec<crate::LinkPatch> = (1..=2_000)
+                        .map(|id| crate::LinkPatch {
+                            link: link_struct(1001, id, 70),
+                            groups: crate::LinkGroups::RESULT,
+                        })
+                        .collect();
+                    while !stop.load(Ordering::Relaxed) {
+                        let t = std::time::Instant::now();
+                        match db.apply_link_patches(&patches).await {
+                            Ok(_) => samples
+                                .lock()
+                                .expect("samples")
+                                .push(t.elapsed().as_micros()),
+                            Err(_) => {
+                                errors.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                })
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let t = std::time::Instant::now();
+            if raw {
+                let mut c = db.connection().await.expect("raw conn");
+                let _ = toasty::sql::query("PRAGMA wal_checkpoint(PASSIVE)")
+                    .exec(&mut c)
+                    .await;
+            } else {
+                db.checkpoint_passive().await.expect("gated ckpt");
+            }
+            let ckpt_us = t.elapsed().as_micros();
+            stop.store(true, Ordering::Relaxed);
+            let _ = writer.await;
+            let mut v = samples.lock().expect("samples").clone();
+            v.sort_unstable();
+            let max = v.last().copied().unwrap_or(0);
+            (ckpt_us, errors.load(Ordering::Relaxed), v.len(), max)
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = StdArc::new(
+            Database::open(dir.path().join("ckpt.db"))
+                .await
+                .expect("db"),
+        );
+        let mut conn = db.connection().await.expect("conn");
+        let endpoints: Vec<Endpoint> = (1..=N)
+            .map(|id| endpoint_struct(id, "1.2.3.4", HostType::Ipv4, 443))
+            .collect();
+        for chunk in endpoints.chunks(1000) {
+            let mut tx = conn.transaction().await.expect("tx");
+            upsert_endpoints_bulk(&mut tx, chunk).await.expect("eps");
+            tx.commit().await.expect("commit");
+        }
+        let mut tx = conn.transaction().await.expect("proto");
+        upsert_protocols_bulk(&mut tx, std::slice::from_ref(&protocol_struct(1001)))
+            .await
+            .expect("proto");
+        tx.commit().await.expect("commit");
+        let links: Vec<ProfileStats> = (1..=N).map(|id| link_struct(1001, id, 50)).collect();
+        for chunk in links.chunks(500) {
+            let mut tx = conn.transaction().await.expect("links tx");
+            upsert_links_bulk(&mut tx, chunk).await.expect("links");
+            tx.commit().await.expect("commit");
+        }
+
+        let verify_from = crate::models_toasty::now_epoch();
+        let (us, err, n, mx) = run_arm(&db, false).await;
+        println!("wc_ckpt_writer arm=gated ckpt_us={us} writer_ops={n} errors={err} max_us={mx}");
+        let (us, err, n, mx) = run_arm(&db, true).await;
+        println!(
+            "wc_ckpt_writer arm=raw_passive ckpt_us={us} writer_ops={n} errors={err} max_us={mx}"
+        );
+        let mut c = db.connection().await.expect("verify conn");
+        // `link_values` binds `updated_at = now` (wall clock), and the RESULT
+        // conflict set does not carry `last_seen_at`, so landed patches are
+        // observable only as `updated_at` at/after the lab start.
+        let rows = toasty::sql::query(format!(
+            "SELECT count(*) FROM profile_stats WHERE updated_at >= {verify_from}"
+        ))
+        .exec(&mut c)
+        .await
+        .expect("verify");
+        println!("wc_ckpt_writer verify_rows={rows:?}");
+    }
+
     /// Old `link_state`-driven reband SQL vs the `profile_stats`-driven EXISTS
     /// shape, on identical seeded rows.
     #[cfg(feature = "perf-lab")]
@@ -4577,6 +5142,232 @@ mod tests {
             band(&mut conn, 2).await,
             before2,
             "the domain-1 endpoint is untouched"
+        );
+    }
+
+    /// T2 reband boundaries: cross-window links demote exactly like the
+    /// unchunked sweep, and a row exactly at the threshold belongs to no
+    /// window (strict `<` preserved).
+    #[tokio::test]
+    async fn reband_below_windows_match_unchunked_boundaries() {
+        async fn band(conn: &mut toasty::Connection, endpoint: i64) -> i64 {
+            let rows = toasty::sql::query(format!(
+                "SELECT band FROM endpoint_rank WHERE endpoint_id = {endpoint}"
+            ))
+            .exec(conn)
+            .await
+            .expect("band query");
+            rows.first()
+                .and_then(|row| match row {
+                    Value::Record(record) => match record.fields.first() {
+                        Some(Value::I64(n)) => Some(*n),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap_or(-1)
+        }
+        let db = Database::in_memory().await.expect("db");
+        let mut conn = db.connection().await.expect("conn");
+        let now = crate::models_toasty::now_epoch();
+        seed_endpoint(&mut conn, 1, 1001, "10.0.1.1", HostType::Ipv4, 443, now).await;
+        seed_link(&mut conn, 1, 1002, now).await;
+        seed_endpoint(&mut conn, 2, 1003, "10.0.1.2", HostType::Ipv4, 443, now).await;
+        seed_endpoint(&mut conn, 3, 1004, "10.0.1.3", HostType::Ipv4, 443, now).await;
+        db.refresh_endpoint_ranks(&[EndpointId::new(1), EndpointId::new(2), EndpointId::new(3)])
+            .await
+            .expect("rank");
+        // Threshold 1_000_000, window 60: ep1 links at 999_930 (window 1)
+        // and 999_990 (window 2); ep2 link exactly at the threshold.
+        toasty::sql::query(
+            "UPDATE profile_stats SET last_seen_at = 999930 WHERE endpoint_id = 1 AND protocol_id = 1001",
+        )
+        .exec(&mut conn)
+        .await
+        .expect("age1");
+        toasty::sql::query(
+            "UPDATE profile_stats SET last_seen_at = 999990 WHERE endpoint_id = 1 AND protocol_id = 1002",
+        )
+        .exec(&mut conn)
+        .await
+        .expect("age2");
+        toasty::sql::query("UPDATE profile_stats SET last_seen_at = 1000000 WHERE endpoint_id = 2")
+            .exec(&mut conn)
+            .await
+            .expect("age3");
+        // Endpoint 3: its ONLY link sits in the last window
+        // ([999990, 1000000)). A sweep that drops/clamps the final window
+        // leaves it active — endpoint 1 cannot catch that (window 1 sees
+        // it too).
+        toasty::sql::query("UPDATE profile_stats SET last_seen_at = 999990 WHERE endpoint_id = 3")
+            .exec(&mut conn)
+            .await
+            .expect("age4");
+        toasty::sql::statement("UPDATE link_state SET domain = 0")
+            .exec(&mut conn)
+            .await
+            .expect("domain0");
+        let before2 = band(&mut conn, 2).await;
+        db.reband_below(1_000_000, 60).await.expect("reband");
+        assert_eq!(
+            band(&mut conn, 1).await,
+            2,
+            "cross-window old endpoint demotes like the unchunked sweep"
+        );
+        assert_eq!(
+            band(&mut conn, 2).await,
+            before2,
+            "row exactly at threshold is in no window and stays put"
+        );
+        assert_eq!(
+            band(&mut conn, 3).await,
+            2,
+            "only-link-in-last-window endpoint demotes (final window not dropped)"
+        );
+    }
+
+    /// T2 purge boundaries: a scan window that stops mid-table still finds
+    /// every candidate exactly once, linkless endpoints included, and
+    /// leaves fresh endpoints alone.
+    #[tokio::test]
+    async fn purge_expired_pages_finds_candidates_across_scan_windows() {
+        let db = Database::in_memory().await.expect("db");
+        let mut conn = db.connection().await.expect("conn");
+        let now = crate::models_toasty::now_epoch();
+        for ep in 1..=6 {
+            seed_endpoint(
+                &mut conn,
+                ep,
+                1000 + ep,
+                "10.0.2.1",
+                HostType::Ipv4,
+                443,
+                now,
+            )
+            .await;
+        }
+        // ep3: linkless (vacuous truth). ep5: only old link. ep6: fresh.
+        toasty::sql::query("DELETE FROM profile_stats WHERE endpoint_id = 3")
+            .exec(&mut conn)
+            .await
+            .expect("linkless");
+        toasty::sql::query("UPDATE profile_stats SET last_seen_at = 50 WHERE endpoint_id = 5")
+            .exec(&mut conn)
+            .await
+            .expect("age5");
+        let (deleted, transactions) = db.purge_expired_pages(100, 2).await.expect("purge");
+        assert_eq!(deleted, 2, "ep3 (linkless) and ep5 (old) purged");
+        // Windows of 2 endpoints: [1,2] no candidates, [3,4] and [5,6] one
+        // delete transaction each — exactly 2, not one all-at-once sweep.
+        assert_eq!(
+            transactions, 2,
+            "one delete transaction per candidate window"
+        );
+        for ep in [3, 5] {
+            let rows = toasty::sql::query(format!("SELECT id FROM endpoints WHERE id = {ep}"))
+                .exec(&mut conn)
+                .await
+                .expect("gone");
+            assert!(rows.is_empty(), "endpoint {ep} deleted");
+        }
+        for ep in [1, 2, 4, 6] {
+            let rows = toasty::sql::query(format!("SELECT id FROM endpoints WHERE id = {ep}"))
+                .exec(&mut conn)
+                .await
+                .expect("stay");
+            assert_eq!(rows.len(), 1, "endpoint {ep} survives");
+        }
+    }
+
+    /// T2 scope repair across a page boundary: the middle endpoint's
+    /// missing scope row is found with page size 1.
+    #[tokio::test]
+    async fn repair_missing_scopes_paged_heals_boundary_endpoint() {
+        let db = Database::in_memory().await.expect("db");
+        let mut conn = db.connection().await.expect("conn");
+        let now = crate::models_toasty::now_epoch();
+        for ep in 1..=3 {
+            seed_endpoint(
+                &mut conn,
+                ep,
+                2000 + ep,
+                "10.0.3.1",
+                HostType::Ipv4,
+                443,
+                now,
+            )
+            .await;
+        }
+        db.refresh_endpoint_ranks(&[EndpointId::new(1), EndpointId::new(2), EndpointId::new(3)])
+            .await
+            .expect("rank");
+        toasty::sql::query("DELETE FROM endpoint_rank_scope WHERE endpoint_id = 2")
+            .exec(&mut conn)
+            .await
+            .expect("drop scope");
+        crate::endpoint_rank::repair_missing_scopes_paged(&mut conn, 1)
+            .await
+            .expect("repair");
+        let rows = toasty::sql::query(
+            "SELECT domain FROM endpoint_rank_scope WHERE endpoint_id = 2 ORDER BY domain",
+        )
+        .exec(&mut conn)
+        .await
+        .expect("scope back");
+        assert!(!rows.is_empty(), "boundary endpoint scope restored");
+    }
+
+    /// T3 guard-form rank write: a changed link statistic still propagates
+    /// (the guard must not swallow real updates), and an unchanged refresh
+    /// leaves the stored tuple byte-identical.
+    #[tokio::test]
+    async fn rank_guard_upsert_propagates_changes_and_keeps_unchanged() {
+        async fn rank_row(conn: &mut toasty::Connection) -> Vec<String> {
+            let rows = toasty::sql::query(
+                "SELECT rank_bin, rank_stab, rank_proven, band FROM endpoint_rank \
+                 WHERE endpoint_id = 1",
+            )
+            .exec(conn)
+            .await
+            .expect("rank");
+            let Value::Record(record) = &rows[0] else {
+                panic!("rank row");
+            };
+            record
+                .fields
+                .iter()
+                .map(|f| format!("{f:?}"))
+                .collect::<Vec<_>>()
+        }
+        let db = Database::in_memory().await.expect("db");
+        let mut conn = db.connection().await.expect("conn");
+        let now = crate::models_toasty::now_epoch();
+        seed_endpoint(&mut conn, 1, 3001, "10.0.4.1", HostType::Ipv4, 443, now).await;
+        db.refresh_endpoint_ranks(&[EndpointId::new(1)])
+            .await
+            .expect("rank1");
+        let before = rank_row(&mut conn).await;
+        db.refresh_endpoint_ranks(&[EndpointId::new(1)])
+            .await
+            .expect("rank2 unchanged");
+        assert_eq!(
+            rank_row(&mut conn).await,
+            before,
+            "unchanged refresh keeps the tuple"
+        );
+        toasty::sql::query(
+            "UPDATE profile_stats SET stab_mask = -1, stab_len = 16 WHERE endpoint_id = 1",
+        )
+        .exec(&mut conn)
+        .await
+        .expect("stab");
+        db.refresh_endpoint_ranks(&[EndpointId::new(1)])
+            .await
+            .expect("rank3 changed");
+        let after = rank_row(&mut conn).await;
+        assert_ne!(
+            before, after,
+            "changed statistic propagates through the guard"
         );
     }
 
@@ -5886,6 +6677,156 @@ mod tests {
         }
     }
 
+    /// T1: a legacy `name` backlog present at open (no marker stamped) is
+    /// cleared by the one-time step; afterwards the live
+    /// `clear_name_markers` still clears a newly-dirtied row (probe path),
+    /// so S4 semantics survive the optimization.
+    #[tokio::test]
+    async fn name_marker_backlog_cleared_once_at_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nameclear.db");
+        let now = crate::models_toasty::now_epoch();
+        {
+            let db = Database::open(path.clone()).await.expect("db1");
+            let mut conn = db.connection().await.expect("conn");
+            seed_endpoint(&mut conn, 1, 1001, "10.9.0.1", HostType::Ipv4, 443, now).await;
+            toasty::sql::query(
+                "UPDATE profile_stats SET error = 1, error_kind = 'name', \
+                 error_text = 'dns' WHERE endpoint_id = 1",
+            )
+            .exec(&mut conn)
+            .await
+            .expect("seed name");
+            // Simulate a file written by the old binary: rows exist, the
+            // new marker does not.
+            toasty::sql::query("DELETE FROM app_meta WHERE key = 'name_markers_cleared'")
+                .exec(&mut conn)
+                .await
+                .expect("unstamp");
+        }
+        let db = Database::open(path).await.expect("db2");
+        let mut conn = db.connection().await.expect("conn");
+        let kind = |v: &toasty_core::stmt::Value| match v {
+            toasty_core::stmt::Value::Record(r) => r.fields.first().cloned(),
+            _ => None,
+        };
+        let rows = toasty::sql::query("SELECT error_kind FROM profile_stats WHERE endpoint_id = 1")
+            .exec(&mut conn)
+            .await
+            .expect("read");
+        assert!(
+            matches!(kind(&rows[0]), Some(toasty_core::stmt::Value::Null) | None),
+            "backlog name row cleared at open: {:?}",
+            rows.first()
+        );
+        let rows =
+            toasty::sql::query("SELECT value FROM app_meta WHERE key = 'name_markers_cleared'")
+                .exec(&mut conn)
+                .await
+                .expect("marker");
+        assert_eq!(rows.len(), 1, "marker stamped");
+        // Live path still clears a row dirtied after the step.
+        toasty::sql::query(
+            "UPDATE profile_stats SET error = 1, error_kind = 'name', \
+             error_text = 'dns' WHERE endpoint_id = 1",
+        )
+        .exec(&mut conn)
+        .await
+        .expect("re-dirty");
+        let cleared = db
+            .clear_name_markers(&[EndpointId::new(1)])
+            .await
+            .expect("live clear");
+        assert_eq!(cleared, 1, "live path cleared the re-dirtied row");
+        let rows = toasty::sql::query("SELECT error_kind FROM profile_stats WHERE endpoint_id = 1")
+            .exec(&mut conn)
+            .await
+            .expect("read2");
+        assert!(
+            matches!(kind(&rows[0]), Some(toasty_core::stmt::Value::Null) | None),
+            "live clear still empties the marker: {:?}",
+            rows.first()
+        );
+    }
+
+    /// The cleared count must survive a busy retry: chunk UPDATEs
+    /// autocommit, so a first attempt that clears chunk 1 and then hits
+    /// an injected busy error must still report ALL rows cleared —
+    /// returning only the retry's chunks would under-report (and a retry
+    /// that found nothing left would return 0, skipping the caller's
+    /// rank refresh with cleared rows stranded at stale bins). The busy
+    /// error is injected deterministically (`FAIL_NAME_CLEAR_AFTER_CHUNKS`,
+    /// the `resolution_injection` pattern), not raced with a real lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn clear_name_markers_count_survives_busy_retry() {
+        use std::sync::Arc as StdArc;
+
+        // 5,001 rows = 11 chunks of 500: the tail is long enough that the
+        const N: i64 = 5_001;
+        async fn name_count(conn: &mut toasty::Connection) -> i64 {
+            let rows =
+                toasty::sql::query("SELECT count(*) FROM profile_stats WHERE error_kind = 'name'")
+                    .exec(conn)
+                    .await
+                    .expect("count");
+            match &rows[0] {
+                toasty_core::stmt::Value::Record(r) => match r.fields.first() {
+                    Some(toasty_core::stmt::Value::I64(n)) => *n,
+                    _ => -1,
+                },
+                _ => -1,
+            }
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = StdArc::new(
+            Database::open(dir.path().join("busy-clear.db"))
+                .await
+                .expect("db"),
+        );
+        let mut conn = db.connection().await.expect("conn");
+        let now = crate::models_toasty::now_epoch();
+        // Bulk-seeded like the labs (comment above sketches why 11 chunks).
+        // lock reliably lands mid-loop (a 3-chunk tail could finish before
+        // the poll noticed chunk 1 and the test would pass without ever
+        // retrying — non-discriminating).
+        let endpoints: Vec<Endpoint> = (1..=N)
+            .map(|id| endpoint_struct(id, "1.2.3.4", HostType::Ipv4, 443))
+            .collect();
+        for chunk in endpoints.chunks(1000) {
+            let mut tx = conn.transaction().await.expect("tx");
+            upsert_endpoints_bulk(&mut tx, chunk).await.expect("eps");
+            tx.commit().await.expect("commit");
+        }
+        let mut tx = conn.transaction().await.expect("proto");
+        upsert_protocols_bulk(&mut tx, std::slice::from_ref(&protocol_struct(1001)))
+            .await
+            .expect("proto");
+        tx.commit().await.expect("commit");
+        let links: Vec<ProfileStats> = (1..=N).map(|id| link_struct(1001, id, now)).collect();
+        for chunk in links.chunks(500) {
+            let mut tx = conn.transaction().await.expect("links tx");
+            upsert_links_bulk(&mut tx, chunk).await.expect("links");
+            tx.commit().await.expect("commit");
+        }
+        toasty::sql::query(
+            "UPDATE profile_stats SET error = 1, error_kind = 'name', error_text = 'dns'",
+        )
+        .exec(&mut conn)
+        .await
+        .expect("seed name rows");
+        assert_eq!(name_count(&mut conn).await, N);
+        let ids: Vec<EndpointId> = (1..=N).map(EndpointId::new).collect();
+        // Arm the seam: chunk 1 autocommits (500 rows into the
+        // accumulator), then a serialization failure forces
+        // `retry_on_busy` to re-run the whole closure. Without the
+        // cross-attempt accumulator the returned count would miss
+        // chunk 1 and read 4,501, not 5,001.
+        FAIL_NAME_CLEAR_AFTER_CHUNKS.store(1, std::sync::atomic::Ordering::SeqCst);
+        let cleared = db.clear_name_markers(&ids).await.expect("clear");
+        assert_eq!(cleared, N as u64, "count spans both attempts");
+        assert_eq!(name_count(&mut conn).await, 0);
+    }
+
     /// S4: a resolved host drops its name-class marker, and ONLY that. A real
     /// marker and a purge verdict are statements about the config, not about
     /// DNS, so they stay exactly as they were.
@@ -5923,7 +6864,12 @@ mod tests {
         }
 
         let ids = [EndpointId::new(1), EndpointId::new(2), EndpointId::new(3)];
-        db.clear_name_markers(&ids).await.expect("clear");
+        let cleared = db.clear_name_markers(&ids).await.expect("clear");
+        assert_eq!(cleared, 2, "exactly the two name rows cleared");
+        // Steady state: a second clear touches nothing and reports zero,
+        // which is what lets the caller skip the rank refresh entirely.
+        let cleared = db.clear_name_markers(&ids).await.expect("clear again");
+        assert_eq!(cleared, 0, "no name rows left to clear");
 
         // A purged row's name marker is cleared too: the marker is a DNS
         // statement, the verdict is the retirement. What must survive on row 3

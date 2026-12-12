@@ -598,6 +598,11 @@ pub fn rank_of_row(row: &EndpointRow) -> Option<RankRow> {
 /// Rows per bulk statement.
 pub(crate) const RANK_CHUNK: usize = 400;
 
+/// `last_seen_at` slice width for the directional reband sweep (T2):
+/// seven days bounds each sweep statement's probe set while keeping the
+/// window count small over a multi-year tail.
+const REBAND_WINDOW_SECS: i64 = 7 * 24 * 60 * 60;
+
 /// Column order the bulk insert writes (explicit so a schema reorder cannot
 /// silently mis-map values).
 ///
@@ -895,17 +900,54 @@ async fn scalar_i64(conn: &mut impl toasty::Executor, sql: &str) -> crate::Resul
 }
 
 /// Statement shape for the prepared rank write.
+///
+/// Guard-form upsert (2026-12-12 DB optimization T3, lab-gated by
+/// `wc_rank_chunk_ab`: steady-state ~105 ms vs ~7.2 s REPLACE per 4,000
+/// unchanged tuples in debug): `IS NOT` compares inside the statement, so
+/// an unchanged row is a no-op conflict — no delete+insert, no index
+/// churn — and no pre-read enters the chunk transaction. Same pattern as
+/// `LINK_STATE_SPEC`.
 const RANK_SPEC: crate::bulk::BulkSpec = crate::bulk::BulkSpec {
-    prefix: "/*leas:prepared*/ INSERT OR REPLACE INTO endpoint_rank (endpoint_id, rank_bin, rank_stab, rank_proven, rank_weight, rank_domain, rank_sub_domain, rank_addr, rank_newest_seen, rank_alive, band) VALUES ",
-    suffix: "",
+    prefix: "/*leas:prepared*/ INSERT INTO endpoint_rank (endpoint_id, rank_bin, rank_stab, rank_proven, rank_weight, rank_domain, rank_sub_domain, rank_addr, rank_newest_seen, rank_alive, band) VALUES ",
+    suffix: " ON CONFLICT(endpoint_id) DO UPDATE SET \
+              rank_bin = excluded.rank_bin, rank_stab = excluded.rank_stab, \
+              rank_proven = excluded.rank_proven, rank_weight = excluded.rank_weight, \
+              rank_domain = excluded.rank_domain, rank_sub_domain = excluded.rank_sub_domain, \
+              rank_addr = excluded.rank_addr, rank_newest_seen = excluded.rank_newest_seen, \
+              rank_alive = excluded.rank_alive, band = excluded.band \
+              WHERE endpoint_rank.rank_bin IS NOT excluded.rank_bin \
+                OR endpoint_rank.rank_stab IS NOT excluded.rank_stab \
+                OR endpoint_rank.rank_proven IS NOT excluded.rank_proven \
+                OR endpoint_rank.rank_weight IS NOT excluded.rank_weight \
+                OR endpoint_rank.rank_domain IS NOT excluded.rank_domain \
+                OR endpoint_rank.rank_sub_domain IS NOT excluded.rank_sub_domain \
+                OR endpoint_rank.rank_addr IS NOT excluded.rank_addr \
+                OR endpoint_rank.rank_newest_seen IS NOT excluded.rank_newest_seen \
+                OR endpoint_rank.rank_alive IS NOT excluded.rank_alive \
+                OR endpoint_rank.band IS NOT excluded.band",
     cols: 11,
     width: 100,
 };
 
 /// Per-domain rank write. `domain` is `0` Active, `1` Purgatory.
 const SCOPE_RANK_SPEC: crate::bulk::BulkSpec = crate::bulk::BulkSpec {
-    prefix: "/*leas:prepared*/ INSERT OR REPLACE INTO endpoint_rank_scope (endpoint_id, domain, band, rank_bin, rank_stab, rank_proven, rank_weight, rank_domain, rank_sub_domain, rank_addr, rank_newest_seen, rank_alive) VALUES ",
-    suffix: "",
+    prefix: "/*leas:prepared*/ INSERT INTO endpoint_rank_scope (endpoint_id, domain, band, rank_bin, rank_stab, rank_proven, rank_weight, rank_domain, rank_sub_domain, rank_addr, rank_newest_seen, rank_alive) VALUES ",
+    suffix: " ON CONFLICT(endpoint_id, domain) DO UPDATE SET \
+              band = excluded.band, rank_bin = excluded.rank_bin, \
+              rank_stab = excluded.rank_stab, rank_proven = excluded.rank_proven, \
+              rank_weight = excluded.rank_weight, rank_domain = excluded.rank_domain, \
+              rank_sub_domain = excluded.rank_sub_domain, rank_addr = excluded.rank_addr, \
+              rank_newest_seen = excluded.rank_newest_seen, rank_alive = excluded.rank_alive \
+              WHERE endpoint_rank_scope.band IS NOT excluded.band \
+                OR endpoint_rank_scope.rank_bin IS NOT excluded.rank_bin \
+                OR endpoint_rank_scope.rank_stab IS NOT excluded.rank_stab \
+                OR endpoint_rank_scope.rank_proven IS NOT excluded.rank_proven \
+                OR endpoint_rank_scope.rank_weight IS NOT excluded.rank_weight \
+                OR endpoint_rank_scope.rank_domain IS NOT excluded.rank_domain \
+                OR endpoint_rank_scope.rank_sub_domain IS NOT excluded.rank_sub_domain \
+                OR endpoint_rank_scope.rank_addr IS NOT excluded.rank_addr \
+                OR endpoint_rank_scope.rank_newest_seen IS NOT excluded.rank_newest_seen \
+                OR endpoint_rank_scope.rank_alive IS NOT excluded.rank_alive",
     cols: 12,
     width: 100,
 };
@@ -1317,38 +1359,103 @@ impl crate::Database {
     /// on the retention tick.
     #[tracing::instrument(target = "db_method", skip_all, fields(retries = tracing::field::Empty))]
     pub async fn reband_expired(&self) -> crate::Result<()> {
+        let threshold = crate::models_toasty::now_epoch()
+            - ACTIVE_TTL_SECS.load(std::sync::atomic::Ordering::Relaxed);
+        self.reband_below(threshold, REBAND_WINDOW_SECS).await
+    }
+
+    /// Time-sliced directional reband (2026-12-12 DB optimization T2): the
+    /// candidate set is unchanged (`last_seen_at < threshold`, domain-0 link
+    /// exists), but the sweep now walks `window_secs`-wide `last_seen_at`
+    /// slices and refreshes in `RANK_CHUNK` groups, so no single statement
+    /// scans/probes the whole tail and no single refresh writes it in one
+    /// transaction. The union of slices is exactly the old predicate; a row
+    /// at `last_seen_at == threshold` belongs to no slice (strict `<`), and
+    /// an endpoint with links in several slices is refreshed more than once
+    /// (idempotent). Whole-sweep variants (persisted high-water mark /
+    /// rollup from `rank_newest_seen`) were rejected for this pass: the
+    /// fresh-but-purged re-import case (ADR 0006) makes a windowed-by-
+    /// previous-threshold scan miss rows whose `last_seen_at` did not move.
+    pub(crate) async fn reband_below(&self, threshold: i64, window_secs: i64) -> crate::Result<()> {
         let db = self;
         crate::retry_on_busy(
             move || async move {
-                let threshold = crate::models_toasty::now_epoch()
-                    - ACTIVE_TTL_SECS.load(std::sync::atomic::Ordering::Relaxed);
                 let mut conn = db.connection().await?;
                 // Drive from the selective clock (`last_seen_at` is 12 % of
                 // the table), not from `link_state` (172 k rows; `domain = 0`
                 // is 76 % of them, and an index on that flag is 3.7x slower).
-                let rows = toasty::sql::query(format!(
-                    "SELECT DISTINCT ps.endpoint_id FROM profile_stats ps \
-                     WHERE ps.last_seen_at < {threshold} AND EXISTS (\
-                       SELECT 1 FROM link_state ls \
-                       WHERE ls.protocol_id = ps.protocol_id \
-                         AND ls.endpoint_id = ps.endpoint_id AND ls.domain = 0)"
+                let start_row = toasty::sql::query(format!(
+                    "SELECT min(last_seen_at) FROM profile_stats \
+                     WHERE last_seen_at < {threshold}"
                 ))
                 .exec(&mut conn)
                 .await?;
-                let ids: Vec<EndpointId> = rows
-                    .iter()
-                    .filter_map(|row| match row {
-                        Value::Record(record) => match record.fields.first() {
-                            Some(Value::I64(id)) => Some(EndpointId::new(*id)),
-                            _ => None,
-                        },
+                let Some(start) = start_row
+                    .first()
+                    .and_then(|row| match row {
+                        Value::Record(record) => record.fields.first(),
                         _ => None,
                     })
-                    .collect();
-                if ids.is_empty() {
+                    .and_then(|v| match v {
+                        Value::I64(n) => Some(*n),
+                        _ => None,
+                    })
+                else {
                     return Ok(());
+                };
+                let step = window_secs.max(1);
+                let mut lo = start;
+                while lo < threshold {
+                    let hi = lo.saturating_add(step).min(threshold);
+                    let rows = toasty::sql::query(format!(
+                        "SELECT DISTINCT ps.endpoint_id FROM profile_stats ps \
+                         WHERE ps.last_seen_at >= {lo} AND ps.last_seen_at < {hi} \
+                         AND EXISTS (\
+                           SELECT 1 FROM link_state ls \
+                           WHERE ls.protocol_id = ps.protocol_id \
+                             AND ls.endpoint_id = ps.endpoint_id AND ls.domain = 0)"
+                    ))
+                    .exec(&mut conn)
+                    .await?;
+                    let ids: Vec<EndpointId> = rows
+                        .iter()
+                        .filter_map(|row| match row {
+                            Value::Record(record) => match record.fields.first() {
+                                Some(Value::I64(id)) => Some(EndpointId::new(*id)),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .collect();
+                    if ids.is_empty() {
+                        // Jump over empty time: with a legacy row at
+                        // `last_seen_at = 0` the fixed step would otherwise
+                        // issue one statement per 7 days back to the epoch
+                        // (~2,900 statements for one sweep).
+                        let rows = toasty::sql::query(format!(
+                            "SELECT min(last_seen_at) FROM profile_stats \
+                             WHERE last_seen_at >= {hi} AND last_seen_at < {threshold}"
+                        ))
+                        .exec(&mut conn)
+                        .await?;
+                        lo = rows
+                            .first()
+                            .and_then(|row| match row {
+                                Value::Record(record) => record.fields.first(),
+                                _ => None,
+                            })
+                            .and_then(|v| match v {
+                                Value::I64(n) => Some(*n),
+                                _ => None,
+                            })
+                            .unwrap_or(threshold);
+                        continue;
+                    }
+                    for chunk in ids.chunks(RANK_CHUNK) {
+                        refresh(&mut conn, chunk).await?;
+                    }
+                    lo = hi;
                 }
-                refresh(&mut conn, &ids).await?;
                 Ok(())
             },
             5,
@@ -1586,26 +1693,71 @@ pub(crate) async fn repair_missing(conn: &mut impl toasty::Executor) -> crate::R
 /// Refresh endpoints that have a rank row but no scope row for a domain they
 /// still carry links in. The v24 split makes this a repair path, not only a
 /// first-build one.
+///
+/// Keyset-chunked (2026-12-12 DB optimization T2): the old shape was one
+/// `SCAN link_state` join over the whole table on every populated open.
+/// Now endpoint ids page over the `link_state_scope` index
+/// (`(endpoint_id, state, purged)`) and the anti-join runs per chunk, so
+/// each statement is bounded; the missing set is identical (union over
+/// chunks), and the refresh still happens once at the end.
 async fn repair_missing_scopes(conn: &mut impl toasty::Executor) -> crate::Result<usize> {
-    let rows = toasty::sql::query(
-        "SELECT DISTINCT ps.endpoint_id FROM profile_stats ps \
-         JOIN link_state ls ON ls.protocol_id = ps.protocol_id \
-           AND ls.endpoint_id = ps.endpoint_id \
-         WHERE NOT EXISTS (SELECT 1 FROM endpoint_rank_scope s \
-           WHERE s.endpoint_id = ps.endpoint_id AND s.domain = ls.domain)",
-    )
-    .exec(conn)
-    .await?;
-    let ids: Vec<EndpointId> = rows
-        .iter()
-        .filter_map(|row| match row {
+    repair_missing_scopes_paged(conn, SCOPE_REPAIR_PAGE).await
+}
+
+const SCOPE_REPAIR_PAGE: usize = 2_000;
+
+pub(crate) async fn repair_missing_scopes_paged(
+    conn: &mut impl toasty::Executor,
+    page: usize,
+) -> crate::Result<usize> {
+    debug_assert!(page > 0);
+    let mut ids: Vec<EndpointId> = Vec::new();
+    let mut after = i64::MIN;
+    loop {
+        let rows = toasty::sql::query(format!(
+            "SELECT DISTINCT endpoint_id FROM link_state \
+             WHERE endpoint_id > {after} ORDER BY endpoint_id LIMIT {page}"
+        ))
+        .exec(conn)
+        .await?;
+        let window: Vec<i64> = rows
+            .iter()
+            .filter_map(|row| match row {
+                Value::Record(record) => match record.fields.first() {
+                    Some(Value::I64(id)) => Some(*id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let Some(tail) = window.last().copied() else {
+            break;
+        };
+        after = tail;
+        let list = window
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let rows = toasty::sql::query(format!(
+            "SELECT DISTINCT ls.endpoint_id FROM link_state ls \
+             WHERE ls.endpoint_id IN ({list}) \
+             AND NOT EXISTS (SELECT 1 FROM endpoint_rank_scope s \
+               WHERE s.endpoint_id = ls.endpoint_id AND s.domain = ls.domain)"
+        ))
+        .exec(conn)
+        .await?;
+        ids.extend(rows.iter().filter_map(|row| match row {
             Value::Record(record) => match record.fields.first() {
                 Some(Value::I64(id)) => Some(EndpointId::new(*id)),
                 _ => None,
             },
             _ => None,
-        })
-        .collect();
+        }));
+        if window.len() < page {
+            break;
+        }
+    }
     if ids.is_empty() {
         return Ok(0);
     }

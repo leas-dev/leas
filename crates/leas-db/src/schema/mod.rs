@@ -224,6 +224,9 @@ async fn ensure_raw_ddl(conn: &mut impl toasty::Executor) -> Result<()> {
     toasty::sql::query(ddl::PROFILE_STATS_ERROR_TTL_INDEX)
         .exec(conn)
         .await?;
+    toasty::sql::query(ddl::PROFILE_STATS_NAME_KIND_INDEX)
+        .exec(conn)
+        .await?;
     Ok(())
 }
 

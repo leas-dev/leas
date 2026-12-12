@@ -157,6 +157,16 @@ pub const ENDPOINT_RANK_SCOPE_PREFIX_INDEXES: &[&str] = &[
 pub const PROFILE_STATS_ERROR_TTL_INDEX: &str = "CREATE INDEX IF NOT EXISTS profile_stats_error_ttl \
      ON profile_stats (updated_at) WHERE error IS NOT NULL";
 
+/// The name-marker probe's seek (2026-12-12 DB optimization T1).
+///
+/// `clear_name_markers` fires per `NamesResolved` event; its steady state is
+/// "no `error_kind = 'name'` rows" because no writer creates that class any
+/// more. A PARTIAL index over the legacy population (tiny, usually empty)
+/// turns that probe into an index-only check and keeps the clearing UPDATE
+/// off the write path entirely when the set is empty.
+pub const PROFILE_STATS_NAME_KIND_INDEX: &str = "CREATE INDEX IF NOT EXISTS profile_stats_name_kind \
+     ON profile_stats (endpoint_id) WHERE error_kind = 'name'";
+
 /// Indexes and tables created AFTER the ALTERs above (the covering index names
 /// `band`, so it cannot run before the column exists). All idempotent.
 pub const V18_AFTER_ALTERS: &[&str] = &[

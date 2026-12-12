@@ -1119,12 +1119,20 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                     .collect();
                 let db = state.db.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = db.clear_name_markers(&ids).await {
-                        tracing::warn!(target: "tui::ops::events", "clear name markers: {e}");
-                        return;
-                    }
-                    if let Err(e) = db.refresh_endpoint_ranks(&ids).await {
-                        tracing::warn!(target: "tui::ops::events", "refresh ranks: {e}");
+                    // Refresh ranks ONLY when a marker actually cleared
+                    // (2026-12-12 T1): a zero-row clear must not take the
+                    // write gate for 400-row rank chunks — in steady state
+                    // no `name` rows exist, so this path is now read-only.
+                    match db.clear_name_markers(&ids).await {
+                        Ok(0) => {}
+                        Ok(_) => {
+                            if let Err(e) = db.refresh_endpoint_ranks(&ids).await {
+                                tracing::warn!(target: "tui::ops::events", "refresh ranks: {e}");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(target: "tui::ops::events", "clear name markers: {e}");
+                        }
                     }
                 });
                 state.mark_rows_dirty(crate::ui::profiles::ROWS_DIRTY_TEST);

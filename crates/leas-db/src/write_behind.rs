@@ -164,6 +164,14 @@ pub struct WriteBehind<S: CacheSpec> {
     /// counter across a whole retry sequence recovers every committed row
     /// exactly once: a row is only ever counted when its transaction commits.
     committed_total: AtomicU64,
+    /// Patches permanently dropped without being written, counting ONLY
+    /// the FK-refusal drop in [`Self::flush`] (a staged child whose parent
+    /// a delete removed — re-staging it would fail forever). Intentional
+    /// discards (`discard_where`, caller-absorbed patches) are not counted:
+    /// they were superseded, not lost. Unflushed-at-exit rows have no
+    /// counter by construction (the map dies with the process); the
+    /// batch summary's `staged-left=` is that signal.
+    dropped: AtomicU64,
     /// Ties the spec's types to the driver without storing a value.
     _spec: std::marker::PhantomData<S>,
 }
@@ -222,6 +230,7 @@ impl<S: CacheSpec> WriteBehind<S> {
             wake: tokio::sync::Notify::new(),
             flushes: AtomicU64::new(0),
             committed_total: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
             _spec: std::marker::PhantomData,
         })
     }
@@ -354,7 +363,11 @@ impl<S: CacheSpec> WriteBehind<S> {
                     // 020). Write the window one patch at a time so only the
                     // dead rows are dropped and the live ones still commit.
                     let start = index * self.flush_rows;
-                    for (offset, patch) in patches[start..].iter().enumerate() {
+                    // ONLY the current chunk: iterating `patches[start..]`
+                    // here wrote later chunks singly, then the outer loop
+                    // rewrote them — double-writing live rows and
+                    // double-counting dead ones in `dropped`.
+                    for (offset, patch) in chunk.iter().enumerate() {
                         let one = std::slice::from_ref(patch);
                         match Self::write_window_once(&self.db, one).await {
                             Ok(n) => {
@@ -364,6 +377,7 @@ impl<S: CacheSpec> WriteBehind<S> {
                                     .fetch_add(usize_to_u64(n), Ordering::Relaxed);
                             }
                             Err(err) if crate::retry::is_foreign_key_error(&err) => {
+                                self.dropped.fetch_add(1, Ordering::Relaxed);
                                 tracing::warn!(
                                     target: "leas_db",
                                     "write-behind dropped a patch whose parent is gone: {err}"
@@ -460,6 +474,12 @@ impl<S: CacheSpec> WriteBehind<S> {
     #[must_use]
     pub fn flush_count(&self) -> u64 {
         self.flushes.load(Ordering::Relaxed)
+    }
+
+    /// Patches permanently dropped (FK-refusal path only; see `dropped`).
+    #[must_use]
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     /// Rows this driver has committed, counting the windows of a flush that
@@ -1798,6 +1818,7 @@ mod tests {
             0
         );
         assert_eq!(driver.staged_len(), 0, "the dead patch is not re-staged");
+        assert_eq!(driver.dropped_count(), 1, "the FK drop is counted");
 
         let mut conn = db.connection().await.expect("conn");
         let rows = toasty::sql::query("SELECT COUNT(*) FROM profile_stats")
@@ -1826,8 +1847,41 @@ mod tests {
 
         assert_eq!(driver.flush().await.expect("FK refusal is dropped"), 1);
         assert_eq!(driver.staged_len(), 0, "nothing is re-staged");
+        assert_eq!(driver.dropped_count(), 1, "only the dead patch counted");
         let row = stored_link(&db, 1).await;
         assert_eq!(row.traffic.total_up, 7, "the live patch committed");
+    }
+
+    /// Two dead patches in DIFFERENT flush chunks are each counted once.
+    /// The FK fallback iterates only its own chunk; iterating the whole
+    /// remaining tail (the pre-fix shape) rewrote later chunks in the
+    /// outer loop and counted their dead patches a second time.
+    #[tokio::test]
+    async fn dead_patches_in_separate_chunks_are_counted_once_each() {
+        let db = Arc::new(crate::Database::in_memory().await.expect("db"));
+        db.upsert_endpoint(&endpoint_row(1))
+            .await
+            .expect("endpoint");
+        db.upsert_protocol(&loaded_protocol(1))
+            .await
+            .expect("protocol");
+        db.upsert_link(&link_row(1)).await.expect("link");
+        // flush_rows = 1: every patch is its own chunk.
+        let driver = WriteBehind::<LinkSpec>::new(Arc::clone(&db), 1, Duration::from_millis(200));
+        driver.stage(&link_row(999), crate::LinkGroups::RESULT);
+        let mut live = link_row(1);
+        live.traffic.total_up = 7;
+        driver.stage(&live, crate::LinkGroups::TRAFFIC);
+        driver.stage(&link_row(998), crate::LinkGroups::RESULT);
+
+        assert_eq!(driver.flush().await.expect("FK refusals dropped"), 1);
+        assert_eq!(
+            driver.dropped_count(),
+            2,
+            "each dead patch counted exactly once"
+        );
+        assert_eq!(driver.staged_len(), 0, "nothing is re-staged");
+        assert_eq!(stored_link(&db, 1).await.traffic.total_up, 7);
     }
 
     /// A rank-refresh failure AFTER the source rows commit must not roll the

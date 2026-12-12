@@ -1,0 +1,12 @@
+# aegis/
+
+Aegis workspace: specs, plans, ADRs, baselines. ADRs and baselines predate
+this index; specs/plans were historically kept outside the repo and this
+index starts with the first in-repo spec.
+
+| File | Contents |
+| --- | --- |
+| `specs/2026-12-11-db-layer-read-write-optimization.md` | Draft spec for review: DB-layer read/write optimization on the 2026-12-11 evidence — T0 loaded-exec attribution lab first, then clear-name-markers retirement, sweep chunking/startup-scan guards, rank REPLACE→diff-write + index audit, sig-index decision, checkpoint gate, read-pool starvation, disk-full guard. Consistency invariants (§2) frozen: one writer, post-commit rank refresh, import `DO NOTHING`, WAL default, marker/schema-step discipline |
+| `plans/2026-12-12-db-layer-read-write-optimization.md` | Implementation plan for the spec above: T0 perf-lab attribution (sweep/WAL/concurrency, rank-chunk A/B, checkpoint-writer arm), T1 name-marker retirement (strict), T2 sweep chunking, T3 lab-gated diff-write, T4 sig verdict, T5 lab-gated checkpoint gate, T6 pool, T7 disk guard, T9 backup-gated rebuild rehearsal on copy only (live file untouched while the app runs) |
+| `adr/` | Accepted architecture decision records 0001–0021 |
+| `baseline/` | Baseline snapshots (`2026-09-11-initial-baseline.md`, `2026-10-12-leas-repositioning.md`) |
