@@ -183,12 +183,11 @@ builder surface) — recorded, not attempted.
   the new lab/test code and 1 in the events handler — shipped shape
   unchanged).
 - `mbx fmt` applied; `--check` clean on all edited files.
-- `mbx nextest run --workspace`: **not completed** — stopped at
-  181/3,949 tests (~10 min, no failures in the completed portion;
-  the long tail is mostly oracle e2e + slow db-backed `leas` tests).
-  The two crates this change touches are fully green individually
-  (above); the workspace Summary line remains outstanding and is
-  stated here rather than implied.
+- `mbx nextest run` (default members): **3,495 passed (2 slow),
+  13 skipped** — Summary line reached. The `--workspace` form (adds
+  the dev-only oracle e2e crate, 3,949 tests) was stopped at
+  181/~3,949 with no failures in the completed portion; oracle e2e
+  is the long tail and is excluded from the default suite by design.
 
 ## Limits / remaining evidence
 
