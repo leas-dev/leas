@@ -53,6 +53,30 @@ async fn trojan_against_cores(
         .unwrap_or_else(|e| panic!("{label}: e2e failed: {e}"));
 }
 
+/// Single-core rows: the bare `quic` transport is sing-box only (xray-core
+/// removed the transport; the xray builder panics on it). The Trojan header
+/// rides the raw QUIC stream.
+#[rstest]
+#[case::quic_tls(trojan("quic"), CoreKind::SingBox)]
+#[case::quic_udp(
+    trojan("quic").with_app(AppKind::Udp).with_udp(PacketMode::Raw),
+    CoreKind::SingBox
+)]
+#[tokio::test]
+async fn trojan_single_core(
+    #[case] case: CaseSpec,
+    #[case] core: CoreKind,
+    cores: &Cores,
+    certs: &Certs,
+    echo: EchoServer,
+    tls_echo: TlsEchoServer,
+) {
+    let label = case.label();
+    run_against(&case, pick(cores, core), certs, &echo, &tls_echo)
+        .await
+        .unwrap_or_else(|e| panic!("{label}: e2e failed: {e}"));
+}
+
 // ── Trojan-Go's extra shadowsocks layer (the only reference for it) ────────
 
 fn trojan_go(method: &'static str, net: &'static str) -> CaseSpec {

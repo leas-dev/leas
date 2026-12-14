@@ -628,6 +628,13 @@ impl CaseSpec {
         match self.protocol {
             ProtocolKind::Hysteria2 | ProtocolKind::Tuic => true,
             ProtocolKind::Shadowsocks => matches!(self.app, AppKind::Udp),
+            // The bare `quic` transport is a UDP listener (sing-box
+            // `v2rayquic` serves packets only; a TCP accept never wins).
+            // Byte compare: `str` equality is not const-stable yet.
+            ProtocolKind::Vless | ProtocolKind::Vmess | ProtocolKind::Trojan => {
+                let n = self.network.as_bytes();
+                n.len() == 4 && n[0] == b'q' && n[1] == b'u' && n[2] == b'i' && n[3] == b'c'
+            }
             _ => false,
         }
     }

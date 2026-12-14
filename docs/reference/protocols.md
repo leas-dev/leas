@@ -774,9 +774,11 @@ Only VLESS, VMess and Trojan carry a transport. Every other config returns `None
 
 `TransportConfig::Quic` is a unit variant; no option field is modelled. `QuicOpts` (`security`, `key`) exists in `common.rs` but has no user, so `quicSecurity` and `key` from a share URL are dropped.
 
+Native dials it as a self-contained QUIC connection (`transport::quic::connect_stream`): quinn + internal rustls (ALPN from the row, else `h3`), one raw bidi stream carrying the protocol header — the sing-box `v2rayquic` shape. It requires a plain-TLS security block (no block and REALITY are refused by name); the engine TLS/upgrade phases are skipped. Oracle-proven against pinned sing-box for VLESS/VMess/Trojan TCP, raw/packetaddr UDP (VMess UDP included), and VLESS mux/XUDP (server-side CommandMux handling is transport-agnostic; the oracle mux rows drive the direct probe because the pooled-SOCKS counting proxy is TCP-only). Refused by name: VLESS vision flow (sing-box's vision client refuses the QUIC stream wrapper outright) and VLESS `mlkem768x25519plus` account encryption (no pinned core serves the composition — xray-core removed the transport, sing-box has no account encryption). Xray-core removed the transport, so there is no xray oracle row.
+
 ### Native transport support
 
-`leas-native/src/transport/mod.rs` dials `tcp`, `ws`, `grpc`, `http`, `httpupgrade`, `xhttp` (plus HTTP/3 when xhttp carries a single `h3` ALPN) and `kcp`. The `quic` transport returns `NotImplemented`; QUIC exists only as a protocol dial for Hysteria2.
+`leas-native/src/transport/mod.rs` dials `tcp`, `ws`, `grpc`, `http`, `httpupgrade`, `xhttp` (plus HTTP/3 when xhttp carries a single `h3` ALPN), `kcp` and bare `quic` (a fresh QUIC dial replacing dial + security + upgrade, plain TLS required — see the Quic section above).
 
 ---
 

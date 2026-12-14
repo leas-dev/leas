@@ -248,6 +248,20 @@ pub async fn run_against(
             // through the REAL SOCKS inbound UDP ASSOCIATE, so the pooled
             // carrier (XUDP or an sbox UDP stream) is the thing under test —
             // A12 requires ONE carrier for all datagrams.
+            if case.mux() && case.network() == "quic" {
+                // The pooled-SOCKS probe dials the core through a counting
+                // TCP proxy — meaningless for a QUIC (UDP) dial. The direct
+                // mux-UDP probe drives the same `connect_udp` carrier.
+                let (sent, received) = probe_udp_mux(&params).await;
+                if sent == UDP_PROBE_COUNT && received == UDP_PROBE_COUNT {
+                    return Ok(());
+                }
+                eprintln!(
+                    "[e2e] {}: attempt {attempt}/{ATTEMPTS} quic mux udp sent {sent} received {received}",
+                    case.label()
+                );
+                continue;
+            }
             if case.mux() {
                 let pooled = leas_native::e2e_support::probe_pooled_socks_udp(
                     params.protocol.clone(),
@@ -284,11 +298,27 @@ pub async fn run_against(
             continue;
         }
         if case.mux() {
+            let target = case.probe_target(&env);
+            if case.network() == "quic" {
+                // The pooled-SOCKS probe below dials the core through a
+                // counting TCP proxy — it cannot count (or carry) a QUIC
+                // dial. The direct probe drives `connect_mux` + sessions
+                // over the QUIC stream instead (CommandMux is handled
+                // transport-agnostically server-side).
+                let (opened, ok) = probe_mux(&params, target).await;
+                if opened == MUX_SESSION_COUNT && ok == MUX_SESSION_COUNT {
+                    return Ok(());
+                }
+                eprintln!(
+                    "[e2e] {}: attempt {attempt}/{ATTEMPTS} quic mux opened {opened} ok {ok}",
+                    case.label()
+                );
+                continue;
+            }
             // Mux rows: the REAL path — N SOCKS CONNECTs through a local
             // `Socks5Inbound` whose proxy outbound dials the core through a
             // counting TCP proxy. One carrier handshake for N sessions is the
             // A10 contract; a per-leg row would report one per session.
-            let target = case.probe_target(&env);
             let pooled = leas_native::e2e_support::probe_pooled_socks(
                 params.protocol.clone(),
                 case.protocol_kind().proto_kind(),

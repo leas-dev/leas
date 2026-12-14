@@ -43,6 +43,18 @@ pub async fn connect(ctx: &LinkContext, base: Option<BoxStream>) -> Result<BoxSt
         None | Some("tcp" | "ws" | "grpc" | "httpupgrade" | "xhttp" | "http") => {
             tcp::connect(ctx, base).await
         }
+        // Bare QUIC transport: a fresh QUIC dial (UDP + quinn) whose raw
+        // bidi stream becomes the tunnel — like xhttp+h3 it replaces the
+        // dial + security + upgrade chain and never reuses a base tunnel.
+        Some("quic") => {
+            if base.is_some() {
+                return Err(NativeError::Config(
+                    "quic transport cannot reuse a base tunnel: the QUIC dial is a fresh connection"
+                        .into(),
+                ));
+            }
+            quic::connect_stream(ctx).await
+        }
         Some("kcp" | "mkcp") => kcp::connect(ctx, base).await,
         Some(t) => Err(NativeError::NotImplemented {
             feature: format!("transport {t}"),
@@ -51,13 +63,15 @@ pub async fn connect(ctx: &LinkContext, base: Option<BoxStream>) -> Result<BoxSt
 }
 
 /// True when the transport's [`connect`] already produced the finished
-/// tunnel: xhttp + a single `h3` ALPN (the QUIC dial replaces dial +
-/// security + upgrade — spec §5.2). The chain then skips the security and
-/// upgrade phases and runs the protocol phase directly on the dialed
-/// stream.
+/// tunnel: xhttp + a single `h3` ALPN and the bare `quic` transport (the
+/// QUIC dial replaces dial + security + upgrade — spec §5.2; quinn's
+/// rustls is internal, so the engine TLS must never wrap it again). The
+/// chain then skips the security and upgrade phases and runs the protocol
+/// phase directly on the dialed stream.
 #[must_use]
 pub(crate) fn is_self_contained(ctx: &LinkContext) -> bool {
-    ctx.transport_type() == Some("xhttp") && xhttp::http_version(ctx.security()) == "3"
+    ctx.transport_type() == Some("quic")
+        || (ctx.transport_type() == Some("xhttp") && xhttp::http_version(ctx.security()) == "3")
 }
 
 /// Run the transport-upgrade step over an established (secured) stream.

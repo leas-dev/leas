@@ -200,7 +200,9 @@ pub fn vmess_inbound(
         "grpc" | "xhttp" | "h2" => serde_json::json!(["h2"]),
         // xhttp/h3 (SP5): exactly-one ALPN "h3" flips xray's splithttp
         // listener to the QUIC/HTTP-3 mode (hub.go `isH3`).
-        "xhttp3" => serde_json::json!(["h3"]),
+        // Bare `quic` transport (sing-box only): the QUIC listener
+        // negotiates the same `h3` ALPN.
+        "xhttp3" | "quic" => serde_json::json!(["h3"]),
         _ => serde_json::json!(["http/1.1"]),
     };
     let json = match core {
@@ -243,6 +245,7 @@ pub fn vmess_inbound(
                 // are sing-box single-core, so this arm is unreachable; a
                 // loud panic beats emitting a broken config.
                 "h2" => panic!("h2 (v2rayhttp) transport is sing-box only"),
+                "quic" => panic!("quic transport is sing-box only"),
                 // mKCP: network "kcp" is already set by the template; an
                 // empty kcpSettings exercises the server's getter defaults
                 // (mtu 1350, tti 50, … — spec §4.5) exactly like omitting
@@ -294,6 +297,9 @@ pub fn vmess_inbound(
                     inbound["transport"] = serde_json::json!({
                         "type": "http", "path": "/h2", "host": "localhost"
                     });
+                }
+                "quic" => {
+                    inbound["transport"] = serde_json::json!({ "type": "quic" });
                 }
                 _ => {}
             }
@@ -399,7 +405,9 @@ pub fn vless_inbound(
         "grpc" | "xhttp" | "h2" => serde_json::json!(["h2"]),
         // xhttp/h3 (SP5): exactly-one ALPN "h3" flips xray's splithttp
         // listener to the QUIC/HTTP-3 mode (hub.go `isH3`).
-        "xhttp3" => serde_json::json!(["h3"]),
+        // Bare `quic` transport (sing-box only): the QUIC listener
+        // negotiates the same `h3` ALPN.
+        "xhttp3" | "quic" => serde_json::json!(["h3"]),
         _ => serde_json::json!(["http/1.1"]),
     };
     if core == CoreKind::Mihomo {
@@ -488,6 +496,7 @@ pub fn vless_inbound(
                 // are sing-box single-core, so this arm is unreachable; a
                 // loud panic beats emitting a broken config.
                 "h2" => panic!("h2 (v2rayhttp) transport is sing-box only"),
+                "quic" => panic!("quic transport is sing-box only"),
                 // mKCP: network "kcp" is already set by the template; an
                 // empty kcpSettings exercises the server's getter defaults
                 // (mtu 1350, tti 50, … — spec §4.5) exactly like omitting
@@ -547,6 +556,9 @@ pub fn vless_inbound(
                     inbound["transport"] = serde_json::json!({
                         "type": "http", "path": "/h2", "host": "localhost"
                     });
+                }
+                "quic" => {
+                    inbound["transport"] = serde_json::json!({ "type": "quic" });
                 }
                 _ => {}
             }
@@ -796,7 +808,7 @@ fn plain_client_security(tls: &dyn TlsVariant, network: &str) -> serde_json::Val
         "grpc" | "xhttp" | "h2" => "h2",
         // xhttp/h3 (SP5): the h3 ALPN is the QUIC trigger client-side
         // (`http_version` == "3" → `connect_quic`).
-        "xhttp3" => "h3",
+        "xhttp3" | "quic" => "h3",
         // ws and httpupgrade both upgrade over HTTP/1.1 (the default below).
         _ => "http/1.1",
     };
@@ -873,6 +885,7 @@ pub fn client_params_vmess(
         // mKCP: proto `type: kcp`; all params None → the native dial's
         // spec §4.5 defaults (mtu 1350, tti 50).
         "kcp" => serde_json::json!({ "type": "kcp" }),
+        "quic" => serde_json::json!({ "type": "quic" }),
         _ => serde_json::json!({ "type": "tcp" }),
     };
     let mut security = client_security(tls, network);
@@ -941,6 +954,7 @@ pub fn client_params_vless(
         // mKCP: proto `type: kcp`; all params None → the native dial's
         // spec §4.5 defaults (mtu 1350, tti 50).
         "kcp" => serde_json::json!({ "type": "kcp" }),
+        "quic" => serde_json::json!({ "type": "quic" }),
         _ => serde_json::json!({ "type": "tcp" }),
     };
     let mut protocol_value = serde_json::json!({
@@ -1062,6 +1076,8 @@ pub fn trojan_inbound(core: CoreKind, env: &ServerEnv, network: &str) -> String 
     let key_path = env.tmp.join("server.key").to_string_lossy().into_owned();
     let alpn = match network {
         "grpc" => serde_json::json!(["h2"]),
+        // Bare `quic` transport (sing-box only): negotiate `h3`.
+        "quic" => serde_json::json!(["h3"]),
         _ => serde_json::json!(["http/1.1"]),
     };
     let json = match core {
@@ -1089,6 +1105,7 @@ pub fn trojan_inbound(core: CoreKind, env: &ServerEnv, network: &str) -> String 
                     stream["httpupgradeSettings"] =
                         serde_json::json!({ "path": "/hu", "host": "localhost" });
                 }
+                "quic" => panic!("quic transport is sing-box only"),
                 _ => {}
             }
             serde_json::json!({
@@ -1121,6 +1138,9 @@ pub fn trojan_inbound(core: CoreKind, env: &ServerEnv, network: &str) -> String 
                         "type": "httpupgrade", "path": "/hu", "host": "localhost"
                     });
                 }
+                "quic" => {
+                    inbound["transport"] = serde_json::json!({ "type": "quic" });
+                }
                 _ => {}
             }
             serde_json::json!({
@@ -1149,6 +1169,7 @@ pub fn client_params_trojan(
         "httpupgrade" => {
             serde_json::json!({ "type": "http_upgrade", "path": "/hu", "host": "localhost" })
         }
+        "quic" => serde_json::json!({ "type": "quic" }),
         _ => serde_json::json!({ "type": "tcp" }),
     };
     let mut protocol_value = serde_json::json!({

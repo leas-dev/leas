@@ -146,7 +146,9 @@ async fn connect_plain(
 /// - outer security is TLS or REALITY (the engine is TLS 1.3-only, so the
 ///   `ctx.is_tls()` check is the whole story) — mirroring xray's rejection;
 /// - the transport is raw TCP — vision requires the socket for the Direct
-///   handoff (spec §5.1; ws/grpc/xhttp framing is incompatible);
+///   handoff (spec §5.1; ws/grpc/xhttp framing is incompatible; the bare
+///   QUIC transport's stream is likewise rejected upstream — sing-box
+///   vision refuses `*v2rayquic.StreamWrapper` outright);
 /// - the command is TCP. The UDP path is separate ([`connect_udp`]); the
 ///   udp443 variant takes this same path for TCP — the `-udp443` suffix
 ///   only lifts the UDP rejection via the mux rewrite (spec §4.3).

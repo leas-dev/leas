@@ -472,6 +472,152 @@ pub(crate) async fn connect(
     Ok(conn)
 }
 
+/// The bare QUIC transport dial (`TransportConfig::Quic`): a fresh QUIC
+/// connection (UDP + quinn, TLS internal to QUIC — the engine TLS never
+/// wraps it, sing-box `v2rayquic` shape) carrying ONE raw bidi stream,
+/// handed to the protocol phase as a plain [`crate::BoxStream`]. The
+/// VLESS/VMess/Trojan header runs inside that stream exactly as over TCP.
+///
+/// Security is plain TLS or nothing: QUIC mandates TLS 1.3, and REALITY is
+/// a TCP-TLS construct with no QUIC form, so both refusals are named here
+/// (and earlier, by name, in the capability gate). ALPN is the row's
+/// explicit tokens, else `h3` (sing-box's default when none is set).
+/// No connection pooling: one QUIC connection per stream, like the xhttp
+/// h3 arm dials per link.
+///
+/// The dial completes the FULL handshake before the stream opens — never
+/// the shared [`connect`]'s 0-RTT shortcut. That helper discards
+/// `ZeroRttAccepted`; with a cached early-data ticket a second dial to
+/// the same server would write the protocol header as early data, and a
+/// server that advertised early data but rejects it (lost ticket state:
+/// restart, ticketer-key rotation, a second instance behind a balancer)
+/// silently drops it (`ZeroRttRejected` on the stream). The
+/// `quic_tls_config_alpns` cache is process-global, so the ticket — and
+/// the trap — survive across dials.
+pub(crate) async fn connect_stream(ctx: &LinkContext) -> Result<crate::BoxStream, NativeError> {
+    match ctx.security().and_then(|s| s.tls.as_ref()) {
+        Some(leas_proto::proto_spec::TlsConfig::Tls(_)) => {}
+        Some(leas_proto::proto_spec::TlsConfig::Reality(_)) => {
+            return Err(NativeError::Config(
+                "quic transport with REALITY security is not implemented".into(),
+            ));
+        }
+        None => {
+            return Err(NativeError::Config(
+                "quic transport requires TLS security".into(),
+            ));
+        }
+    }
+    let mut alpns = ctx.alpn_vec();
+    if alpns.is_empty() {
+        alpns.push(b"h3".to_vec());
+    }
+    let tls = quic_tls_config_alpns(ctx, &alpns)?;
+    let server_name = ctx.server_name();
+    let (endpoint, conn) = ctx
+        .dial_server(|server_addr| {
+            let endpoint = client_endpoint(server_addr);
+            let dial_endpoint = endpoint.clone();
+            let quic_config = quinn_client_config(Arc::clone(&tls));
+            let server_name = server_name.clone();
+            async move {
+                // Full handshake first (see the fn doc): awaiting the
+                // `Connecting` directly never sends application data in
+                // 0-RTT, so a rejected-early-data server cannot eat the
+                // protocol header on a resumed dial.
+                let connecting = dial_endpoint
+                    .connect_with(quic_config, server_addr, &server_name)
+                    .map_err(|e| NativeError::Dial(format!("quic transport connect: {e}")))?;
+                let limit = timeouts::DIAL;
+                let conn = tokio::time::timeout(limit, connecting)
+                    .await
+                    .map_err(|_| NativeError::Timeout {
+                        step: "quic transport handshake",
+                        limit,
+                    })?
+                    .map_err(|e| NativeError::Dial(format!("quic transport handshake: {e}")))?;
+                Ok((endpoint, conn))
+            }
+        })
+        .await?;
+    let limit = timeouts::TRANSPORT;
+    let (send, recv) = match tokio::time::timeout(limit, conn.open_bi()).await {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            conn.close(0_u32.into(), b"quic transport stream open failed");
+            return Err(NativeError::Transport(format!(
+                "quic transport stream open: {e}"
+            )));
+        }
+        Err(_) => {
+            conn.close(0_u32.into(), b"quic transport stream open timed out");
+            return Err(NativeError::Timeout {
+                step: "quic transport stream open",
+                limit,
+            });
+        }
+    };
+    Ok(Box::new(QuicStream {
+        _endpoint: endpoint,
+        conn,
+        send,
+        recv,
+    }))
+}
+
+/// One bare-QUIC-transport tunnel: a raw quinn bidi stream kept alive by
+/// the connection and endpoint it carries. Dropping the stream closes the
+/// connection explicitly — a dropped handle alone would leave quinn's
+/// 300 s idle timeout to reap it, and a feed-wide probe dials these
+/// hundreds of times a second.
+struct QuicStream {
+    _endpoint: quinn::Endpoint,
+    conn: quinn::Connection,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+}
+
+impl Drop for QuicStream {
+    fn drop(&mut self) {
+        self.conn
+            .close(0_u32.into(), b"quic transport stream closed");
+    }
+}
+
+impl tokio::io::AsyncRead for QuicStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut self.recv), cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for QuicStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.send), cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(&mut self.send), cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut self.send), cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -610,6 +756,238 @@ mod tests {
             "a warm lookup must hand back the cached config, not a clone"
         );
         assert_eq!(first.alpn_protocols, vec![b"h3".to_vec()]);
+    }
+
+    /// Two-dial seam for the bare QUIC transport: both dials carry their
+    /// payload end to end, across a forwarding proxy that delays every
+    /// server→client flight by 250 ms and a server ticketer rotation
+    /// between the dials (the shape of a restart / second instance).
+    ///
+    /// Honest limit: this cannot DISCRIMINATE the 0-RTT shortcut in the
+    /// shared `connect()` helper. A quinn/rustls test server never emits
+    /// session tickets (quinn-proto never calls rustls `send_ticket`),
+    /// so the client never attempts resumption here no matter the
+    /// settings — verified by branch tracing: both dials take the
+    /// full-handshake branch even through `connect()`. The production
+    /// trigger needs a server that ADVERTISES early data in tickets but
+    /// rejects it later (lost ticket state); `connect_stream`'s
+    /// full-handshake dial closes it by construction (see its doc), and
+    /// this test pins the surrounding behavior: delayed flights, ticketer
+    /// rotation, and a second dial in the same process carrying its
+    /// payload through the shared TLS config cache.
+    #[tokio::test]
+    async fn two_dials_carry_payload_across_ticketer_rotation() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use tokio::io::AsyncWriteExt as _;
+
+        use leas_proto::proto_spec::ProtocolConfig;
+        use leas_proto::proto_spec::endpoint::EndpointEssentials;
+
+        use crate::addr::{Host, TargetAddr};
+        use crate::context::{LinkContext, NativeConnectParams};
+
+        // Early-data-advertising server with a flippable ticketer: dial 1
+        // gets a ticket encrypted under key set A; flipping the ticketer
+        // to set B makes the server reject that ticket's early data on
+        // dial 2 while still completing the (1-RTT) handshake.
+        // Test ticketer (rustls 0.23 ships no public ready-made one):
+        // `key_id(1) || nonce(8) || plain XOR key`. Decrypt accepts only
+        // the CURRENT key id — flipping `flipped` orphans every ticket
+        // issued under the other key, exactly like a server restart with
+        // fresh ticketer keys.
+        #[derive(Debug)]
+        struct FlipTicketer {
+            flipped: Arc<std::sync::atomic::AtomicBool>,
+            nonce: std::sync::atomic::AtomicU64,
+        }
+        impl FlipTicketer {
+            fn key(&self) -> (u8, [u8; 16]) {
+                if self.flipped.load(std::sync::atomic::Ordering::SeqCst) {
+                    (2, [0xB2; 16])
+                } else {
+                    (1, [0xA1; 16])
+                }
+            }
+            fn xor(key: &[u8; 16], nonce: u64, data: &mut [u8]) {
+                let nonce_bytes = nonce.to_le_bytes();
+                for (i, b) in data.iter_mut().enumerate() {
+                    *b ^= key[i % 16] ^ nonce_bytes[i % 8];
+                }
+            }
+        }
+        impl rustls::server::ProducesTickets for FlipTicketer {
+            fn enabled(&self) -> bool {
+                true
+            }
+            fn lifetime(&self) -> u32 {
+                3600
+            }
+            fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+                let (id, key) = self.key();
+                let nonce = self.nonce.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut out = Vec::with_capacity(9 + plain.len());
+                out.push(id);
+                out.extend_from_slice(&nonce.to_le_bytes());
+                let mut body = plain.to_vec();
+                Self::xor(&key, nonce, &mut body);
+                out.extend_from_slice(&body);
+                Some(out)
+            }
+            fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
+                let (id, key) = self.key();
+                let (head, body) = cipher.split_first()?;
+                if *head != id {
+                    return None;
+                }
+                let (nonce_bytes, body) = body.split_at_checked(8)?;
+                let nonce = u64::from_le_bytes(nonce_bytes.try_into().ok()?);
+                let mut plain = body.to_vec();
+                Self::xor(&key, nonce, &mut plain);
+                Some(plain)
+            }
+        }
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+                .expect("key der");
+        let mut server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .expect("server tls");
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        server_tls.max_early_data_size = u32::MAX;
+        let flipped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        server_tls.ticketer = Arc::new(FlipTicketer {
+            flipped: flipped.clone(),
+            nonce: std::sync::atomic::AtomicU64::new(1),
+        });
+        let server_config = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(server_tls)
+                .expect("quic server config"),
+        ));
+        let endpoint =
+            quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().expect("bind addr"))
+                .expect("server endpoint");
+        let addr = endpoint.local_addr().expect("server addr");
+        // Forwarding proxy: client→server immediate, server→client delayed
+        // 250 ms (see the fn doc). `up` faces the client dial, `down`
+        // faces the server; the client peer is learned from its first
+        // datagram.
+        let up = Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("proxy up"),
+        );
+        let down = Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("proxy down"),
+        );
+        let proxy_addr = up.local_addr().expect("proxy addr");
+        let client_peer: Arc<std::sync::Mutex<Option<std::net::SocketAddr>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        {
+            let (up, down, client_peer) = (up.clone(), down.clone(), client_peer.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 65535];
+                loop {
+                    let Ok((n, src)) = up.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    *client_peer.lock().expect("peer lock") = Some(src);
+                    let _ = down.send_to(&buf[..n], addr).await;
+                }
+            });
+        }
+        {
+            let (up, down, client_peer) = (up.clone(), down.clone(), client_peer.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 65535];
+                loop {
+                    let Ok((n, _src)) = down.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let packet = buf[..n].to_vec();
+                    let peer = *client_peer.lock().expect("peer lock");
+                    let up = up.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        if let Some(peer) = peer {
+                            let _ = up.send_to(&packet, peer).await;
+                        }
+                    });
+                }
+            });
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let server_task = tokio::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else { return };
+                    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                        return;
+                    };
+                    let mut buf = [0_u8; 5];
+                    if recv.read_exact(&mut buf).await.is_ok() {
+                        let _ = tx.send(buf.to_vec());
+                    }
+                    let _ = send.finish();
+                });
+            }
+        });
+
+        let protocol: ProtocolConfig = serde_json::from_value(serde_json::json!({
+            "schema": "Vless",
+            "uuid": "00000000-0000-0000-0000-000000000000",
+            "transport": { "type": "quic" },
+            "security": { "type": "tls", "insecure": true }
+        }))
+        .expect("config parses");
+        let ctx = LinkContext::new(
+            NativeConnectParams::new(
+                protocol,
+                EndpointEssentials::new(proxy_addr.ip().to_string(), proxy_addr.port()),
+                TargetAddr::new(Host::Domain("dest.test".into()), 80),
+            ),
+            TargetAddr::new(Host::Domain("dest.test".into()), 80),
+        );
+
+        // Streams stay alive until both dials finish: closing the first
+        // connection early would tear down its endpoint (per-dial in
+        // test builds) mid-exchange.
+        let mut streams = Vec::new();
+        for (i, payload) in [b"first".as_slice(), b"secnd".as_slice()]
+            .iter()
+            .enumerate()
+        {
+            let mut stream = super::connect_stream(&ctx)
+                .await
+                .expect("quic transport dial");
+            stream
+                .write_all(payload)
+                .await
+                .expect("payload write must not hit ZeroRttRejected");
+            stream.flush().await.expect("flush");
+            let got = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("server payload within deadline")
+                .expect("payload channel open");
+            assert_eq!(got.as_slice(), *payload, "server received the dial payload");
+            streams.push(stream);
+            // Settle across the delayed flights, then rotate the server
+            // ticketer keys before the next dial (restart shape).
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            if i == 0 {
+                flipped.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        drop(streams);
+        server_task.abort();
     }
 
     /// Issue 034: the config cache is bounded and drops its oldest entry.

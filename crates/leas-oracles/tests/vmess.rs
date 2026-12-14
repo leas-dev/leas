@@ -154,6 +154,16 @@ async fn vmess_against_cores(
     vmess(Aes128GcmVariant, "tcp").with_app(AppKind::Udp).with_udp(PacketMode::Raw),
     CoreKind::Xray
 )]
+// Bare `quic` transport (sing-box only — xray-core removed the transport):
+// the VMess AEAD header rides the raw QUIC stream. The UDP row probes
+// whether sing-box serves the datagram tunnel over QUIC (it rejects the
+// AEAD-record framing over TCP — see `tcp_aes128gcm_udp` above).
+#[case::quic_aes128gcm(vmess(Aes128GcmVariant, "quic"), CoreKind::SingBox)]
+#[case::quic_chacha20(vmess(Chacha20Poly1305Variant, "quic"), CoreKind::SingBox)]
+#[case::quic_aes128gcm_udp(
+    vmess(Aes128GcmVariant, "quic").with_app(AppKind::Udp).with_udp(PacketMode::Raw),
+    CoreKind::SingBox
+)]
 #[tokio::test]
 async fn vmess_single_core(
     #[case] case: CaseSpec,

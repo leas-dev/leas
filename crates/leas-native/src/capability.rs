@@ -49,10 +49,12 @@ use crate::protocol::ss::resolve_method;
 /// `app_meta.capability_version` clears the persisted "not testable" verdicts
 /// once per revision (`Database::clear_stale_capability_verdicts`).
 ///
-/// Revision 4: `WireGuard` rows are native (an L3 outbound: the device owns a
-/// userspace stack, spec `2026-11-26-wireguard-native`); revision 3 made TUIC
-/// v5 rows native, revision 2 added the Hysteria2 obfs-shape refusal.
-pub const SUPPORT_REVISION: i64 = 4;
+/// Revision 5: the bare `quic` transport (`type=quic`) is native under
+/// plain TLS for VLESS/VMess/Trojan. Revision 4: `WireGuard` rows are
+/// native (an L3 outbound: the device owns a userspace stack, spec
+/// `2026-11-26-wireguard-native`); revision 3 made TUIC v5 rows native,
+/// revision 2 added the Hysteria2 obfs-shape refusal.
+pub const SUPPORT_REVISION: i64 = 5;
 
 /// The protocols with a native implementation, in canonical display order.
 ///
@@ -311,20 +313,23 @@ pub fn supported(kind: ProtocolKind, config: &ProtocolConfig) -> bool {
 /// Why the transport is not buildable, or [`None`] — the transports native
 /// can build are a POSITIVE match of the arms `transport::connect` /
 /// `transport::upgrade` actually dispatch: tcp/ws/grpc/httpupgrade/xhttp/http
-/// (v2rayhttp) ride the dial + upgrade chain, xhttp+h3 replaces the dial with
-/// its own QUIC one, and kcp is a fresh UDP dial.
+/// (v2rayhttp) ride the dial + upgrade chain, xhttp+h3 and bare `quic`
+/// replace the dial with their own QUIC one, and kcp is a fresh UDP dial.
 ///
-/// Bare `TransportConfig::Quic` has no arm (`NotImplemented("transport
-/// quic")`) — xray-only, so deferred: `"transport is not implemented"`. The
-/// match is deliberately exhaustive (no wildcard): a variant added to
+/// The match is deliberately exhaustive (no wildcard): a variant added to
 /// `TransportConfig` breaks THIS function at compile time rather than
 /// inheriting `true`, which is the strongest fail-closed shape available —
 /// nothing new can pass unreviewed.
 ///
 /// `path` is the protocol row's own `path` field, forwarded for the mKCP
 /// seed check ([`kcp_reason`]); every other arm ignores it (their path
-/// lives inside the transport config).
-fn transport_reason(transport: &TransportConfig, path: Option<&str>) -> Option<&'static str> {
+/// lives inside the transport config). `security` is read only by the
+/// `Quic` arm ([`quic_reason`]).
+fn transport_reason(
+    transport: &TransportConfig,
+    path: Option<&str>,
+    security: &SecurityConfig,
+) -> Option<&'static str> {
     match transport {
         TransportConfig::Tcp
         | TransportConfig::Ws(_)
@@ -333,15 +338,34 @@ fn transport_reason(transport: &TransportConfig, path: Option<&str>) -> Option<&
         | TransportConfig::HttpUpgrade(_)
         | TransportConfig::XHttp(_) => None,
         TransportConfig::Kcp(cfg) => kcp_reason(cfg, path),
-        TransportConfig::Quic => Some("transport is not implemented"),
+        TransportConfig::Quic => quic_reason(security),
+    }
+}
+
+/// Bare QUIC transport (`type=quic`): dialable only under plain TLS —
+/// QUIC's own TLS 1.3 replaces the security layer, so the row must carry
+/// a plain-TLS security block (its `insecure`/pin/SNI/ALPN ride the QUIC
+/// handshake). No security block at all is refused by name rather than
+/// implied, and REALITY — a TCP-TLS construct — has no QUIC form.
+const fn quic_reason(security: &SecurityConfig) -> Option<&'static str> {
+    match &security.tls {
+        Some(TlsConfig::Tls(_)) => None,
+        Some(TlsConfig::Reality(_)) => {
+            Some("quic transport with REALITY security is not implemented")
+        }
+        None => Some("quic transport requires TLS security"),
     }
 }
 
 /// Bool form of [`transport_reason`] — the shape the direct dispatch-table
 /// test asserts on.
 #[cfg(test)]
-fn transport_supported(transport: &TransportConfig, path: Option<&str>) -> bool {
-    transport_reason(transport, path).is_none()
+fn transport_supported(
+    transport: &TransportConfig,
+    path: Option<&str>,
+    security: &SecurityConfig,
+) -> bool {
+    transport_reason(transport, path, security).is_none()
 }
 
 /// mKCP row: the settings the native dial reads.
@@ -444,7 +468,36 @@ fn vless_reason(cfg: &VlessConfig) -> Option<Cow<'static, str>> {
              Mux.Cool"
         )));
     }
-    transport_reason(&cfg.transport, cfg.path.as_deref()).map(Cow::Borrowed)
+    // Vision over the bare QUIC transport: sing-box's own vision client
+    // refuses the QUIC stream wrapper outright (oracle-probed: "vision: not
+    // a valid supported TLS connection: *v2rayquic.StreamWrapper"), and
+    // xray-core has no QUIC transport — no pinned core serves the shape.
+    if matches!(cfg.transport, TransportConfig::Quic)
+        && cfg
+            .flow
+            .as_deref()
+            .is_some_and(|flow| flow.starts_with("xtls-rprx-vision"))
+    {
+        return Some(Cow::Borrowed(
+            "vless vision flow over quic transport is not implemented",
+        ));
+    }
+    // Account encryption over QUIC: no pinned core serves the composition
+    // (xray-core removed the QUIC transport; sing-box has no VLESS account
+    // encryption), so it is refused by name rather than dialed unproven.
+    if matches!(cfg.transport, TransportConfig::Quic)
+        && cfg.encryption.as_deref().is_some_and(|enc| {
+            matches!(
+                leas_proto::proto_spec::normalize_vless_encryption(enc),
+                Ok(Some(_))
+            )
+        })
+    {
+        return Some(Cow::Borrowed(
+            "vless encryption over quic transport is not implemented",
+        ));
+    }
+    transport_reason(&cfg.transport, cfg.path.as_deref(), &cfg.security).map(Cow::Borrowed)
 }
 
 /// `VMess` row: modern AEAD payload security only, implemented transport.
@@ -468,7 +521,7 @@ fn vmess_reason(cfg: &VmessConfig) -> Option<&'static str> {
     {
         return Some("legacy vmess payload security is not implemented");
     }
-    transport_reason(&cfg.transport, cfg.path.as_deref())
+    transport_reason(&cfg.transport, cfg.path.as_deref(), &cfg.security)
 }
 
 /// Trojan row: implemented transport.
@@ -478,7 +531,7 @@ fn vmess_reason(cfg: &VmessConfig) -> Option<&'static str> {
 /// every fingerprint id now resolves (an id with no roster row is approximated,
 /// never refused). So the only refusal left is the transport.
 fn trojan_reason(cfg: &TrojanConfig) -> Option<&'static str> {
-    transport_reason(&cfg.transport, cfg.path.as_deref())
+    transport_reason(&cfg.transport, cfg.path.as_deref(), &cfg.security)
 }
 
 /// `AnyTLS` row: the password is the only credential, and the carrier is
@@ -1346,7 +1399,7 @@ mod tests {
     }
 
     #[test]
-    fn bare_quic_transport_deferred() {
+    fn bare_quic_without_tls_refused() {
         let mut cfg = vless_cfg();
         cfg.transport = TransportConfig::Quic;
         assert!(!supported(ProtocolKind::Vless, &ProtocolConfig::Vless(cfg)));
@@ -1828,10 +1881,13 @@ mod tests {
 
     #[test]
     fn transport_positive_match_known_set() {
-        // The dispatch set of `transport::{connect, upgrade}` — bare quic has
-        // no arm. `transport_supported` matches exhaustively, so a variant
-        // added to `TransportConfig` fails to compile there instead of
-        // silently inheriting `true`; this pins the known answers.
+        // The dispatch set of `transport::{connect, upgrade}`. Bare quic is
+        // security-gated (`quic_reason`): the default fixture security has
+        // no TLS block, so it stays refused here; the TLS-carrying shapes
+        // are pinned in `quic_transport_requires_plain_tls`. The match is
+        // exhaustive, so a variant added to `TransportConfig` fails to
+        // compile there instead of silently inheriting `true`; this pins
+        // the known answers.
         for (transport, want) in [
             (TransportConfig::Tcp, true),
             (TransportConfig::Ws(WebSocketConfig::default()), true),
@@ -1846,7 +1902,7 @@ mod tests {
             (TransportConfig::Quic, false),
         ] {
             assert_eq!(
-                transport_supported(&transport, None),
+                transport_supported(&transport, None, &SecurityConfig::default()),
                 want,
                 "{transport:?} direct"
             );
@@ -1858,6 +1914,100 @@ mod tests {
                 "{transport:?} via supported"
             );
         }
+    }
+
+    #[test]
+    fn quic_transport_requires_plain_tls() {
+        // `type=quic` under plain TLS is native for all three transport
+        // protocols; without a TLS block or under REALITY it is refused by
+        // name (QUIC mandates TLS 1.3 inside the connection, and REALITY
+        // has no QUIC form).
+        let tls = SecurityConfig {
+            tls: Some(TlsConfig::Tls(TlsOpts::default())),
+            enc: None,
+        };
+        {
+            let mut cfg = vless_cfg();
+            cfg.transport = TransportConfig::Quic;
+            cfg.security = tls.clone();
+            assert!(supported(ProtocolKind::Vless, &ProtocolConfig::Vless(cfg)));
+        }
+        {
+            let mut cfg = vmess_cfg();
+            cfg.transport = TransportConfig::Quic;
+            cfg.security = tls.clone();
+            assert!(supported(ProtocolKind::Vmess, &ProtocolConfig::Vmess(cfg)));
+        }
+        {
+            let mut cfg = trojan_cfg();
+            cfg.transport = TransportConfig::Quic;
+            cfg.security = tls;
+            assert!(supported(
+                ProtocolKind::Trojan,
+                &ProtocolConfig::Trojan(cfg)
+            ));
+        }
+
+        let mut no_tls = vless_cfg();
+        no_tls.transport = TransportConfig::Quic;
+        let reason = support_reason(ProtocolKind::Vless, &ProtocolConfig::Vless(no_tls))
+            .expect("quic without TLS is refused");
+        assert_eq!(reason.as_ref(), "quic transport requires TLS security");
+
+        let mut reality = vless_cfg();
+        reality.transport = TransportConfig::Quic;
+        reality.security = SecurityConfig {
+            tls: Some(TlsConfig::Reality(RealityOpts::default())),
+            enc: None,
+        };
+        let reason = support_reason(ProtocolKind::Vless, &ProtocolConfig::Vless(reality))
+            .expect("quic under REALITY is refused");
+        assert_eq!(
+            reason.as_ref(),
+            "quic transport with REALITY security is not implemented"
+        );
+    }
+
+    #[test]
+    fn quic_transport_refuses_vision_and_encryption() {
+        // Oracle-probed upstream limits: sing-box's vision client refuses
+        // the QUIC stream wrapper by name, and no pinned core serves VLESS
+        // account encryption over QUIC (xray-core removed the transport;
+        // sing-box has no account encryption). Each composition is refused
+        // BY NAME, never silently downgraded.
+        let tls = SecurityConfig {
+            tls: Some(TlsConfig::Tls(TlsOpts::default())),
+            enc: None,
+        };
+        let base = |cfg: &mut VlessConfig| {
+            cfg.transport = TransportConfig::Quic;
+            cfg.security = tls.clone();
+        };
+
+        let mut vision = vless_cfg();
+        base(&mut vision);
+        vision.flow = Some("xtls-rprx-vision".into());
+        let reason = support_reason(ProtocolKind::Vless, &ProtocolConfig::Vless(vision))
+            .expect("vision over quic is refused");
+        assert_eq!(
+            reason.as_ref(),
+            "vless vision flow over quic transport is not implemented"
+        );
+
+        let mut enc = vless_cfg();
+        base(&mut enc);
+        // A VALID mlkem value (32-byte key segment, the grammar the
+        // normaliser accepts) so the refusal is the quic composition, not
+        // the value.
+        enc.encryption = Some(
+            "mlkem768x25519plus.native.1rtt.BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc".into(),
+        );
+        let reason = support_reason(ProtocolKind::Vless, &ProtocolConfig::Vless(enc))
+            .expect("mlkem over quic is refused");
+        assert_eq!(
+            reason.as_ref(),
+            "vless encryption over quic transport is not implemented"
+        );
     }
 
     #[test]

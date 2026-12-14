@@ -363,6 +363,29 @@ async fn vless_against_cores(
 // `io.EOF` when zero bytes were read into a field and `ErrUnexpectedEOF`
 // only mid-field; the reader now mirrors that. See `mlkem.rs` `poll_read`.
 #[case::tcp_pq_enc(vless("tcp").with_pq_enc(), CoreKind::Xray)]
+// Bare `quic` transport (sing-box only — xray-core removed the transport):
+// the QUIC dial replaces dial + security + upgrade; the VLESS header rides
+// the raw QUIC stream. Compositions sing-box does NOT serve (probed — its
+// own vision client refuses the QUIC stream wrapper by name, and it has no
+// VLESS account encryption at all) carry no row here and the capability
+// gate refuses them by name: vision over quic, mlkem encryption over quic.
+// Mux/XUDP rows run the direct probes (runner reroutes `quic` mux rows off
+// the counting-TCP-proxy pooled path, which cannot carry a QUIC dial);
+// server-side CommandMux handling is transport-agnostic.
+#[case::quic_tls(vless("quic"), CoreKind::SingBox)]
+#[case::quic_mux(vless("quic").with_mux(true), CoreKind::SingBox)]
+#[case::quic_xudp(
+    vless("quic").with_app(AppKind::Udp).with_udp(PacketMode::XUdp).with_mux(true),
+    CoreKind::SingBox
+)]
+#[case::quic_udp_raw(
+    vless("quic").with_app(AppKind::Udp).with_udp(PacketMode::Raw),
+    CoreKind::SingBox
+)]
+#[case::quic_udp_packetaddr(
+    vless("quic").with_app(AppKind::Udp).with_udp(PacketMode::PacketAddr),
+    CoreKind::SingBox
+)]
 #[tokio::test]
 async fn vless_single_core(
     #[case] case: CaseSpec,
