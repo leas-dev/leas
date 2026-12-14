@@ -168,19 +168,13 @@ pub struct DisplayRowData {
     /// The Fast column: the TRANSPORT measurement (spec D2).
     fast_str: String,
     fast_style: Style,
-    /// The Auth column: the quad-state success flag's glyph (spec D3).
-    auth_str: String,
-    auth_style: Style,
-    /// The representative link's ring as `successes/attempts` (spec
-    /// `2026-10-20-stab-alive-design` D5) — the SAME link the Test cell
-    /// describes, so the two columns cannot disagree about whose numbers the
+    /// The representative link's ring as `successes/attempts`, plus the
+    /// success-streak suffix `·n` when the endpoint is currently Alive
+    /// (spec `2026-10-20-stab-alive-design` D5) — the SAME link the Test
+    /// cell describes, so the two cannot disagree about whose numbers the
     /// row shows. `—` when the ring has no samples.
     stab_str: String,
     stab_style: Style,
-    /// The success streak of the representative link's ring; blank unless the
-    /// endpoint is currently Alive.
-    streak_str: String,
-    streak_style: Style,
     /// The Speed column: the representative link's peak download rate in
     /// MiB/s — the SAME link the Test/Stab cells describe.
     speed_str: String,
@@ -226,12 +220,8 @@ impl Default for DisplayRowData {
             test_style: Style::default(),
             fast_str: String::new(),
             fast_style: Style::default(),
-            auth_str: String::new(),
-            auth_style: Style::default(),
             stab_str: String::new(),
             stab_style: Style::default(),
-            streak_str: String::new(),
-            streak_style: Style::default(),
             speed_str: String::new(),
             speed_style: Style::default(),
             outbound_addr: String::new(),
@@ -281,17 +271,15 @@ impl DataTableRow for DisplayRowData {
                 1 => (self.inbound_flag.as_str(), self.inbound_flag_style),
                 2 => (self.address_str.as_str(), self.address_style),
                 3 => (self.port_str.as_str(), self.port_style),
-                4 | 7 | 14 => ("│", self.border_style),
+                4 | 7 | 12 => ("│", self.border_style),
                 5 => (self.protocol_str.as_str(), self.protocol_style),
                 6 => (self.config_str.as_str(), self.config_style),
                 8 => (self.fast_str.as_str(), self.fast_style),
-                9 => (self.auth_str.as_str(), self.auth_style),
-                10 => (self.test_str.as_str(), self.test_style),
-                11 => (self.stab_str.as_str(), self.stab_style),
-                12 => (self.streak_str.as_str(), self.streak_style),
-                13 => (self.speed_str.as_str(), self.speed_style),
-                15 => (self.outbound_flag.as_str(), self.row_style),
-                16 => (self.outbound_addr.as_str(), self.exit_style),
+                9 => (self.test_str.as_str(), self.test_style),
+                10 => (self.stab_str.as_str(), self.stab_style),
+                11 => (self.speed_str.as_str(), self.speed_style),
+                13 => (self.outbound_flag.as_str(), self.row_style),
+                14 => (self.outbound_addr.as_str(), self.exit_style),
                 _ => ("", self.row_style),
             };
             let max_w = col_widths.get(i).copied().unwrap_or(0) as usize;
@@ -678,6 +666,25 @@ fn write_test_cell(
             }
         }
     }
+    // Decisive auth states prefix the verdict: a failed auth is the reason
+    // behind `[real]`, and an unobserved ack with no delay says the probe
+    // never got its answer. `Ok` needs no glyph beside a delay (the delay
+    // implies it), `·` is a family fact, and blank stays blank. Skipped
+    // when it would push the content past the 8-cell column.
+    let auth_prefix = representative.and_then(|l| l.latency.auth).and_then(|raw| {
+        match leas_db::models::AuthState::from_i64(raw) {
+            Some(state @ leas_db::models::AuthState::Failed) => Some(auth_glyph(state)),
+            Some(state @ leas_db::models::AuthState::Unknown) if delay.is_none() => {
+                Some(auth_glyph(state))
+            }
+            _ => None,
+        }
+    });
+    if let Some(glyph) = auth_prefix
+        && out.trim().chars().count() < 8
+    {
+        out.insert_str(0, glyph);
+    }
     style
 }
 
@@ -746,7 +753,7 @@ pub const fn auth_glyph(state: leas_db::models::AuthState) -> &'static str {
 fn write_fast_cell_content(out: &mut String, delay: Option<i32>, theme: &opaline::Theme) -> Style {
     out.clear();
     let Some(d) = delay else {
-        for _ in 0..6 {
+        for _ in 0..4 {
             out.push(' ');
         }
         return Style::default();
@@ -759,7 +766,9 @@ fn write_fast_cell_content(out: &mut String, delay: Option<i32>, theme: &opaline
         ThemeStyles::test_delay_ok(theme)
     };
     let mut buf = FmtBuf::<16>::default();
-    let text = buf.put(format_args!("{d}"));
+    // Saturate at 9999: the 4-cell column cannot spell five digits, and a
+    // truncated `29751` -> `2975` would read as a measurement it never was.
+    let text = buf.put(format_args!("{}", d.min(9999)));
     push_centered(out, text, 4);
     style
 }
@@ -808,41 +817,6 @@ fn write_fast_cell(
         representative.and_then(|l| l.latency.fast_delay)
     };
     write_fast_cell_content(out, delay, theme)
-}
-
-/// Compute the Auth cell for one endpoint row: the quad-state success flag's
-/// glyph.
-///
-/// The representative link's own flag — again the SAME link the Real cell
-/// describes. A row whose flag was never observed renders blanks: "never
-/// observed" is not "unknown" (the ack was possible but not seen in time),
-/// and a `?` on an unprobed row would claim a probe ran.
-fn write_auth_cell(
-    out: &mut String,
-    row: &EndpointRow,
-    representative: Option<usize>,
-    theme: &opaline::Theme,
-) -> Style {
-    out.clear();
-    let representative = representative.and_then(|i| row.links.get(i));
-    let Some(state) = representative
-        .and_then(|l| l.latency.auth)
-        .and_then(leas_db::models::AuthState::from_i64)
-    else {
-        for _ in 0..3 {
-            out.push(' ');
-        }
-        return Style::default();
-    };
-    let style = match state {
-        leas_db::models::AuthState::Ok => ThemeStyles::test_delay_ok(theme),
-        leas_db::models::AuthState::Failed => ThemeStyles::test_delay_bad(theme),
-        leas_db::models::AuthState::NotApplicable | leas_db::models::AuthState::Unknown => {
-            ThemeStyles::hint(theme)
-        }
-    };
-    out.push_str(auth_glyph(state));
-    style
 }
 
 /// The facts the Real cell's label precedence reads.
@@ -955,7 +929,7 @@ fn write_test_cell_content(
                 ThemeStyles::test_delay_ok(theme)
             };
             let mut buf = FmtBuf::<16>::default();
-            let text = buf.put(format_args!("{d}"));
+            let text = buf.put(format_args!("{}", d.min(9999)));
             push_centered(out, text, 4);
             style
         }
@@ -1067,6 +1041,7 @@ fn write_stab_cell(
     row: &EndpointRow,
     representative: Option<usize>,
     theme: &opaline::Theme,
+    streak: Option<u8>,
 ) -> Style {
     out.clear();
     let Some(link) = representative.and_then(|i| row.links.get(i)) else {
@@ -1078,6 +1053,9 @@ fn write_stab_cell(
         return ThemeStyles::hint(theme);
     }
     let _ = write!(out, "{successes}/{len}");
+    if let Some(streak) = streak {
+        let _ = write!(out, "·{streak}");
+    }
     if u32::from(len) * 4 <= successes * 5 {
         ThemeStyles::test_delay_ok(theme)
     } else if successes * 2 >= u32::from(len) {
@@ -1212,22 +1190,17 @@ fn is_default_mimic_port(row: &EndpointRow, representative: Option<usize>) -> bo
     default_mimic_ports(transport).contains(&row.endpoint.port)
 }
 
-/// Streak cell: consecutive successful real probes for a currently Alive
-/// endpoint's representative link. Any other endpoint, and any link carrying
-/// a real/name error, renders blank — the streak is a health claim, not a
-/// history.
-fn write_streak_cell(
-    out: &mut String,
+/// The representative link's success streak, when it may be shown:
+/// consecutive successful real probes for a currently Alive endpoint. Any
+/// other endpoint, and any link carrying a real/name error, shows no suffix
+/// — the streak is a health claim, not a history.
+fn representative_streak(
     row: &EndpointRow,
     representative: Option<usize>,
     state: &AppState,
-    theme: &opaline::Theme,
-) -> Style {
+) -> Option<u8> {
     use leas_db::models::ProfileErr;
-    out.clear();
-    let Some(link) = representative.and_then(|i| row.links.get(i)) else {
-        return Style::default();
-    };
+    let link = representative.and_then(|i| row.links.get(i))?;
     let real_error = link
         .error
         .as_ref()
@@ -1241,14 +1214,10 @@ fn write_streak_cell(
     .unwrap_or(0);
     let mask = link.stab_mask.cast_unsigned();
     if real_error || !fresh || leas_db::endpoint_rank::stab_latest_ok(mask, len) != Some(true) {
-        return Style::default();
+        return None;
     }
     let streak = leas_db::endpoint_rank::stab_streak(mask, len);
-    if streak == 0 {
-        return Style::default();
-    }
-    let _ = write!(out, "{streak}");
-    ThemeStyles::test_delay_ok(theme)
+    (streak > 0).then_some(streak)
 }
 
 #[cfg(test)]
@@ -1275,18 +1244,10 @@ fn compute_fast_cell(row: &EndpointRow, resolved: bool, theme: &opaline::Theme) 
 }
 
 #[cfg(test)]
-fn compute_auth_cell(row: &EndpointRow, resolved: bool, theme: &opaline::Theme) -> (String, Style) {
-    let mut text = String::new();
-    let representative = row.representative_link_index(!resolved);
-    let style = write_auth_cell(&mut text, row, representative, theme);
-    (text, style)
-}
-
-#[cfg(test)]
 fn compute_stab_cell(row: &EndpointRow, resolved: bool, theme: &opaline::Theme) -> (String, Style) {
     let mut text = String::new();
     let representative = row.representative_link_index(!resolved);
-    let style = write_stab_cell(&mut text, row, representative, theme);
+    let style = write_stab_cell(&mut text, row, representative, theme, None);
     (text, style)
 }
 
@@ -1299,19 +1260,6 @@ fn compute_speed_cell(
     let mut text = String::new();
     let representative = row.representative_link_index(!resolved);
     let style = write_speed_cell(&mut text, row, representative, theme);
-    (text, style)
-}
-
-#[cfg(test)]
-fn compute_streak_cell(
-    row: &EndpointRow,
-    resolved: bool,
-    state: &AppState,
-    theme: &opaline::Theme,
-) -> (String, Style) {
-    let mut text = String::new();
-    let representative = row.representative_link_index(!resolved);
-    let style = write_streak_cell(&mut text, row, representative, state, theme);
     (text, style)
 }
 
@@ -1628,9 +1576,13 @@ fn build_display_rows(
         };
         d.test_style = write_test_cell(&mut d.test_str, row, resolved, representative, theme);
         d.fast_style = write_fast_cell(&mut d.fast_str, row, representative, theme);
-        d.auth_style = write_auth_cell(&mut d.auth_str, row, representative, theme);
-        d.stab_style = write_stab_cell(&mut d.stab_str, row, representative, theme);
-        d.streak_style = write_streak_cell(&mut d.streak_str, row, representative, state, theme);
+        d.stab_style = write_stab_cell(
+            &mut d.stab_str,
+            row,
+            representative,
+            theme,
+            representative_streak(row, representative, state),
+        );
         d.speed_style = write_speed_cell(&mut d.speed_str, row, representative, theme);
 
         // Exit IP: the ACTIVE link's persisted real-ping IP wins (survives
@@ -1839,11 +1791,11 @@ fn build_display_rows(
 /// `Stab` sits directly after `Real`: the two cells describe the SAME
 /// representative link, and the spec requires them adjacent.
 ///
-/// The Fast and Auth columns sit BEFORE `Real` (spec D17): the transport
-/// measurement and the auth flag are the two facts a row has BEFORE its
-/// verdict, so a reader sees "the server answered in 12 ms, the config was
-/// accepted, the real probe failed" left to right.
-const GRID_COLUMNS: [(usize, &str, u16); 17] = [
+/// The Fast column sits BEFORE `Real` (spec D17): the transport
+/// measurement is the fact a row has BEFORE its verdict, so a reader sees
+/// "the server answered in 12 ms, the real probe failed" left to right.
+/// A decisive auth state prefixes the Real cell instead of a column.
+const GRID_COLUMNS: [(usize, &str, u16); 15] = [
     (0, "", 2),         // status glyph + expand chevron in the gap cell
     (1, "Flag", 5),     // inbound flag
     (2, "Address", 24), // host (full width; the chevron moved to column 0)
@@ -1851,31 +1803,29 @@ const GRID_COLUMNS: [(usize, &str, u16); 17] = [
     (4, "│", 1),        // separator: Port │ Protocol
     (5, "Protocol", PROTOCOL_WIDTH as u16),
     (6, "Config", CONFIG_WIDTH as u16),
-    (7, "│", 1),     // separator: Config │ Fast
-    (8, "Fast", 6),  // the transport span (spec D2)
-    (9, "Auth", 4),  // the quad-state success flag (spec D3)
-    (10, "Real", 7), // the real span, or the failure marker
-    (11, "Stab", 7), // representative link's ring, successes/attempts
-    (12, "Streak", 6),
-    (13, "Speed", 7), // representative link's peak download rate
-    (14, "│", 1),     // separator: Speed │ Out
-    (15, "Out", 5),   // exit flag
-    (16, "Exit", 14), // exit IP
+    (7, "│", 1),      // separator: Config │ Fast
+    (8, "Fast", 4),   // the transport span (spec D2); saturates at 9999
+    (9, "Real", 8),   // real span/marker, decisive auth glyph prefixed
+    (10, "Stab", 8),  // ring successes/attempts + streak suffix when Alive
+    (11, "Speed", 6), // representative link's peak download rate
+    (12, "│", 1),     // separator: Speed │ Out
+    (13, "Out", 5),   // exit flag
+    (14, "Exit", 14), // exit IP
 ];
 
 /// The Profiles grid's header, cached per `(pane width, header role)`.
 ///
 /// Width-aware drop (tui-polish D7, re-derived for the §7 grid): the inner
 /// width decides which columns survive. `Real` is protected — a row without
-/// its verdict is useless. Drop order: Exit, Out, Streak, Stab, Auth,
-/// Fast, Speed; then Address shrinks toward a 12-cell floor. The three
+/// its verdict is useless. Drop order: Exit, Out, Stab, Fast, Speed;
+/// then Address shrinks toward a 12-cell floor. The three
 /// separator columns are structural and stay. Surviving columns carry their
 /// LOGICAL id through `order`, so a drop never shifts another column's
 /// meaning.
 ///
 /// The geometry is derived from the pane width alone, so the frame reuses it:
 /// rebuilding per draw cost a widths `Vec`, an order `Vec` and one `Vec<Span>`
-/// per header line (18 of them) on every single frame.
+/// per header line (15 of them) on every single frame.
 #[derive(Default)]
 pub struct GridHeaderCache {
     width: u16,
@@ -1900,7 +1850,7 @@ impl GridHeaderCache {
             *slot = *w;
         }
         let inner_w = width.saturating_sub(2); // frameless inset
-        for &drop in &[16usize, 15, 12, 11, 9, 8, 13] {
+        for &drop in &[14usize, 13, 10, 8, 11] {
             if widths.iter().sum::<u16>() > inner_w {
                 widths[drop] = 0;
             }
@@ -2681,11 +2631,9 @@ mod tests {
         });
 
         let (fast, _) = compute_fast_cell(&row, true, &theme);
-        let (auth, _) = compute_auth_cell(&row, true, &theme);
         let (real, _) = compute_test_cell(&row, true, &theme);
         assert!(fast.contains("12"), "the transport span shows: {fast:?}");
         assert_eq!(real, "[real]", "the real verdict shows the marker");
-        assert_eq!(auth, "   ", "no auth observation renders blanks");
     }
 
     /// A `[fast]` marker SUPPRESSES the Fast column's number.
@@ -2729,19 +2677,22 @@ mod tests {
         assert_eq!(real, "[fast]", "and the marker stands: {real:?}");
     }
 
-    /// The Auth cell's four states (spec D3), and the fifth: never observed.
+    /// Decisive auth states prefix the Real cell (the folded Auth column):
+    /// `Failed` always, `Unknown` only with no delay. `Ok` beside a delay,
+    /// `·`, and never-observed render no glyph — the delay implies the ack,
+    /// and blank must never claim a probe ran.
     #[test]
-    fn the_auth_cell_renders_the_quad_state_glyphs() {
+    fn decisive_auth_states_prefix_the_real_cell() {
         use crate::ops::profiles::test_support::fake_row;
         use leas_db::models::{AuthState, Latency};
         let theme = crate::ui::theme::load("tokyo-night").unwrap();
         let mut row = fake_row(1, "1.2.3.4", 1);
 
-        for (state, glyph) in [
-            (AuthState::Ok, "✓"),
-            (AuthState::Failed, "✗"),
-            (AuthState::NotApplicable, "·"),
-            (AuthState::Unknown, "?"),
+        for (state, expect) in [
+            (AuthState::Ok, "30"),
+            (AuthState::Failed, "✗ 30"),
+            (AuthState::NotApplicable, "30"),
+            (AuthState::Unknown, "30"),
         ] {
             row.links[0].latency = Latency {
                 real_delay: Some(30),
@@ -2749,16 +2700,23 @@ mod tests {
                 ip: None,
                 auth: state.as_i64(),
             };
-            let (text, _) = compute_auth_cell(&row, true, &theme);
-            assert_eq!(text, glyph, "the {state:?} state renders {glyph}");
+            let (text, _) = compute_test_cell(&row, true, &theme);
+            assert_eq!(text.trim(), expect, "the {state:?} state beside a delay");
         }
 
-        // Never observed: a blank, NOT the `unknown` glyph. "Never probed" and
-        // "probed, but the ack did not arrive in time" are different facts.
+        // Unknown with no delay: the ack never arrived and nothing else did.
+        row.links[0].latency = Latency {
+            auth: AuthState::Unknown.as_i64(),
+            ..Latency::default()
+        };
+        let (text, _) = compute_test_cell(&row, true, &theme);
+        assert_eq!(text.trim(), "?", "unknown without a delay prefixes");
+
+        // Never observed: no glyph, NOT `?`. "Never probed" and "probed, but
+        // the ack did not arrive in time" are different facts.
         row.links[0].latency = Latency::real(30);
-        let (text, _) = compute_auth_cell(&row, true, &theme);
-        assert_eq!(text, "   ", "a row with no auth observation renders blanks");
-        assert_ne!(text.trim(), "?", "never observed is not unknown");
+        let (text, _) = compute_test_cell(&row, true, &theme);
+        assert_eq!(text.trim(), "30", "never observed renders no prefix");
     }
 
     /// A row with no transport measurement renders blanks in the Fast cell.
@@ -2784,30 +2742,24 @@ mod tests {
     /// the merged pipeline's D17): `Stab` sits directly AFTER `Real` — the
     /// two cells describe the same representative link, and the adjacency is
     /// the product requirement. The merged pipeline's two new columns sit
-    /// BEFORE `Real`: the transport measurement and the auth flag are the
-    /// facts a row has before its verdict.
+    /// BEFORE `Real`: the transport measurement is the fact a row has
+    /// before its verdict.
     #[test]
     fn the_grid_puts_stab_right_after_real() {
         let labels: Vec<&str> = GRID_COLUMNS.iter().map(|&(_, label, _)| label).collect();
         assert_eq!(
             labels,
             [
-                "", "Flag", "Address", "Port", "│", "Protocol", "Config", "│", "Fast", "Auth",
-                "Real", "Stab", "Streak", "Speed", "│", "Out", "Exit"
+                "", "Flag", "Address", "Port", "│", "Protocol", "Config", "│", "Fast", "Real",
+                "Stab", "Speed", "│", "Out", "Exit"
             ],
         );
         let real_pos = GRID_COLUMNS.iter().position(|&(_, l, _)| l == "Real");
         let stab_pos = GRID_COLUMNS.iter().position(|&(_, l, _)| l == "Stab");
         assert_eq!(stab_pos, real_pos.map(|p| p + 1), "adjacency, numerically");
-        let streak_pos = GRID_COLUMNS.iter().position(|&(_, l, _)| l == "Streak");
-        assert_eq!(streak_pos, stab_pos.map(|p| p + 1), "Streak follows Stab");
-        // The Fast column precedes the Auth column, which precedes Real.
+        // The Fast column precedes Real: transport fact before verdict.
         let fast_pos = GRID_COLUMNS.iter().position(|&(_, l, _)| l == "Fast");
-        let auth_pos = GRID_COLUMNS.iter().position(|&(_, l, _)| l == "Auth");
-        assert!(
-            fast_pos < auth_pos && auth_pos < real_pos,
-            "Fast │ Auth │ Real"
-        );
+        assert!(fast_pos < real_pos, "Fast │ Real");
     }
 
     /// The row's Stab cell (spec `2026-10-20-stab-alive-design` D5) describes
@@ -2906,12 +2858,8 @@ mod tests {
             test_style: Style::default(),
             fast_str: String::new(),
             fast_style: Style::default(),
-            auth_str: String::new(),
-            auth_style: Style::default(),
             stab_str: String::new(),
             stab_style: Style::default(),
-            streak_str: String::new(),
-            streak_style: Style::default(),
             speed_str: String::new(),
             speed_style: Style::default(),
             outbound_addr: String::new(),
@@ -4133,10 +4081,10 @@ mod tests {
         assert_eq!(data.matches('│').count(), 3, "row separators: {data:?}");
     }
 
-    /// The Streak cell: only a currently Alive link shows a run, and a real
-    /// error erases it.
+    /// The streak suffix: only a currently Alive link shows a run, and a
+    /// real error erases it. The Stab cell carries it as `·n`.
     #[tokio::test]
-    async fn streak_cell_is_blank_outside_alive_or_after_a_real_error() {
+    async fn streak_suffix_shows_only_for_an_alive_link() {
         use crate::ops::profiles::test_support::fake_row;
         use leas_db::models::{ErrorInfo, ProfileErr};
         let state = crate::ops::profiles::test_support::test_state(Vec::new()).await;
@@ -4145,8 +4093,21 @@ mod tests {
         row.links[0].last_seen_at = leas_db::models::now_epoch();
         row.links[0].stab_mask = 0b111;
         row.links[0].stab_len = 3;
-        let (text, _) = compute_streak_cell(&row, true, &state, &theme);
-        assert_eq!(text, "3", "three trailing successes");
+        let rep = row.representative_link_index(false);
+        assert_eq!(
+            representative_streak(&row, rep, &state),
+            Some(3),
+            "three trailing successes"
+        );
+        let mut text = String::new();
+        write_stab_cell(
+            &mut text,
+            &row,
+            rep,
+            &theme,
+            representative_streak(&row, rep, &state),
+        );
+        assert_eq!(text, "3/3·3", "the streak rides the Stab cell as a suffix");
 
         row.links[0].error = Some(ErrorInfo {
             kind: ProfileErr::Real,
@@ -4154,12 +4115,18 @@ mod tests {
             stage: None,
             cause: None,
         });
-        let (text, _) = compute_streak_cell(&row, true, &state, &theme);
-        assert_eq!(text, "", "a real error has no streak");
+        assert_eq!(
+            representative_streak(&row, rep, &state),
+            None,
+            "a real error has no streak"
+        );
 
         row.links[0].error = None;
         row.links[0].stab_mask = 0b011;
-        let (text, _) = compute_streak_cell(&row, true, &state, &theme);
-        assert_eq!(text, "", "a failed newest sample has no streak");
+        assert_eq!(
+            representative_streak(&row, rep, &state),
+            None,
+            "a failed newest sample has no streak"
+        );
     }
 }
