@@ -359,11 +359,10 @@ fn white_tokens(info: Option<&EndpointInfo>) -> &'static str {
     let Some(info) = info else {
         return EMPTY;
     };
-    let sni = info.sni_whitelisted.unwrap_or(false)
-        || info.host_features.sni_whitelisted
-        || info.host_features.ip_whitelisted
-        || info.host_features.cidr_whitelisted;
-    let cidr = info.host_features.ip_whitelisted || info.host_features.cidr_whitelisted;
+    // SNI and CIDR are different owners' verdicts (protocol vs endpoint):
+    // never OR one into the other — `cidr_hit`/`sni_hit` are the shared law.
+    let sni = info.sni_hit();
+    let cidr = info.cidr_hit();
     match (sni, cidr) {
         (true, true) => "SNI+CIDR",
         (true, false) => "SNI",
@@ -610,6 +609,43 @@ mod tests {
             "below 100 cols the aggregate block must sit below the facts \
              (wide row {db_row_wide}, narrow row {db_row_narrow})"
         );
+    }
+
+    /// The two verdicts are different owners': a CIDR-only hit must never
+    /// spell itself "SNI" (the old token `ORed` the IP/CIDR flags into SNI).
+    #[test]
+    fn white_tokens_keep_cidr_and_sni_separate() {
+        use leas_host_features::HostFeatures;
+        let info = |host_features: HostFeatures| EndpointInfo {
+            host_features,
+            ..EndpointInfo::default()
+        };
+        assert_eq!(
+            white_tokens(Some(&info(HostFeatures {
+                sni_whitelisted: false,
+                ip_whitelisted: true,
+                cidr_whitelisted: true,
+            }))),
+            "CIDR",
+            "sni_whitelisted None + ip/cidr hits is CIDR only, never SNI+CIDR"
+        );
+        assert_eq!(
+            white_tokens(Some(&info(HostFeatures {
+                sni_whitelisted: true,
+                ip_whitelisted: false,
+                cidr_whitelisted: false,
+            }))),
+            "SNI"
+        );
+        assert_eq!(
+            white_tokens(Some(&info(HostFeatures {
+                sni_whitelisted: true,
+                ip_whitelisted: false,
+                cidr_whitelisted: true,
+            }))),
+            "SNI+CIDR"
+        );
+        assert_eq!(white_tokens(None), "—");
     }
 
     /// The Leas URL carries both identities the Real Test logs name.

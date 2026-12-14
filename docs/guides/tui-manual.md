@@ -58,13 +58,12 @@ per-link panel.
 | Column | Width | Content |
 | --- | --- | --- |
 | (status) | 2 | Connection status or test indicator; also carries the expand chevron in its gap cell |
-| `Flag` | 5 | Inbound country as `<flag emoji> <ISO>` (e.g. `🇳🇱 NL`) when the terminal renders flag emoji, bare `<ISO>` when it does not (`LEAS_NO_FLAGS`/`NO_EMOJI` force the fallback); `—` unknown |
-| `Address` | 30 | Host, full width. A DNS name whose subdomain overflows elides the subdomain's tail, keeping the registrable domain (`jp-tyo-05….synthetic-node.example`); IP literals right-truncate with `…` |
+| `Flag` | 5 | Inbound country as `<flag emoji> <ISO>` (e.g. `🇳🇱 NL`) when the terminal renders flag emoji, bare `<ISO>` when it does not (`LEAS_NO_FLAGS`/`NO_EMOJI` force the fallback); `—` unknown. Accent-bold when a known exit IP is not one of the resolved inbound addresses (multi-hop); plain when the exit is unknown or matches an inbound address |
+| `Address` | 24 | Host, full width. A DNS name whose subdomain overflows elides the subdomain's tail, keeping the registrable domain (`jp-tyo-05….synthetic-node.example`); IP literals right-truncate with `…`. Green when the resolved IP is on the IP/CIDR whitelist |
 | `Port` | 6 | Port, right-aligned. Green when it is a conventional mimic port for the representative link's transport: `tcp`/`ws`/`httpupgrade` → any web port (`80`, `443`, `8080`, `8443`, `8880`, `2052`/`2053`, `2082`/`2083`, `2086`/`2087`, `2095`/`2096`); `grpc`/`http`/`xhttp`/`quic`/`kcp` → the TLS set (`443`, `8443`, `2053`, `2083`, `2087`, `2096`). Display hint only; it never affects ordering or testing |
-| `White` | 9 | Whitelist membership tokens: `SNI` / `CIDR` / `SNI+CIDR` / `—`. A DNS-unresolved endpoint is reported in the `Real` cell as `[name]` |
-| `│` | 1 | Separator between `White` and `Protocol` |
-| `Protocol` | 10 | Protocol kind (e.g. `vless`, `vmess`), right-aligned |
-| `Config` | 14 | Transport/security pair (e.g. `tcp/reality`), left-aligned; `~` marks a substituted ClientHello |
+| `│` | 1 | Separator between `Port` and `Protocol` |
+| `Protocol` | 10 | Protocol kind (e.g. `vless`, `vmess`), right-aligned. Green when the representative link's SNI is whitelisted |
+| `Config` | 14 | Transport/security pair (e.g. `tcp/reality`), left-aligned; `~` marks a substituted ClientHello. Green on the same SNI verdict as `Protocol` |
 | `│` | 1 | Separator between `Config` and `Fast` |
 | `Fast` | 6 | The transport measurement (e.g. ` 12`), coloured green below 500 ms, yellow at 500 ms or more, red at 1000 ms or more. Independent of `Real`: a row whose transport answered but whose config did not shows a number here beside `Real`'s failure marker. A row with no transport measurement shows blanks. A `[fast]` marker in `Real` suppresses the number, because the marker means the transport did not come up |
 | `Auth` | 4 | The config's acceptance flag from the probe's protocol phase: `✓` accepted, `✗` positive rejection evidence (EOF during the VLESS response-header peel, an auth error, a framing error), `·` the family has no server ack (Trojan, classic-AEAD SS) or the engine cannot serve the row, `?` an ack was possible but not observed in time. Blank means never observed, which is not the same fact as `?`. Never changes the row's place in the order |

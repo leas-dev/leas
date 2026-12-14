@@ -411,6 +411,11 @@ pub struct AppState {
     /// `&self`; the UI loop is single-threaded and only this cache sits
     /// behind the cell.
     pub display_rows_cache: RefCell<crate::ui::profiles::DisplayRowsCache>,
+    /// Representative-link SNI whitelist verdicts, memoised per
+    /// (checker, endpoint, protocol): `link_sni`/`sni_features` allocate, so
+    /// the bench-hot display rebuild must read a bool, never re-derive.
+    /// Checker identity is in the key; the checker loads once per process.
+    pub sni_whitelist_memo: RefCell<std::collections::HashMap<(usize, i64, i64), bool>>,
     /// Profiles grid header cache: the column definitions and the
     /// positional -> logical order for one pane width. The header is a pure
     /// function of the width and the header role, so rebuilding it per frame
@@ -977,6 +982,7 @@ impl AppState {
             dns_selected: 0,
             dns_pool_stamps: std::collections::HashSet::new(),
             display_rows_cache: RefCell::new(crate::ui::profiles::DisplayRowsCache::default()),
+            sni_whitelist_memo: RefCell::new(std::collections::HashMap::new()),
             grid_header_cache: RefCell::new(crate::ui::profiles::GridHeaderCache::default()),
         };
         // Cheap constructors — no I/O until first lookup.

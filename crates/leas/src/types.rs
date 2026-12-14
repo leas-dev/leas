@@ -479,6 +479,23 @@ pub struct EndpointInfo {
     pub resolved_at_secs: Option<i64>,
 }
 
+impl EndpointInfo {
+    /// Endpoint CIDR verdict (exact-IP or CIDR list): the ONE spelling the
+    /// grid's Address green and the Details whitelist token both read.
+    #[must_use]
+    pub const fn cidr_hit(&self) -> bool {
+        self.host_features.ip_whitelisted || self.host_features.cidr_whitelisted
+    }
+
+    /// Endpoint SNI verdict for the Details token. The grid does NOT read
+    /// this: its Protocol/Config green is the representative link's verdict,
+    /// memoised in `AppState` (see profiles).
+    #[must_use]
+    pub fn sni_hit(&self) -> bool {
+        self.sni_whitelisted.unwrap_or(false) || self.host_features.sni_whitelisted
+    }
+}
+
 /// Which Source form the Sources tab opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SourceFormKind {

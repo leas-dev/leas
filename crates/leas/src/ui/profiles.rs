@@ -157,8 +157,6 @@ pub struct DisplayRowData {
     address_str: String,
     /// Right-aligned port (spec §7 col 5).
     port_str: String,
-    /// Whitelist tokens `SNI` / `CIDR` / `SNI+CIDR` / `—` (9 cells).
-    white_str: String,
     /// Protocol kind (`vless`, `vmess`, …) — left aligned.
     protocol_str: String,
     /// Transport/security pair (`tcp/reality`, …) — left aligned.
@@ -198,8 +196,9 @@ pub struct DisplayRowData {
     row_style: Style,
     /// Per-column colour map (spec D12): one style per styled column.
     address_style: Style,
+    inbound_flag_style: Style,
+    exit_style: Style,
     port_style: Style,
-    white_style: Style,
     protocol_style: Style,
     config_style: Style,
     border_style: Style,
@@ -221,7 +220,6 @@ impl Default for DisplayRowData {
             inbound_flag: String::new(),
             address_str: String::new(),
             port_str: String::new(),
-            white_str: String::new(),
             protocol_str: String::new(),
             config_str: String::new(),
             test_str: String::new(),
@@ -242,8 +240,9 @@ impl Default for DisplayRowData {
             expanded: false,
             row_style: Style::default(),
             address_style: Style::default(),
+            inbound_flag_style: Style::default(),
+            exit_style: Style::default(),
             port_style: Style::default(),
-            white_style: Style::default(),
             protocol_style: Style::default(),
             config_style: Style::default(),
             border_style: Style::default(),
@@ -279,21 +278,20 @@ impl DataTableRow for DisplayRowData {
             let logical = col_order.get(i).copied().unwrap_or(i);
             let (text, style) = match logical {
                 0 => (self.indicator.as_str(), self.indicator_fg),
-                1 => (self.inbound_flag.as_str(), self.row_style),
+                1 => (self.inbound_flag.as_str(), self.inbound_flag_style),
                 2 => (self.address_str.as_str(), self.address_style),
                 3 => (self.port_str.as_str(), self.port_style),
-                4 => (self.white_str.as_str(), self.white_style),
-                5 | 8 | 15 => ("│", self.border_style),
-                6 => (self.protocol_str.as_str(), self.protocol_style),
-                7 => (self.config_str.as_str(), self.config_style),
-                9 => (self.fast_str.as_str(), self.fast_style),
-                10 => (self.auth_str.as_str(), self.auth_style),
-                11 => (self.test_str.as_str(), self.test_style),
-                12 => (self.stab_str.as_str(), self.stab_style),
-                13 => (self.streak_str.as_str(), self.streak_style),
-                14 => (self.speed_str.as_str(), self.speed_style),
-                16 => (self.outbound_flag.as_str(), self.row_style),
-                17 => (self.outbound_addr.as_str(), self.address_style),
+                4 | 7 | 14 => ("│", self.border_style),
+                5 => (self.protocol_str.as_str(), self.protocol_style),
+                6 => (self.config_str.as_str(), self.config_style),
+                8 => (self.fast_str.as_str(), self.fast_style),
+                9 => (self.auth_str.as_str(), self.auth_style),
+                10 => (self.test_str.as_str(), self.test_style),
+                11 => (self.stab_str.as_str(), self.stab_style),
+                12 => (self.streak_str.as_str(), self.streak_style),
+                13 => (self.speed_str.as_str(), self.speed_style),
+                15 => (self.outbound_flag.as_str(), self.row_style),
+                16 => (self.outbound_addr.as_str(), self.exit_style),
                 _ => ("", self.row_style),
             };
             let max_w = col_widths.get(i).copied().unwrap_or(0) as usize;
@@ -1325,13 +1323,6 @@ fn flag_cell(iso: Option<&str>, flags_ok: bool) -> String {
 }
 
 #[cfg(test)]
-fn white_cell(cidr: bool, sni: bool) -> String {
-    let mut text = String::new();
-    write_white_cell(&mut text, cidr, sni);
-    text
-}
-
-#[cfg(test)]
 fn protocol_cell(row: &EndpointRow, dns_unresolved: bool) -> String {
     let mut text = String::new();
     let representative = row.representative_link_index(dns_unresolved);
@@ -1345,6 +1336,58 @@ fn config_cell(row: &EndpointRow, dns_unresolved: bool) -> String {
     let representative = row.representative_link_index(dns_unresolved);
     write_config_cell(&mut text, row, representative);
     text
+}
+
+/// Multi-hop inbound flag: the exit IP is known, the inbound set is known,
+/// and the exit is not one of the inbound addresses — the traffic entered
+/// at one address and left at another. No exit IP (no outbound flag either)
+/// and a same-address exit are the plain cases: no highlight.
+fn inbound_flag_highlight(
+    inbound: &[std::net::IpAddr],
+    outbound: Option<std::net::IpAddr>,
+) -> bool {
+    outbound.is_some_and(|out| !inbound.is_empty() && !inbound.contains(&out))
+}
+
+/// The representative link's SNI whitelist verdict: the SNI the handshake
+/// presents (`extract_sni` — the enrichment owner's one law), judged by the
+/// loaded checker. Memoised on `AppState` per (checker, endpoint, protocol)
+/// because `link_sni`+`sni_features` allocate and this runs inside the
+/// display rebuild, which must stay allocation-free after first sight.
+/// No checker, no protocol, or no presentable SNI is no verdict.
+fn representative_sni_whitelisted(
+    state: &AppState,
+    row: &EndpointRow,
+    representative: Option<usize>,
+) -> bool {
+    let Some(checker) = &state.host_features else {
+        return false;
+    };
+    let Some((link, proto)) = representative
+        .and_then(|idx| row.links.get(idx))
+        .and_then(|l| row.protocols.get(&l.protocol_id).map(|p| (l, p)))
+    else {
+        return false;
+    };
+    let key = (
+        std::sync::Arc::as_ptr(checker).cast::<u8>() as usize,
+        row.endpoint.id.get(),
+        link.protocol_id.get(),
+    );
+    if let Some(hit) = state.sni_whitelist_memo.borrow().get(&key) {
+        return *hit;
+    }
+    let hit = crate::ops::enrich::extract_sni(proto, &row.endpoint.dns_name())
+        .and_then(|sni| checker.sni_features(&sni))
+        .unwrap_or(false);
+    let mut memo = state.sni_whitelist_memo.borrow_mut();
+    // shortcut: unbounded memo would grow per distinct pair for the whole
+    // session; clear at 8192 (a feed page re-derives lazily) when reached.
+    if memo.len() >= 8192 {
+        memo.clear();
+    }
+    memo.insert(key, hit);
+    hit
 }
 
 /// Flag cell (D14): `<flag> <ISO>` (5 cells) when the terminal renders
@@ -1364,25 +1407,11 @@ fn write_flag_cell(out: &mut String, iso: Option<&str>, flags_ok: bool) {
     truncate_in_place(out, 5);
 }
 
-/// Whitelist token cell (spec §7 col 6): `SNI` / `CIDR` / `SNI+CIDR` / `—`,
-/// 9 cells — the longest token sets the width (D8). The DNS-unresolved flag
-/// is gone: the Test cell's `[name]` marker already carries that fact.
-fn write_white_cell(out: &mut String, cidr: bool, sni: bool) {
-    out.clear();
-    out.push_str(match (sni, cidr) {
-        (true, true) => "SNI+CIDR",
-        (true, false) => "SNI",
-        (false, true) => "CIDR",
-        (false, false) => "—",
-    });
-    truncate_in_place(out, 9);
-}
-
 /// Host cell (spec §8): a DNS name whose subdomain overflows keeps the
 /// registrable domain intact and elides the subdomain's tail
 /// (`verylongsub….example.com`). IP literals and overflowed hosts plain
 /// right-truncate with a trailing `…`.
-/// Stack room for the rewritten host: the widest Address column is 30 cells,
+/// Stack room for the rewritten host: the widest Address column is 24 cells,
 /// so even 4-byte glyphs and a `….example.com` suffix fit many times over.
 const HOST_TEXT_BUF: usize = 128;
 
@@ -1597,13 +1626,6 @@ fn build_display_rows(
         } else {
             ThemeStyles::hint(theme)
         };
-        write_white_cell(
-            &mut d.white_str,
-            info.is_some_and(|i| {
-                i.host_features.ip_whitelisted || i.host_features.cidr_whitelisted
-            }),
-            info.and_then(|i| i.sni_whitelisted).unwrap_or(false),
-        );
         d.test_style = write_test_cell(&mut d.test_str, row, resolved, representative, theme);
         d.fast_style = write_fast_cell(&mut d.fast_str, row, representative, theme);
         d.auth_style = write_auth_cell(&mut d.auth_str, row, representative, theme);
@@ -1754,10 +1776,36 @@ fn build_display_rows(
         };
         d.expanded = row.expanded;
         d.row_style = base_style;
-        d.address_style = ThemeStyles::footer_value(theme);
-        d.white_style = ThemeStyles::hint(theme);
-        d.protocol_style = ThemeStyles::footer_value(theme);
-        d.config_style = ThemeStyles::footer_value(theme);
+        // Whitelist highlights, split by owner (the dropped White column
+        // carried both): the CIDR verdict belongs to the endpoint, so it
+        // greens Address; the SNI verdict belongs to the representative
+        // link's protocol config, so it greens Protocol and Config.
+        d.address_style = if info.is_some_and(crate::types::EndpointInfo::cidr_hit) {
+            ThemeStyles::success(theme)
+        } else {
+            ThemeStyles::footer_value(theme)
+        };
+        let sni_whitelisted = representative_sni_whitelisted(state, row, representative);
+        let proto_style = if sni_whitelisted {
+            ThemeStyles::success(theme)
+        } else {
+            ThemeStyles::footer_value(theme)
+        };
+        d.protocol_style = proto_style;
+        d.config_style = proto_style;
+        d.exit_style = ThemeStyles::footer_value(theme);
+        // Inbound flag: accent-bold only for a proven multi-hop row — a
+        // style distinct from the connected row's bg+underline and from
+        // the whitelist greens above. Plain row style otherwise.
+        let outbound_ip = active_outbound_ip
+            .and_then(|ip| ip.parse().ok())
+            .or(info_outbound_ip);
+        d.inbound_flag_style = if resolved && inbound_flag_highlight(&row.resolved_ips, outbound_ip)
+        {
+            ThemeStyles::container_title(theme).add_modifier(Modifier::BOLD)
+        } else {
+            base_style
+        };
         d.border_style = ThemeStyles::container_border(theme);
         d.prefix_style = ThemeStyles::container_title(theme).add_modifier(Modifier::BOLD);
         d.panel_selected_style = ThemeStyles::panel_row_selected(theme);
@@ -1795,32 +1843,31 @@ fn build_display_rows(
 /// measurement and the auth flag are the two facts a row has BEFORE its
 /// verdict, so a reader sees "the server answered in 12 ms, the config was
 /// accepted, the real probe failed" left to right.
-const GRID_COLUMNS: [(usize, &str, u16); 18] = [
+const GRID_COLUMNS: [(usize, &str, u16); 17] = [
     (0, "", 2),         // status glyph + expand chevron in the gap cell
     (1, "Flag", 5),     // inbound flag
-    (2, "Address", 30), // host (full width; the chevron moved to column 0)
+    (2, "Address", 24), // host (full width; the chevron moved to column 0)
     (3, "Port", 6),     // port
-    (4, "White", 9),    // whitelist tokens
-    (5, "│", 1),        // separator: White │ Protocol
-    (6, "Protocol", PROTOCOL_WIDTH as u16),
-    (7, "Config", CONFIG_WIDTH as u16),
-    (8, "│", 1),     // separator: Config │ Fast
-    (9, "Fast", 6),  // the transport span (spec D2)
-    (10, "Auth", 4), // the quad-state success flag (spec D3)
-    (11, "Real", 7), // the real span, or the failure marker
-    (12, "Stab", 7), // representative link's ring, successes/attempts
-    (13, "Streak", 6),
-    (14, "Speed", 7), // representative link's peak download rate
-    (15, "│", 1),     // separator: Speed │ Out
-    (16, "Out", 5),   // exit flag
-    (17, "Exit", 14), // exit IP
+    (4, "│", 1),        // separator: Port │ Protocol
+    (5, "Protocol", PROTOCOL_WIDTH as u16),
+    (6, "Config", CONFIG_WIDTH as u16),
+    (7, "│", 1),     // separator: Config │ Fast
+    (8, "Fast", 6),  // the transport span (spec D2)
+    (9, "Auth", 4),  // the quad-state success flag (spec D3)
+    (10, "Real", 7), // the real span, or the failure marker
+    (11, "Stab", 7), // representative link's ring, successes/attempts
+    (12, "Streak", 6),
+    (13, "Speed", 7), // representative link's peak download rate
+    (14, "│", 1),     // separator: Speed │ Out
+    (15, "Out", 5),   // exit flag
+    (16, "Exit", 14), // exit IP
 ];
 
 /// The Profiles grid's header, cached per `(pane width, header role)`.
 ///
 /// Width-aware drop (tui-polish D7, re-derived for the §7 grid): the inner
 /// width decides which columns survive. `Real` is protected — a row without
-/// its verdict is useless. Drop order: Exit, Out, White, Streak, Stab, Auth,
+/// its verdict is useless. Drop order: Exit, Out, Streak, Stab, Auth,
 /// Fast, Speed; then Address shrinks toward a 12-cell floor. The three
 /// separator columns are structural and stay. Surviving columns carry their
 /// LOGICAL id through `order`, so a drop never shifts another column's
@@ -1853,7 +1900,7 @@ impl GridHeaderCache {
             *slot = *w;
         }
         let inner_w = width.saturating_sub(2); // frameless inset
-        for &drop in &[17usize, 16, 4, 13, 12, 10, 9, 14] {
+        for &drop in &[16usize, 15, 12, 11, 9, 8, 13] {
             if widths.iter().sum::<u16>() > inner_w {
                 widths[drop] = 0;
             }
@@ -1873,7 +1920,7 @@ impl GridHeaderCache {
             self.order.push(logical);
             let header = if label.is_empty() {
                 Line::raw("")
-            } else if logical == 6 {
+            } else if logical == 5 {
                 // The Protocol column is right-aligned: pad the header the
                 // same way the row cell pads its kind.
                 Line::from(Span::styled(
@@ -2332,6 +2379,120 @@ mod page_window_tests {
         assert_eq!(panel[1].stab, "—", "an unsampled link says so, not 0/0");
     }
 
+    /// The dropped White column's two verdicts now green their owner columns:
+    /// CIDR (endpoint) greens Address only — never Exit; the representative
+    /// link's SNI verdict greens Protocol+Config. A known different exit IP
+    /// marks the inbound flag accent-bold (not the connected style); a
+    /// same-IP exit leaves it in the plain row style.
+    #[tokio::test]
+    async fn whitelist_greens_owner_columns_and_multihop_marks_the_flag() {
+        use crate::types::EndpointInfo;
+        use crate::ui::theme::ThemeStyles;
+        use ratatui::style::Modifier;
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, content: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            path
+        };
+        let checker = std::sync::Arc::new(
+            leas_host_features::HostFeaturesChecker::new(
+                &write("sni.txt", "host.example.com\n"),
+                &write("ip.txt", ""),
+                &write("cidr.txt", ""),
+            )
+            .unwrap(),
+        );
+
+        // Production page shape: the projection unloads the protocol config
+        // (`Deferred::default()`) and carries only the display columns — so
+        // the verdict must come from `security.sni`/endpoint fallback, never
+        // from a loaded config the page never produces.
+        let page_row = |state: &mut AppState| {
+            for proto in state.endpoints[0].protocols.values_mut() {
+                proto.config = toasty::Deferred::default();
+                proto.security.r#type = leas_proto::proto_spec::SecurityType::Reality;
+                proto.security.sni = None;
+            }
+        };
+        let mut state = crate::ops::profiles::test_support::test_state(vec![
+            crate::ops::profiles::test_support::fake_row(1, "host.example.com", 1),
+        ])
+        .await;
+        page_row(&mut state);
+        state.host_features = Some(std::sync::Arc::clone(&checker));
+        state.endpoint_info.insert(
+            1,
+            EndpointInfo {
+                country: Some("NL".into()),
+                host_features: leas_host_features::HostFeatures {
+                    sni_whitelisted: false,
+                    ip_whitelisted: false,
+                    cidr_whitelisted: true,
+                },
+                outbound_ip: Some("8.8.8.8".parse().unwrap()),
+                ..EndpointInfo::default()
+            },
+        );
+        let theme = state.theme().clone();
+        let rows = display(&state);
+        let row = &rows[0];
+        assert_eq!(
+            row.address_style,
+            ThemeStyles::success(&theme),
+            "CIDR-whitelisted inbound greens Address"
+        );
+        assert_eq!(
+            row.protocol_style,
+            ThemeStyles::success(&theme),
+            "SNI-whitelisted representative greens Protocol"
+        );
+        assert_eq!(row.config_style, ThemeStyles::success(&theme));
+        assert_eq!(
+            row.exit_style,
+            ThemeStyles::footer_value(&theme),
+            "the inbound CIDR verdict must not green the exit IP"
+        );
+        assert_eq!(
+            row.inbound_flag_style,
+            ThemeStyles::container_title(&theme).add_modifier(Modifier::BOLD),
+            "different exit IP marks the inbound flag"
+        );
+        assert_ne!(
+            row.inbound_flag_style,
+            ThemeStyles::table_row_connected(&theme),
+            "multi-hop mark is distinct from the connected-row style"
+        );
+
+        // Same-IP exit, no CIDR: plain address and plain flag.
+        let mut plain = crate::ops::profiles::test_support::test_state(vec![
+            crate::ops::profiles::test_support::fake_row(1, "host.example.com", 1),
+        ])
+        .await;
+        page_row(&mut plain);
+        plain.host_features = Some(checker);
+        plain.endpoint_info.insert(
+            1,
+            EndpointInfo {
+                country: Some("NL".into()),
+                outbound_ip: Some("10.0.0.1".parse().unwrap()),
+                ..EndpointInfo::default()
+            },
+        );
+        let plain_theme = plain.theme().clone();
+        let rows = display(&plain);
+        assert_eq!(
+            rows[0].address_style,
+            ThemeStyles::footer_value(&plain_theme),
+            "no CIDR verdict, no green Address"
+        );
+        assert_eq!(
+            rows[0].inbound_flag_style,
+            ThemeStyles::table_row_selected(&plain_theme),
+            "same-IP exit keeps the plain (selected-row) flag style"
+        );
+    }
+
     fn display(state: &AppState) -> Vec<DisplayRowData> {
         let rows: Vec<&EndpointRow> = state.endpoints.iter().collect();
         let theme = state.theme();
@@ -2631,8 +2792,8 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "", "Flag", "Address", "Port", "White", "│", "Protocol", "Config", "│", "Fast",
-                "Auth", "Real", "Stab", "Streak", "Speed", "│", "Out", "Exit"
+                "", "Flag", "Address", "Port", "│", "Protocol", "Config", "│", "Fast", "Auth",
+                "Real", "Stab", "Streak", "Speed", "│", "Out", "Exit"
             ],
         );
         let real_pos = GRID_COLUMNS.iter().position(|&(_, l, _)| l == "Real");
@@ -2739,7 +2900,6 @@ mod tests {
             inbound_flag: String::new(),
             address_str: String::new(),
             port_str: String::new(),
-            white_str: String::new(),
             protocol_str: String::new(),
             config_str: String::new(),
             test_str: String::new(),
@@ -2766,8 +2926,9 @@ mod tests {
             expanded,
             row_style: Style::default(),
             address_style: Style::default(),
+            inbound_flag_style: Style::default(),
+            exit_style: Style::default(),
             port_style: Style::default(),
-            white_style: Style::default(),
             protocol_style: Style::default(),
             config_style: Style::default(),
             border_style: Style::default(),
@@ -3078,13 +3239,32 @@ mod tests {
     }
 
     #[test]
-    fn white_cell_spells_the_whitelist_tokens() {
-        assert_eq!(white_cell(false, false).trim(), "—");
-        assert_eq!(white_cell(true, false).trim(), "CIDR");
-        assert_eq!(white_cell(false, true).trim(), "SNI");
-        assert_eq!(white_cell(true, true).trim(), "SNI+CIDR");
-        // 9 cells: the longest token must fit unabbreviated.
-        assert_eq!(white_cell(true, true).len(), 9);
+    fn inbound_flag_highlights_only_a_known_different_exit() {
+        let inbound: Vec<std::net::IpAddr> = ["10.0.0.1", "10.0.0.2"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        // No outbound known (hence no outbound flag): plain.
+        assert!(!inbound_flag_highlight(&inbound, None));
+        // Nothing inbound known: a verdict from one side only is no verdict.
+        assert!(!inbound_flag_highlight(
+            &[],
+            Some("8.8.8.8".parse().unwrap())
+        ));
+        // Same address, either slot: direct, plain.
+        assert!(!inbound_flag_highlight(
+            &inbound,
+            Some("10.0.0.1".parse().unwrap())
+        ));
+        assert!(!inbound_flag_highlight(
+            &inbound,
+            Some("10.0.0.2".parse().unwrap())
+        ));
+        // Exit elsewhere: multi-hop.
+        assert!(inbound_flag_highlight(
+            &inbound,
+            Some("8.8.8.8".parse().unwrap())
+        ));
     }
 
     #[test]
@@ -3932,7 +4112,8 @@ mod tests {
         let header: String = (0..area.width)
             .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
             .collect();
-        assert!(header.contains("White"), "the header renders: {header:?}");
+        assert!(header.contains("Address"), "the header renders: {header:?}");
+        assert!(!header.contains("White"), "no White column: {header:?}");
         assert!(
             header.contains("Protocol"),
             "the header renders: {header:?}"

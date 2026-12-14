@@ -27,16 +27,27 @@ use crate::types::{CoreEvent, EndpointInfo};
 /// `security.sni` — and it returns `None` for a row with no TLS session at all, so an
 /// `obfs=http`/`obfs=tls` row never gets a verdict computed from a fake name.
 ///
-/// When the deferred config is not loaded, the `security.sni` **column** answers: it is
-/// written at row-build time from `config.security().sni()` and is queryable without the
-/// JSON. A plugin row has no stated SNI, so the column is `None` there — correct, because a
-/// plugin row's SNI needs the config.
+/// When the deferred config is not loaded (the page projection's shape), the
+/// `security.sni` **column** answers first: it is written at row-build time
+/// from `config.security().sni()` and is queryable without the JSON. With no
+/// stated SNI, a non-SS row presents its endpoint host (`link_sni`'s rule for
+/// every non-plugin config), so the endpoint name is the fallback. An SS row
+/// may carry a plugin whose host/TLS-ness only the config knows — no fallback
+/// is guessed there.
 pub(crate) fn extract_sni(protocol: &Protocol, endpoint_host: &str) -> Option<String> {
     use leas_proto::proto_spec::ss_plugin::link_sni;
     if !protocol.config.is_unloaded() {
         return link_sni(&protocol.config.get().0, endpoint_host);
     }
-    protocol.security.sni.clone()
+    if let Some(sni) = &protocol.security.sni {
+        return Some(sni.clone());
+    }
+    if protocol.proto_kind != leas_proto::proto_spec::ProtocolKind::Shadowsocks
+        && !endpoint_host.is_empty()
+    {
+        return Some(endpoint_host.to_string());
+    }
+    None
 }
 
 /// Overall deadline for one resolution: resolver init (the `DNSCrypt` list
@@ -1291,6 +1302,58 @@ mod tests {
         assert_eq!(
             extract_sni(&protocol, "server.example").as_deref(),
             Some("chat.example.com")
+        );
+    }
+
+    /// Page rows carry no config (`Deferred::default()`): the stated-SNI
+    /// column answers first, a non-SS row falls back to the endpoint host
+    /// (the page grid's Protocol/Config green reads this), and an SS row —
+    /// plugin or not, undecidable without the config — gets no guessed name.
+    #[test]
+    fn unloaded_rows_fall_back_to_the_endpoint_except_ss() {
+        use leas_proto::proto_spec::{ProtocolKind, SecurityType};
+        let page_row = |kind: ProtocolKind, sni: Option<&str>| leas_db::models::Protocol {
+            testability: 2,
+            reason_code: None,
+            id: leas_db::models::ProtocolId::new(1),
+            sig: 1,
+            proto_kind: kind,
+            transport: leas_db::models::Transport {
+                r#type: leas_proto::proto_spec::TransportType::Tcp,
+            },
+            security: leas_db::models::Security {
+                r#type: SecurityType::Reality,
+                sni: sni.map(str::to_string),
+                fp: None,
+                insecure: None,
+            },
+            config: toasty::Deferred::default(),
+            created_at: 0,
+            links: toasty::Deferred::default(),
+        };
+        assert_eq!(
+            super::extract_sni(
+                &page_row(ProtocolKind::Vless, Some("stated.example")),
+                "host.example"
+            )
+            .as_deref(),
+            Some("stated.example"),
+            "the stated column wins over the endpoint fallback"
+        );
+        assert_eq!(
+            super::extract_sni(&page_row(ProtocolKind::Vless, None), "host.example").as_deref(),
+            Some("host.example"),
+            "non-SS with no stated SNI presents the endpoint host"
+        );
+        assert_eq!(
+            super::extract_sni(&page_row(ProtocolKind::Shadowsocks, None), "host.example"),
+            None,
+            "SS may be plugin-shaped; without the config no name is guessed"
+        );
+        assert_eq!(
+            super::extract_sni(&page_row(ProtocolKind::Vless, None), ""),
+            None,
+            "an IP-literal endpoint states no DNS name to present"
         );
     }
 
