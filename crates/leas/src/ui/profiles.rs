@@ -667,14 +667,15 @@ fn write_test_cell(
         }
     }
     // Decisive auth states prefix the verdict: a failed auth is the reason
-    // behind `[real]`, and an unobserved ack with no delay says the probe
-    // never got its answer. `Ok` needs no glyph beside a delay (the delay
-    // implies it), `·` is a family fact, and blank stays blank. Skipped
-    // when it would push the content past the 8-cell column.
+    // behind `[real]`, and an unobserved ack on an otherwise blank cell
+    // says the probe never got its answer. `Unknown` never prefixes a
+    // marker or a delay — a fresh verdict outranks stale auth state.
+    // `Ok` needs no glyph beside a delay (the delay implies it), `·` is a
+    // family fact, and blank stays blank. Skipped past the 8-cell column.
     let auth_prefix = representative.and_then(|l| l.latency.auth).and_then(|raw| {
         match leas_db::models::AuthState::from_i64(raw) {
             Some(state @ leas_db::models::AuthState::Failed) => Some(auth_glyph(state)),
-            Some(state @ leas_db::models::AuthState::Unknown) if delay.is_none() => {
+            Some(state @ leas_db::models::AuthState::Unknown) if out.trim().is_empty() => {
                 Some(auth_glyph(state))
             }
             _ => None,
@@ -2678,13 +2679,14 @@ mod tests {
     }
 
     /// Decisive auth states prefix the Real cell (the folded Auth column):
-    /// `Failed` always, `Unknown` only with no delay. `Ok` beside a delay,
+    /// `Failed` always, `Unknown` only on an otherwise blank cell. `Ok`
+    /// beside a delay,
     /// `·`, and never-observed render no glyph — the delay implies the ack,
     /// and blank must never claim a probe ran.
     #[test]
     fn decisive_auth_states_prefix_the_real_cell() {
         use crate::ops::profiles::test_support::fake_row;
-        use leas_db::models::{AuthState, Latency};
+        use leas_db::models::{AuthState, ErrorInfo, Latency, ProfileErr};
         let theme = crate::ui::theme::load("tokyo-night").unwrap();
         let mut row = fake_row(1, "1.2.3.4", 1);
 
@@ -2711,6 +2713,21 @@ mod tests {
         };
         let (text, _) = compute_test_cell(&row, true, &theme);
         assert_eq!(text.trim(), "?", "unknown without a delay prefixes");
+
+        // Unknown beside a marker: the fresh verdict outranks stale auth.
+        row.links[0].latency = Latency {
+            auth: AuthState::Unknown.as_i64(),
+            ..Latency::default()
+        };
+        row.links[0].error = Some(ErrorInfo {
+            kind: ProfileErr::Real,
+            text: "timeout".into(),
+            stage: None,
+            cause: None,
+        });
+        let (text, _) = compute_test_cell(&row, true, &theme);
+        assert_eq!(text.trim(), "[real]", "unknown never prefixes a marker");
+        row.links[0].error = None;
 
         // Never observed: no glyph, NOT `?`. "Never probed" and "probed, but
         // the ack did not arrive in time" are different facts.
