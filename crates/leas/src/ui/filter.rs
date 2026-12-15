@@ -54,14 +54,15 @@ fn toggle(mask: StateMask, state: State) -> StateMask {
     }
 }
 
+#[cfg(not(test))]
 fn persist_config(state: &mut AppState) {
-    #[cfg(not(test))]
     if let Err(error) = state.config.save() {
         state.log_trace("error", "tui::ui", &format!("filter save: {error}"));
     }
-    #[cfg(test)]
-    let _ = &state;
 }
+
+#[cfg(test)]
+const fn persist_config(_state: &AppState) {}
 
 pub fn open(state: &mut AppState) {
     state.mode = crate::AppMode::FilterPopup {
@@ -189,9 +190,8 @@ mod tests {
         open(&mut state);
         let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
         handle_key(&space, &mut state).await;
-        let pending = match state.mode {
-            crate::AppMode::FilterPopup { pending, .. } => pending,
-            _ => panic!("filter popup closed"),
+        let crate::AppMode::FilterPopup { pending, .. } = state.mode else {
+            panic!("filter popup closed");
         };
         assert_ne!(pending, committed, "Space edits the pending mask");
         handle_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state).await;
@@ -200,9 +200,8 @@ mod tests {
 
         open(&mut state);
         handle_key(&space, &mut state).await;
-        let pending = match state.mode {
-            crate::AppMode::FilterPopup { pending, .. } => pending,
-            _ => panic!("filter popup closed"),
+        let crate::AppMode::FilterPopup { pending, .. } = state.mode else {
+            panic!("filter popup closed");
         };
         handle_key(
             &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),

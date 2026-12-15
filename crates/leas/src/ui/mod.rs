@@ -1966,18 +1966,16 @@ fn render(frame: &mut Frame, state: &AppState) {
 
     // The shell-level log row: the newest log line with its target tag, between
     // pane 2's bottom border and the status bar (spec D13).
-    if log_row {
-        if let Some(entry) = state.log_cache.iter().next_back() {
-            let line = Line::from(vec![
-                Span::raw("  "),
-                Span::styled(entry.level.as_str(), ThemeStyles::hint(theme)),
-                Span::raw(" ["),
-                Span::styled(entry.target.as_str(), ThemeStyles::footer_value(theme)),
-                Span::raw("] "),
-                Span::styled(entry.message.as_str(), ThemeStyles::footer_value(theme)),
-            ]);
-            frame.render_widget(Paragraph::new(line), chunks[status_index - 1]);
-        }
+    if log_row && let Some(entry) = state.log_cache.iter().next_back() {
+        let line = Line::from(vec![
+            Span::raw("  "),
+            Span::styled(entry.level.as_str(), ThemeStyles::hint(theme)),
+            Span::raw(" ["),
+            Span::styled(entry.target.as_str(), ThemeStyles::footer_value(theme)),
+            Span::raw("] "),
+            Span::styled(entry.message.as_str(), ThemeStyles::footer_value(theme)),
+        ]);
+        frame.render_widget(Paragraph::new(line), chunks[status_index - 1]);
     }
 
     // Overlays paint over the whole shell (spec D1).
@@ -2036,13 +2034,7 @@ fn help_content(state: &AppState) -> Vec<(&'static str, &'static str)> {
                         ("?", "Toggle this help"),
                         ("q / Ctrl+C", "Quit"),
                     ],
-                    crate::Pane2Tab::Metrics => vec![
-                        ("[ / ]", "Cycle pane-2 tabs"),
-                        ("Tab / 1", "Return focus to pane 1"),
-                        ("?", "Toggle this help"),
-                        ("q / Ctrl+C", "Quit"),
-                    ],
-                    crate::Pane2Tab::Tasks => vec![
+                    crate::Pane2Tab::Metrics | crate::Pane2Tab::Tasks => vec![
                         ("[ / ]", "Cycle pane-2 tabs"),
                         ("Tab / 1", "Return focus to pane 1"),
                         ("?", "Toggle this help"),
