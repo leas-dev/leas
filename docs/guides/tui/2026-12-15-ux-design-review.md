@@ -164,8 +164,9 @@ Pane 2 stays 16 rows tall on every pane-1 tab. On Sniffer, DNS, Sources and Logs
 selected profile from another view, consuming half the screen. Its own contents are clipped:
 - Link cuts below `Stability 6/6` with no scrollbar or continuation cue.
 - DB prints `proven / untested / failed / other` twice (global and `Active`), then the second block
-  ends mid-list at `untested 5`.
-- Long server addresses clip at the column edge (`gw-316.example.com` becomes `gw-316.example.com.co`).
+  ends mid-list at `untested 187` in the committed synthetic frame (the full-feed frame ended at
+  `untested 5`).
+- Long server addresses clip at the column edge (`gw-316.example.com` becomes `gw-316.example.co`).
 - Sniffer draws a second border inside the pane-1 border
   ([120x40-sniffer.png](artifacts/2026-12-15-ux-design/120x40-sniffer.png)), wasting 2 rows/cols and
   breaking the frameless rhythm of the other tabs.
