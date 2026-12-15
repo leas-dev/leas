@@ -683,6 +683,16 @@ async fn handle_key(key: &KeyEvent, state: &mut AppState) {
         return;
     }
 
+    if state.confirmation.is_none()
+        && matches!(state.mode, crate::AppMode::FilterPopup { .. })
+        && key.code == KeyCode::Char('?')
+        && !key.modifiers.contains(KeyModifiers::CONTROL)
+    {
+        state.previous_mode = Some(Box::new(state.mode.clone()));
+        state.help_scroll = 0;
+        state.mode = crate::AppMode::Help;
+        return;
+    }
     if state.confirmation.is_none() && matches!(state.mode, crate::AppMode::FilterPopup { .. }) {
         filter::handle_key(key, state).await;
         return;
@@ -738,7 +748,19 @@ async fn handle_key(key: &KeyEvent, state: &mut AppState) {
 
     // F1 toggles actions panel compact/full — works across all modes
     if matches!(key.code, KeyCode::F(1)) {
-        state.actions_compact = !state.actions_compact;
+        let collapsed = state.pane2_height == 0
+            && !matches!(state.pane1_tab, crate::Pane1Tab::Profiles)
+            && matches!(state.pane2_tab, crate::Pane2Tab::Details);
+        if state.actions_compact {
+            state.actions_compact = false;
+            if collapsed {
+                state.pane2_height = crate::AppState::PANE2_DEFAULT_ROWS;
+            }
+        } else if collapsed {
+            state.pane2_height = crate::AppState::PANE2_DEFAULT_ROWS;
+        } else {
+            state.actions_compact = true;
+        }
         return;
     }
 
@@ -893,7 +915,11 @@ async fn handle_key(key: &KeyEvent, state: &mut AppState) {
             }
             KeyCode::Char('r') => store_batch_target(state, BatchTarget::DEFAULT),
             KeyCode::Esc => state.mode = crate::AppMode::List,
-            KeyCode::Char('?') => state.mode = crate::AppMode::Help,
+            KeyCode::Char('?') => {
+                state.previous_mode = Some(Box::new(state.mode.clone()));
+                state.help_scroll = 0;
+                state.mode = crate::AppMode::Help;
+            }
             _ => {}
         }
         return;
@@ -1123,16 +1149,41 @@ async fn handle_key(key: &KeyEvent, state: &mut AppState) {
     }
 
     match key.code {
-        // Help mode: Esc or ? to close, ignore other keys
+        // Help mode: Esc/? closes; PgUp/PgDn/Home/End scroll wrapped rows.
         KeyCode::Char('?') | KeyCode::Esc if matches!(&state.mode, crate::AppMode::Help) => {
             state.mode = *state
                 .previous_mode
                 .take()
                 .unwrap_or_else(|| Box::new(crate::AppMode::List));
         }
-        // Open help overlay from List mode
+        KeyCode::Up if matches!(&state.mode, crate::AppMode::Help) => {
+            state.help_scroll = state.help_scroll.saturating_sub(1);
+        }
+        KeyCode::Down if matches!(&state.mode, crate::AppMode::Help) => {
+            state.help_scroll = state
+                .help_scroll
+                .saturating_add(1)
+                .min(state.help_max_scroll.get());
+        }
+        KeyCode::PageUp if matches!(&state.mode, crate::AppMode::Help) => {
+            state.help_scroll = state.help_scroll.saturating_sub(10);
+        }
+        KeyCode::PageDown if matches!(&state.mode, crate::AppMode::Help) => {
+            state.help_scroll = state
+                .help_scroll
+                .saturating_add(10)
+                .min(state.help_max_scroll.get());
+        }
+        KeyCode::Home if matches!(&state.mode, crate::AppMode::Help) => {
+            state.help_scroll = 0;
+        }
+        KeyCode::End if matches!(&state.mode, crate::AppMode::Help) => {
+            state.help_scroll = state.help_max_scroll.get();
+        }
+        // Open help overlay from any non-Help mode.
         KeyCode::Char('?') if !matches!(&state.mode, crate::AppMode::Help) => {
             state.previous_mode = Some(Box::new(state.mode.clone()));
+            state.help_scroll = 0;
             state.mode = crate::AppMode::Help;
         }
         KeyCode::Char('q' | 'Q') => {
@@ -1349,7 +1400,7 @@ async fn handle_key(key: &KeyEvent, state: &mut AppState) {
             crate::ui::sources::enter_sources_if_selected(state).await;
         }
         KeyCode::Char('f' | 'F') if state.profiles_active() => {
-            state.mode = crate::AppMode::FilterPopup { selected: 0 };
+            crate::ui::filter::open(state);
         }
         KeyCode::Char('p' | 'P') if state.profiles_active() => {
             state.begin_profile_scope_change();
@@ -1604,6 +1655,24 @@ mod overlay_tests {
         }
     }
 
+    /// At the standard 80x24 terminal, the default pane-2 height leaves room
+    /// for the Profiles header and at least one data row.
+    #[tokio::test]
+    async fn default_80x24_renders_profile_rows() {
+        let state = crate::ops::profiles::test_support::test_state(vec![
+            crate::ops::profiles::test_support::fake_row(1, "example.com", 1),
+        ])
+        .await;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| render(frame, &state)).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("example.com"), "profile row missing:\n{text}");
+        assert!(text.contains("Address"), "grid header missing:\n{text}");
+        assert!(pane2_rows_for_height(24, 16, false) <= 12);
+        assert_eq!(pane2_rows_for_height(40, 16, false), 16);
+    }
+
     /// The popup uses the full useful width on a 120-col terminal: 140 wide
     /// gives 118 (140-4), not the old 110 cap.
     #[tokio::test]
@@ -1764,6 +1833,17 @@ fn render_overlay(
     }
 }
 
+/// Effective pane-2 height. Reserves pane 1 at least 10 rows (border + filter
+/// strip + header/body + footer) plus the log row and status bar, so 80x24
+/// renders profile rows instead of a zero-height grid.
+fn pane2_rows_for_height(term_height: u16, requested: u16, compact: bool) -> u16 {
+    if compact || term_height < 20 {
+        return 1;
+    }
+    let max = term_height.saturating_sub(12).max(3);
+    requested.min(max).max(3)
+}
+
 fn render(frame: &mut Frame, state: &AppState) {
     let area = frame.area();
     let theme = state.theme();
@@ -1792,16 +1872,21 @@ fn render(frame: &mut Frame, state: &AppState) {
     // always collapse pane 2 to the one-line bar so the table keeps its
     // viewport; otherwise F1's session toggle and the per-tab default apply.
     let small = area.height < 20;
-    let pane2_rows = if state.actions_compact || small {
+    let collapse_p2 = !matches!(state.pane1_tab, crate::Pane1Tab::Profiles)
+        && matches!(state.pane2_tab, crate::Pane2Tab::Details)
+        && state.pane2_height == 0;
+    let pane2_rows = if collapse_p2 {
         1
     } else {
-        // Leave pane 1 at least 6 rows (border + header + rows + footer) and
-        // the log row + status bar their 2.
-        state.pane2_rows().min(area.height.saturating_sub(8)).max(3)
+        pane2_rows_for_height(
+            area.height,
+            state.pane2_rows(),
+            state.actions_compact || small,
+        )
     };
-    // The shell-level log row: dropped when pane 2 is compact (no room) and on
-    // small terminals, where pane 1 keeps the viewport.
-    let log_row = pane2_rows > 1 && !small;
+    // The shell-level log row: dropped when pane 2 is compact (no room), on
+    // small terminals, and while no recent event exists (no permanent `—`).
+    let log_row = pane2_rows > 1 && !small && state.log_cache.iter().next_back().is_some();
     // At most four rows: pane 1, pane 2, the optional log row, the status bar.
     let constraints = [
         Constraint::Min(6),             // 0: pane 1
@@ -1882,22 +1967,17 @@ fn render(frame: &mut Frame, state: &AppState) {
     // The shell-level log row: the newest log line with its target tag, between
     // pane 2's bottom border and the status bar (spec D13).
     if log_row {
-        let newest = state.log_cache.iter().next_back();
-        let line = newest.map_or_else(
-            || Line::from(Span::styled("  —", ThemeStyles::hint(theme))),
-            |entry| {
-                // Borrowed, not formatted: this row is rebuilt every frame.
-                Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(entry.level.as_str(), ThemeStyles::hint(theme)),
-                    Span::raw(" ["),
-                    Span::styled(entry.target.as_str(), ThemeStyles::footer_value(theme)),
-                    Span::raw("] "),
-                    Span::styled(entry.message.as_str(), ThemeStyles::footer_value(theme)),
-                ])
-            },
-        );
-        frame.render_widget(Paragraph::new(line), chunks[status_index - 1]);
+        if let Some(entry) = state.log_cache.iter().next_back() {
+            let line = Line::from(vec![
+                Span::raw("  "),
+                Span::styled(entry.level.as_str(), ThemeStyles::hint(theme)),
+                Span::raw(" ["),
+                Span::styled(entry.target.as_str(), ThemeStyles::footer_value(theme)),
+                Span::raw("] "),
+                Span::styled(entry.message.as_str(), ThemeStyles::footer_value(theme)),
+            ]);
+            frame.render_widget(Paragraph::new(line), chunks[status_index - 1]);
+        }
     }
 
     // Overlays paint over the whole shell (spec D1).
@@ -1917,6 +1997,24 @@ fn help_content(state: &AppState) -> Vec<(&'static str, &'static str)> {
             // The Settings popup carries its own hints in its bottom border, but
             // `?` inside it used to fall through to the generic rows, which
             // promised "Cycle tabs" in the one screen that has no tabs.
+            AppMode::SpeedTestMenu { .. } => vec![
+                ("↑↓", "Navigate test actions"),
+                ("← → / Space", "Change target domain / toggle a state"),
+                ("Enter", "Run the selected action"),
+                ("r", "Reset target to defaults"),
+                ("s", "Save target"),
+                ("Esc", "Close the menu"),
+                ("?", "Toggle this help"),
+            ],
+            AppMode::FilterPopup { .. } => vec![
+                ("↑↓", "Navigate state rows"),
+                ("Space", "Toggle a state (or All)"),
+                ("Enter", "Apply and save the filter, then reload"),
+                ("s", "Save pending filter without closing"),
+                ("r", "Reset to the view's default states"),
+                ("Esc", "Cancel and discard pending edits"),
+                ("?", "Toggle this help"),
+            ],
             AppMode::Settings { .. } => vec![
                 ("↑↓", "Navigate sections"),
                 ("←", "Collapse the section's group"),
@@ -1929,6 +2027,29 @@ fn help_content(state: &AppState) -> Vec<(&'static str, &'static str)> {
                 ("Ctrl+S", "Save the section"),
                 ("Esc", "Back / cancel the filter / close"),
             ],
+            AppMode::List if matches!(state.focused_pane, crate::FocusedPane::Pane2) => {
+                match state.pane2_tab {
+                    crate::Pane2Tab::Details => vec![
+                        ("↑↓ / PgUp PgDn", "Scroll the selected link facts"),
+                        ("[ / ]", "Cycle pane-2 tabs"),
+                        ("Tab / 1", "Return focus to pane 1"),
+                        ("?", "Toggle this help"),
+                        ("q / Ctrl+C", "Quit"),
+                    ],
+                    crate::Pane2Tab::Metrics => vec![
+                        ("[ / ]", "Cycle pane-2 tabs"),
+                        ("Tab / 1", "Return focus to pane 1"),
+                        ("?", "Toggle this help"),
+                        ("q / Ctrl+C", "Quit"),
+                    ],
+                    crate::Pane2Tab::Tasks => vec![
+                        ("[ / ]", "Cycle pane-2 tabs"),
+                        ("Tab / 1", "Return focus to pane 1"),
+                        ("?", "Toggle this help"),
+                        ("q / Ctrl+C", "Quit"),
+                    ],
+                }
+            }
             AppMode::List => match state.pane1_tab {
                 crate::Pane1Tab::Profiles => vec![
                     ("↑↓ / PgUp PgDn", "Navigate profiles"),
@@ -1942,8 +2063,8 @@ fn help_content(state: &AppState) -> Vec<(&'static str, &'static str)> {
                     ("a", "Add new server"),
                     ("e", "Edit selected server"),
                     ("d", "Delete selected server(s)"),
-                    ("g", "Open Settings popup at Subscriptions"),
-                    ("t", "Open speed test menu (endpoint row = batch)"),
+                    ("g", "Open Sources tab"),
+                    ("t", "Open Tests menu (endpoint row = batch)"),
                     ("/", "Search/filter"),
                     ("Ctrl+V", "Import share URL"),
                     ("Ctrl+Shift+S", "Copy share URL"),
@@ -2004,26 +2125,94 @@ fn help_content(state: &AppState) -> Vec<(&'static str, &'static str)> {
     }
 }
 
+fn wrap_help_text(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![String::new()];
+    }
+    let mut out = Vec::new();
+    let mut line = String::new();
+    let mut line_w = 0usize;
+    for word in text.split_whitespace() {
+        let w = unicode_width::UnicodeWidthStr::width(word);
+        if line_w > 0 && line_w + 1 + w > width {
+            out.push(std::mem::take(&mut line));
+            line_w = 0;
+        }
+        if line_w > 0 {
+            line.push(' ');
+            line_w += 1;
+        }
+        line.push_str(word);
+        line_w += w;
+    }
+    if !line.is_empty() || out.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
 fn render_help_overlay(frame: &mut Frame, area: Rect, state: &AppState) {
     let theme = state.theme();
     let content = help_content(state);
-    let lines: Vec<Line> = content
+    let max_key = content
         .iter()
-        .map(|(key, desc)| {
-            Line::from(vec![
-                Span::styled(
-                    format!(" {key:<20}"),
-                    crate::ui::theme::ThemeStyles::hint(theme),
-                ),
-                Span::raw("  "),
-                Span::styled(*desc, ThemeStyles::footer_value(theme)),
-            ])
-        })
+        .map(|(k, _)| unicode_width::UnicodeWidthStr::width(*k))
+        .max()
+        .unwrap_or(6)
+        .min(20);
+    let desired = content
+        .iter()
+        .map(|(_, d)| max_key + 4 + unicode_width::UnicodeWidthStr::width(*d))
+        .max()
+        .unwrap_or(40)
+        .min(78);
+    let popup_width = (desired as u16 + 4)
+        .min(area.width.saturating_sub(4))
+        .max(24);
+    let body_width = popup_width.saturating_sub(4) as usize;
+    let desc_width = body_width.saturating_sub(max_key + 3).max(8);
+    let mut lines: Vec<Line> = Vec::new();
+    for (key, desc) in &content {
+        let chunks = wrap_help_text(desc, desc_width);
+        for (i, chunk) in chunks.iter().enumerate() {
+            let key_cell = if i == 0 {
+                format!(" {key:<max_key$}  ")
+            } else {
+                format!(" {:max_key$}  ", " ")
+            };
+            lines.push(Line::from(vec![
+                Span::styled(key_cell, crate::ui::theme::ThemeStyles::hint(theme)),
+                Span::styled(chunk.clone(), ThemeStyles::footer_value(theme)),
+            ]));
+        }
+    }
+    let popup_height = (lines.len() as u16 + 2).min(area.height.saturating_sub(4));
+    let body_rows = popup_height.saturating_sub(2) as usize;
+    let footer = usize::from(lines.len() > body_rows && body_rows > 0);
+    let content_rows = body_rows.saturating_sub(footer);
+    let max_scroll = lines.len().saturating_sub(content_rows);
+    state.help_max_scroll.set(max_scroll);
+    let scroll = state.help_scroll.min(max_scroll);
+    let mut visible: Vec<Line> = lines
+        .iter()
+        .skip(scroll)
+        .take(content_rows)
+        .cloned()
         .collect();
+    if footer > 0 {
+        visible.push(Line::from(Span::styled(
+            format!(
+                " ▼ {}-{}/{} ",
+                scroll + 1,
+                scroll + visible.len(),
+                lines.len()
+            ),
+            crate::ui::theme::ThemeStyles::hint(theme),
+        )));
+    }
+    let lines = visible;
 
-    let popup_width = 52u16.min(area.width.saturating_sub(4));
-    let popup_height = (content.len() as u16 + 2).min(area.height.saturating_sub(4));
-
+    frame.render_widget(ratatui::widgets::Clear, area);
     let para = Paragraph::new(lines).alignment(Alignment::Left);
     let sized = KnownSizeWrapper::new(para, popup_width as usize, popup_height as usize);
     let popup = Popup::new(sized)
@@ -2037,7 +2226,7 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, state: &AppState) {
 enum SpeedTestMenuItem {
     Domain,
     State(State),
-    Separator,
+    Group(&'static str),
     Action(&'static str),
 }
 
@@ -2060,24 +2249,23 @@ const SPEED_TEST_MENU_ITEMS: &[SpeedTestMenuItem] = &[
     SpeedTestMenuItem::State(State::Failed),
     SpeedTestMenuItem::State(State::Unresolved),
     SpeedTestMenuItem::State(State::Untestable),
-    SpeedTestMenuItem::Separator,
+    SpeedTestMenuItem::Group("Selected"),
     SpeedTestMenuItem::Action("Fast Test (Selected)"),
     SpeedTestMenuItem::Action("Real Test (Selected)"),
     SpeedTestMenuItem::Action("Speed Test (Selected)"),
     SpeedTestMenuItem::Action("UDP Test (Selected)"),
-    SpeedTestMenuItem::Separator,
+    SpeedTestMenuItem::Group("Batch"),
     SpeedTestMenuItem::Action("Fast Test (Batch)"),
     SpeedTestMenuItem::Action("Real Test (Batch)"),
     SpeedTestMenuItem::Action("Speed Test (Batch)"),
     SpeedTestMenuItem::Action("Fill Exit IPs (Batch)"),
-    SpeedTestMenuItem::Separator,
+    SpeedTestMenuItem::Group("Maintenance"),
     SpeedTestMenuItem::Action("Retry Failed DNS Lookups"),
     SpeedTestMenuItem::Action("Update Geo Data"),
     SpeedTestMenuItem::Action("Compact Duplicate Endpoints"),
     SpeedTestMenuItem::Action("Remove Bad Servers"),
-    SpeedTestMenuItem::Separator,
+    SpeedTestMenuItem::Group("Danger"),
     SpeedTestMenuItem::Action("Stop Testing"),
-    SpeedTestMenuItem::Separator,
     SpeedTestMenuItem::Action("Clear All Stats"),
 ];
 
@@ -2116,7 +2304,7 @@ const fn selectable_step(items: &[SpeedTestMenuItem], selected: usize, step: isi
             }
             index += 1;
         }
-        if !matches!(items[index], SpeedTestMenuItem::Separator) {
+        if !matches!(items[index], SpeedTestMenuItem::Group(_)) {
             return index;
         }
     }
@@ -2297,6 +2485,7 @@ fn render_speed_test_menu(frame: &mut Frame, area: Rect, state: &AppState) {
         _ => return,
     };
     let target = current_batch_target(state);
+    frame.render_widget(ratatui::widgets::Clear, area);
     let mut lines: Vec<Line> = Vec::new();
     for (i, item) in SPEED_TEST_MENU_ITEMS.iter().enumerate() {
         let prefix = if i == selected { "► " } else { "  " };
@@ -2336,15 +2525,19 @@ fn render_speed_test_menu(frame: &mut Frame, area: Rect, state: &AppState) {
                     false,
                 )
             }
-            SpeedTestMenuItem::Separator => (" ─────".to_string(), true),
+            SpeedTestMenuItem::Group(name) => (format!("── {name} ──"), false),
             SpeedTestMenuItem::Action(label) => {
                 (format!("{prefix}{label}"), menu_item_disabled(state, label))
             }
         };
-        let style = if disabled {
-            ThemeStyles::hint(theme)
-        } else if i == selected {
+        let style = if i == selected {
             ThemeStyles::table_row_selected(theme)
+        } else if matches!(item, SpeedTestMenuItem::Group(_)) {
+            ThemeStyles::container_title(theme)
+        } else if matches!(item, SpeedTestMenuItem::Action("Clear All Stats")) {
+            ThemeStyles::error(theme)
+        } else if disabled {
+            ThemeStyles::hint(theme)
         } else {
             ThemeStyles::footer_value(theme)
         };
@@ -2359,7 +2552,7 @@ fn render_speed_test_menu(frame: &mut Frame, area: Rect, state: &AppState) {
     let para = Paragraph::new(lines).alignment(Alignment::Left);
     let sized = KnownSizeWrapper::new(para, popup_width as usize, popup_height as usize);
     let popup = Popup::new(sized)
-        .title(" Test menu ")
+        .title(" Tests ")
         .border_set(ratatui::symbols::border::ROUNDED)
         .style(ThemeStyles::dialog(theme));
     frame.render_widget(popup, area);
@@ -3025,7 +3218,7 @@ mod tests {
             "view change clears multi-select"
         );
 
-        state.mode = crate::AppMode::FilterPopup { selected: 0 };
+        crate::ui::filter::open(&mut state);
         state.page_offset = crate::ops::profiles::PROFILES_PAGE_SIZE;
         state.selected_index = 4;
         state.multi_select.insert(7);
@@ -3039,6 +3232,33 @@ mod tests {
         assert!(
             state.multi_select.is_empty(),
             "filter close clears multi-select"
+        );
+    }
+
+    #[tokio::test]
+    async fn help_from_tests_menu_is_contextual_and_restores_menu() {
+        let mut state = crate::ops::profiles::test_support::test_state(Vec::new()).await;
+        state.mode = crate::AppMode::SpeedTestMenu { selected: 3 };
+        handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE)),
+            &mut state,
+        )
+        .await;
+        assert!(matches!(state.mode, crate::AppMode::Help));
+        let rows = help_content(&state);
+        assert!(
+            rows.iter()
+                .any(|(_, desc)| desc.contains("Run the selected action")),
+            "the Tests menu help must be menu-specific: {rows:?}"
+        );
+        handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut state,
+        )
+        .await;
+        assert!(
+            matches!(state.mode, crate::AppMode::SpeedTestMenu { selected: 3 }),
+            "closing help restores the Tests menu"
         );
     }
 

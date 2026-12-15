@@ -122,7 +122,7 @@ fn bar_idle_label(state: &AppState) -> String {
             state.task_queue.len()
         )
     } else if state.task_queue.is_empty() {
-        "no tasks — pick one from the Speed Test menu".to_string()
+        "no tasks — pick one from the Tests menu".to_string()
     } else {
         "queued: ".to_string()
     }

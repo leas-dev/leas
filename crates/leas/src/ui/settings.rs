@@ -3,7 +3,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 use std::collections::{HashMap, HashSet};
 
 use crate::ui::theme::ThemeStyles;
@@ -468,7 +468,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     }
     let narrow = area.width < 90;
     let idle_bar = narrow && !state.settings_search.active && !form_editing(state);
-    let bar_rows = if idle_bar { 1 } else { 3 };
+    let bar_rows = 1;
     let status_rows = u16::from(settings_status(state).is_some());
     // The help band yields before the sections/values split does, so a short
     // terminal loses help rows rather than the list itself (spec §4).
@@ -591,19 +591,15 @@ fn render_input_bar(frame: &mut Frame, area: Rect, state: &AppState, theme: &opa
             ThemeStyles::hint(theme),
         )
     };
-    let border = if active || editing.is_some() {
-        ThemeStyles::container_border_focused(theme)
-    } else {
-        ThemeStyles::container_border(theme)
-    };
-    let bar = Paragraph::new(Line::styled(body, body_style)).block(
-        Block::default()
-            .title(title)
-            .title_style(ThemeStyles::container_title(theme))
-            .borders(Borders::ALL)
-            .border_style(border),
-    );
-    frame.render_widget(bar, area);
+    let mut title_style = ThemeStyles::container_title(theme);
+    if active || editing.is_some() {
+        title_style = title_style.add_modifier(Modifier::BOLD);
+    }
+    let line = Line::from(vec![
+        Span::styled(title.trim().to_string() + " ", title_style),
+        Span::styled(body, body_style),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 /// The sections list (spec D2): group headers with `▾`/`▸`, leaves indented,
@@ -628,20 +624,23 @@ fn render_sections(
     } else {
         " Sections ".to_string()
     };
-    let block = Block::default()
-        .title(title)
-        .title_style(ThemeStyles::container_title(theme))
-        .borders(Borders::ALL)
-        .border_style(if focus == SplitFocus::Tree {
-            ThemeStyles::container_border_focused(theme)
-        } else {
-            ThemeStyles::container_border(theme)
-        });
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.height == 0 || inner.width == 0 {
+    if area.height == 0 || area.width == 0 {
         return;
     }
+    let title_style = if focus == SplitFocus::Tree {
+        ThemeStyles::container_title(theme).add_modifier(Modifier::BOLD)
+    } else {
+        ThemeStyles::container_title(theme)
+    };
+    frame.render_widget(
+        Paragraph::new(Line::styled(title.trim_end().to_string(), title_style)),
+        Rect { height: 1, ..area },
+    );
+    let inner = Rect {
+        y: area.y.saturating_add(1),
+        height: area.height.saturating_sub(1),
+        ..area
+    };
 
     let height = inner.height as usize;
     // Keep the highlighted row on screen; the list is short, so this is the
@@ -704,14 +703,22 @@ fn render_help(
     defaults: Option<&Vec<(String, String)>>,
     narrow: bool,
 ) {
+    if area.height == 0 {
+        return;
+    }
     let (title, lines) = help_content(theme, right, defaults, narrow);
-    let block = Block::default()
-        .title(title)
-        .title_style(ThemeStyles::container_title(theme))
-        .borders(Borders::ALL)
-        .border_style(ThemeStyles::container_border(theme));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    frame.render_widget(
+        Paragraph::new(Line::styled(
+            title.trim_end().to_string(),
+            ThemeStyles::container_title(theme),
+        )),
+        Rect { height: 1, ..area },
+    );
+    let inner = Rect {
+        y: area.y.saturating_add(1),
+        height: area.height.saturating_sub(1),
+        ..area
+    };
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
 }
 
@@ -970,14 +977,23 @@ fn render_right_pane(
         SplitRightPane::RoutingList { .. } => " Routing Rules ".to_string(),
         SplitRightPane::RoutingForm { .. } => " Routing Rule ".to_string(),
     };
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(ThemeStyles::container_border(theme));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    if area.height == 0 {
+        return;
+    }
+    frame.render_widget(
+        Paragraph::new(Line::styled(
+            title.trim_end().to_string(),
+            ThemeStyles::container_title(theme),
+        )),
+        Rect { height: 1, ..area },
+    );
+    let inner = Rect {
+        y: area.y.saturating_add(1),
+        height: area.height.saturating_sub(1),
+        ..area
+    };
 
-    // Render form content inside the block
+    // Render form content below the band title
     match right {
         SplitRightPane::Form {
             section,
@@ -2820,11 +2836,10 @@ mod tests {
             .collect()
     }
 
-    /// At a narrow popup the rule rows must not paint over the popup's right
-    /// border — the fixed-width target cell used to overrun it, and a long
-    /// targets blob overran at ANY width (the list rows now clamp).
+    /// The de-nested surface keeps each rule row inside the pane width; the
+    /// old nested block border is gone, so no row may exceed the render area.
     #[tokio::test]
-    async fn routing_rows_never_overrun_the_border() {
+    async fn routing_rows_never_overrun_the_pane() {
         let (dir, state) = routing_state(0).await;
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 30)).unwrap();
@@ -2842,7 +2857,10 @@ mod tests {
             rows.join("\n")
         );
         for row in rule_rows {
-            assert!(row.trim_end().ends_with('│'), "row lost its border:\n{row}");
+            assert!(
+                crate::ui::textfit::width(row.trim_end()) <= 80,
+                "row overran the pane:\n{row}"
+            );
         }
         // One row per rule — no blank gap rows between consecutive rules.
         let rule_idx: Vec<usize> = rows

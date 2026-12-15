@@ -720,6 +720,12 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                 }
                 // A newer reload superseded this one — drop the stale rows.
             }
+            CoreEvent::CapabilitySwept { changed } => {
+                if changed > 0 {
+                    state.endpoints_gen = state.endpoints_gen.wrapping_add(1);
+                    state.filter_cache_valid.set(false);
+                }
+            }
             CoreEvent::RetentionPurged { count } => {
                 state.log_trace(
                     "info",

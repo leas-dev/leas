@@ -373,9 +373,6 @@ async fn run_app() -> Result<()> {
         // No subscriber exists yet at this step; eprintln is the only channel.
         eprintln!("leas: capability-verdict clear: {e}");
     }
-    if let Err(e) = leas::ops::capability::refresh_native_testability(&db).await {
-        eprintln!("leas: capability pass: {e}");
-    }
     // The driver creates data.db-wal (and data.db-shm) with its own open,
     // which passes no create-time mode, so they inherit the umask and land
     // 0644 at umask 022 unless tightened here, after the driver has created
@@ -483,6 +480,28 @@ async fn run_app() -> Result<()> {
     };
 
     let mut state = AppState::new(Arc::new(db), config).await;
+    // Run the one-time capability sweep off the pre-draw path: a large feed
+    // must paint its first frame before decoding every protocol config, and
+    // imports already classify new rows at write time.
+    {
+        let cap_db = Arc::clone(&state.db);
+        let cap_tx = state.core_event_tx.clone();
+        tokio::spawn(async move {
+            match leas::ops::capability::refresh_native_testability_if_needed(
+                &cap_db,
+                leas_native::capability::SUPPORT_REVISION,
+            )
+            .await
+            {
+                Ok(changed) => {
+                    if let Some(tx) = cap_tx {
+                        let _ = tx.try_send(CoreEvent::CapabilitySwept { changed });
+                    }
+                }
+                Err(e) => eprintln!("leas: capability pass: {e}"),
+            }
+        });
+    }
     // One shutdown owner: the log writer above already holds a clone, and every
     // background loop reads it off the state (`spawn_auto_update` and friends are
     // started later, from `ui::run`, so this replacement is not racing them).

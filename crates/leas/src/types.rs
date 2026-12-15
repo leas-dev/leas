@@ -559,9 +559,11 @@ pub enum AppMode {
     SpeedTestMenu {
         selected: usize,
     },
-    /// Page state-filter popup. `selected` is the highlighted state row.
+    /// Page state-filter popup. `selected` is the highlighted state row;
+    /// `pending` holds uncommitted mask edits until Enter/s.
     FilterPopup {
         selected: usize,
+        pending: u8,
     },
     ExportScope {
         selected: usize,
@@ -683,6 +685,10 @@ pub enum CoreEvent {
     /// the purge runs off the event loop).
     RetentionPurged {
         count: usize,
+    },
+    /// The background capability sweep persisted new protocol verdicts.
+    CapabilitySwept {
+        changed: usize,
     },
     /// Smart Endpoints Compact finished OFF the event loop (`ops::compact`):
     /// a whole-table scan plus the merges would freeze input/render inline

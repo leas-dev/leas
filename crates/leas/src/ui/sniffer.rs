@@ -19,7 +19,7 @@ use leas_native::telemetry::HostStat;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
+use ratatui::widgets::{Cell, Paragraph, Row, Table};
 
 use crate::AppState;
 use crate::types::{RateSample, SnifferState};
@@ -50,25 +50,20 @@ fn scroll_offset(len: usize, visible: usize) -> usize {
 /// Render the `Sniffer` tab into `area` (pane-1 inner rect).
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     let theme = state.theme();
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(ThemeStyles::container_border(theme));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
     if !state.connected {
         render_hint(
             frame,
-            inner,
+            area,
             " No native session — per-host traffic requires the native core ",
             theme,
         );
         return;
     }
     let Some(snapshot) = &state.sniffer.latest else {
-        render_hint(frame, inner, " Waiting for the first sample… ", theme);
+        render_hint(frame, area, " Waiting for the first sample… ", theme);
         return;
     };
+    let inner = area;
 
     let rows = Layout::default()
         .direction(Direction::Vertical)

@@ -55,7 +55,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         },
         crate::AppMode::AddServer { .. } => " Add Server",
         crate::AppMode::EditServer { .. } => " Edit Server",
-        crate::AppMode::SpeedTestMenu { .. } => " Speed Test",
+        crate::AppMode::SpeedTestMenu { .. } => " Tests",
         crate::AppMode::ExportScope { .. } | crate::AppMode::ExportDestination { .. } => " Export",
         crate::AppMode::ExportPath { .. } => " Export File",
         crate::AppMode::BatchImport { .. } => " Batch Import",
@@ -117,13 +117,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
             ThemeStyles::error(theme),
         )
     } else if state.connected {
-        (" Connected [native]", ThemeStyles::success(theme))
+        (" ● Connected", ThemeStyles::success(theme))
     } else {
-        (" Disconnected", ThemeStyles::error(theme))
+        (" ○ Disconnected", ThemeStyles::hint(theme))
     };
 
-    // Dynamic right-side hints
-    let budget = width_available(area.width as usize);
+    // Reserve the left segment first so the state word is never clipped.
+    let left_cells = crate::ui::textfit::width(mode_prefix) + crate::ui::textfit::width(left_text);
+    let budget = (area.width as usize).saturating_sub(left_cells);
     let hints = build_hints(state);
     let right_text = fit_hints(&hints, budget);
     let right_style = ThemeStyles::status_bar_hint(theme);
@@ -187,9 +188,10 @@ fn build_hints(state: &AppState) -> Cow<'static, str> {
         }
         // One string for every list-shaped overlay: the keys are the same, so
         // splitting them into arms only invites the two copies to drift.
-        crate::AppMode::SpeedTestMenu { .. }
-        | crate::AppMode::ExportScope { .. }
-        | crate::AppMode::ExportDestination { .. } => {
+        crate::AppMode::SpeedTestMenu { .. } | crate::AppMode::FilterPopup { .. } => {
+            Cow::Borrowed("")
+        }
+        crate::AppMode::ExportScope { .. } | crate::AppMode::ExportDestination { .. } => {
             " [↑↓] Navigate  [Enter] Select  [Esc] Close ".into()
         }
         crate::AppMode::ExportPath {
@@ -332,20 +334,13 @@ pub(crate) fn settings_hints(state: &AppState) -> String {
     }
 }
 
-/// Width left for hints after the status segment and any indicators.
-fn width_available(total: usize) -> usize {
-    let used = 12; // status segment reserve
-    total.saturating_sub(used).max(20)
-}
-
 /// The hint segments: double-space separated, trimmed, empties dropped.
 fn hint_segments(text: &str) -> impl Iterator<Item = &str> {
     text.split("  ").map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// Fit the hint segments into `budget` cells, dropping from the LEFT so the
-/// right-most group (`Quit`) always survives (tui-polish D7). A dropped
-/// prefix is marked with `…`.
+/// Fit the hint segments into `budget` cells, dropping low-priority segments
+/// from the LEFT so the right-most group (`Quit`) always survives.
 ///
 /// Borrows the caller's text when everything fits (the common case), so the
 /// status bar's per-frame call allocates nothing.
@@ -369,9 +364,11 @@ pub(crate) fn fit_hints(hints: &str, budget: usize) -> Cow<'_, str> {
         used += cost;
     }
     kept.reverse();
-    let mut out = String::from("…");
-    for seg in kept {
-        out.push(' ');
+    let mut out = String::new();
+    for (i, seg) in kept.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
         out.push_str(seg);
     }
     Cow::Owned(out)
@@ -407,6 +404,14 @@ mod tests {
         (0..width)
             .map(|x| buffer[(x, 0)].symbol().to_string())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn disconnected_is_neutral_and_never_clipped_by_hints() {
+        let state = crate::ops::profiles::test_support::test_state(Vec::new()).await;
+        let line = screen_line(120, &state);
+        assert!(line.contains("○ Disconnected"), "full state word: {line:?}");
+        assert!(!line.contains('…'), "no leading ellipsis: {line:?}");
     }
 
     /// The hint block is flush with the right edge at a narrow width, with the

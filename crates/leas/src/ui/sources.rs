@@ -128,15 +128,15 @@ impl DataTableRow for SourceRow {
     }
 }
 
-/// `last_refreshed` is unix seconds.
+/// `last_refreshed` is unix seconds; `now` is unix seconds.
 ///
 /// A rough "days ago" is what a table cell can afford (the Details pane holds
-/// the precise facts).
-fn format_updated(last_refreshed: Option<i64>) -> String {
+/// the precise facts). A future timestamp clamps to `today`.
+fn format_updated(last_refreshed: Option<i64>, now: i64) -> String {
     last_refreshed.map_or_else(
         || "—".to_string(),
         |secs| {
-            let days = (secs.max(0) as u64) / 86_400;
+            let days = now.saturating_sub(secs).max(0) as u64 / 86_400;
             if days == 0 {
                 "today".to_string()
             } else {
@@ -211,6 +211,7 @@ fn group_status_text(status: Option<GroupStatus>, error: Option<&str>) -> String
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     let theme = state.theme();
     let selected_index = state.sources_selected;
+    let now = leas_db::models::now_epoch();
     let mut rows: Vec<SourceRow> = Vec::with_capacity(state.groups.len() + state.dns_sources.len());
     for (index, group) in state.groups.iter().enumerate() {
         let selected = index == selected_index || state.sources_selected_mask.contains(&group.id);
@@ -222,7 +223,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
                 name: group.name.clone().unwrap_or_else(|| "Unnamed".to_string()),
                 enabled: group.enabled,
                 status_text: group_status_text(group.status, group.error_message.as_deref()),
-                updated: format_updated(group.last_refreshed),
+                updated: format_updated(group.last_refreshed, now),
                 endpoints: state.sources_counts.get(&group.id).copied().unwrap_or(0),
                 url: group.url.as_deref().unwrap_or(""),
                 updating: state.updating_groups.contains(&group.id),
@@ -244,7 +245,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
                     .unwrap_or_else(|| "Unnamed DNS".to_string()),
                 enabled: source.enabled,
                 status_text: group_status_text(source.status, source.error_message.as_deref()),
-                updated: format_updated(source.last_refreshed),
+                updated: format_updated(source.last_refreshed, now),
                 endpoints: 0,
                 url: &source.url,
                 updating: false,
@@ -522,6 +523,16 @@ mod tests {
         assert_eq!(count(52), 4);
         assert_eq!(count(51), 3, "Status sheds fourth");
         assert_eq!(count(40), 3, "Kind, Name and Enabled always stay");
+    }
+
+    #[test]
+    fn updated_renders_age_relative_to_now() {
+        let now = 1_800_000_000_i64;
+        assert_eq!(format_updated(None, now), "—");
+        assert_eq!(format_updated(Some(now - 2 * 86_400), now), "2d ago");
+        assert_eq!(format_updated(Some(now - 60), now), "today");
+        assert_eq!(format_updated(Some(now + 60), now), "today");
+        assert_eq!(format_updated(Some(0), now), "20833d ago");
     }
 
     /// The tab is part of the cycle, between DNS and Logs.

@@ -15,6 +15,7 @@ use leas_db::models::LinkDomain;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr as _;
 
 use crate::types::EndpointInfo;
 use ratatui::widgets::Paragraph;
@@ -337,9 +338,32 @@ fn render_link(frame: &mut Frame, area: Rect, state: &AppState, theme: &opaline:
 /// stored offset back (`&AppState`), so the state owns the clamp on mutation
 /// and this only reports the numbers it drew with.
 fn finish_link_lines(frame: &mut Frame, area: Rect, state: &AppState, lines: Vec<Line>) {
-    state.details_total_lines.set(lines.len());
-    state.details_viewport_rows.set(usize::from(area.height));
+    let total = lines.len();
+    let viewport = usize::from(area.height);
+    state.details_total_lines.set(total);
+    state.details_viewport_rows.set(viewport);
     finish_lines(frame, area, lines, state.details_scroll);
+    if total > viewport && area.height > 0 {
+        let offset = state.details_scroll.min(total.saturating_sub(viewport));
+        let more_below = offset + viewport < total;
+        let marker = match (offset > 0, more_below) {
+            (true, true) => " ▲▼ more ",
+            (true, false) => " ▲ more ",
+            (false, true) => " ▼ more ",
+            (false, false) => "",
+        };
+        if !marker.is_empty() {
+            let width = marker.width().min(usize::from(area.width)) as u16;
+            let x = area.right().saturating_sub(width);
+            frame.buffer_mut().set_stringn(
+                x,
+                area.bottom() - 1,
+                marker,
+                width as usize,
+                ThemeStyles::hint(state.theme()),
+            );
+        }
+    }
 }
 
 /// Render the accumulated lines with a scroll offset.
@@ -406,10 +430,10 @@ fn format_epoch(secs: i64) -> String {
 
 /// The right column: the database's own status.
 ///
-/// A **partition block** (`proven`/`untested`/`failed`/`other`, which sums to
-/// the total) and an **orthogonal block** (`alive`/`reliable`, which overlaps
-/// any subset) are drawn as two blocks, so the reader cannot add the second
-/// into the first (spec D28).
+/// The **partition** (`proven`/`untested`/`failed`/`other`, which sums to the
+/// total) and the **orthogonal** (`alive`/`reliable`, which overlaps any
+/// subset) are separated so the reader cannot add the second into the first
+/// (spec D28).
 fn render_aggregates(frame: &mut Frame, area: Rect, state: &AppState, theme: &opaline::Theme) {
     let mut lines: Vec<Line> = Vec::new();
 
@@ -446,8 +470,10 @@ fn render_aggregates(frame: &mut Frame, area: Rect, state: &AppState, theme: &op
     lines.push(Line::from(vec![
         Span::styled("DB ", ThemeStyles::container_title(theme)),
         Span::styled(total, ThemeStyles::footer_value(theme)),
+        Span::raw("  "),
+        Span::styled(view_label(state), ThemeStyles::container_title(theme)),
     ]));
-    // The partition block.
+    // One consolidated partition block (sums to total).
     for (label, value) in [
         ("proven", proven),
         ("untested", untested),
@@ -457,30 +483,11 @@ fn render_aggregates(frame: &mut Frame, area: Rect, state: &AppState, theme: &op
         lines.push(field(label, value, theme));
     }
     lines.push(Line::raw(""));
-    // The orthogonal block — separated so it cannot be summed into the above.
-    // Alive and Active are distinct bands, not one "recent" bucket.
+    // Orthogonal block, separated so it cannot be summed into the partition.
     lines.push(field("alive", alive, theme));
     lines.push(field("active", active, theme));
     lines.push(field("reliable", reliable, theme));
-    // Servers, not links: one exit IP per working server, however many ports
-    // and endpoints it appears under (spec `2026-11-19-probe-truth` S6).
     lines.push(field("exit IPs", exit_ips, theme));
-
-    lines.push(Line::raw(""));
-    // The view label owns its `String` (it may append the search query).
-    let view = view_label(state);
-    lines.push(Line::from(Span::styled(
-        view,
-        ThemeStyles::container_title(theme),
-    )));
-    for (label, value) in [
-        ("proven", proven),
-        ("untested", untested),
-        ("failed", failed),
-        ("other", other),
-    ] {
-        lines.push(field(label, value, theme));
-    }
 
     // Pinned at the top, clipped from the bottom: the global numbers are the
     // ones the user asked for first, so a short pane must not eat them — and

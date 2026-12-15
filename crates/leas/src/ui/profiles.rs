@@ -97,10 +97,10 @@ const PANEL_COLS: [(usize, usize, &str); 13] = [
     (43, 11, "Protocol"),
     (54, 14, "Config"),
     (69, 8, "Delay"), // 1-cell gap after Config
-    (77, 7, "Speed"),
+    (77, 7, "MiB/s"),
     (84, 10, "Traffic"),
-    (94, 16, "Outbound"), // 1-cell gap before Exit
-    (110, 5, "Exit"),
+    (94, 16, "Exit IP"), // 1-cell gap before Flag
+    (110, 5, "Flag"),
     (115, 7, "Stab"),   // successes/attempts
     (122, 10, "State"), // derived lifecycle token
 ];
@@ -148,6 +148,7 @@ struct PanelRow {
 #[derive(Clone)]
 #[cfg_attr(test, derive(PartialEq, Debug))]
 pub struct DisplayRowData {
+    endpoint_id: i64,
     indicator: String,
     indicator_fg: Style,
     /// Inbound flag cell: `<flag> <ISO>` or bare `<ISO>`, `—` unknown (D14).
@@ -202,6 +203,7 @@ pub struct DisplayRowData {
     panel_header_style: Style,
     panel_selected: Option<usize>,
     panel_ips: String,
+    panel_show_ips: bool,
     panel_resolve_hint: bool,
     panel_rows: Vec<PanelRow>,
 }
@@ -209,6 +211,7 @@ pub struct DisplayRowData {
 impl Default for DisplayRowData {
     fn default() -> Self {
         Self {
+            endpoint_id: 0,
             indicator: String::new(),
             indicator_fg: Style::default(),
             inbound_flag: String::new(),
@@ -241,6 +244,7 @@ impl Default for DisplayRowData {
             panel_header_style: Style::default(),
             panel_selected: None,
             panel_ips: String::new(),
+            panel_show_ips: false,
             panel_resolve_hint: false,
             panel_rows: Vec::new(),
         }
@@ -271,15 +275,14 @@ impl DataTableRow for DisplayRowData {
                 1 => (self.inbound_flag.as_str(), self.inbound_flag_style),
                 2 => (self.address_str.as_str(), self.address_style),
                 3 => (self.port_str.as_str(), self.port_style),
-                4 | 7 | 12 => ("│", self.border_style),
-                5 => (self.protocol_str.as_str(), self.protocol_style),
-                6 => (self.config_str.as_str(), self.config_style),
-                8 => (self.fast_str.as_str(), self.fast_style),
-                9 => (self.test_str.as_str(), self.test_style),
-                10 => (self.stab_str.as_str(), self.stab_style),
-                11 => (self.speed_str.as_str(), self.speed_style),
-                13 => (self.outbound_flag.as_str(), self.row_style),
-                14 => (self.outbound_addr.as_str(), self.exit_style),
+                4 => (self.protocol_str.as_str(), self.protocol_style),
+                5 => (self.config_str.as_str(), self.config_style),
+                6 => (self.fast_str.as_str(), self.fast_style),
+                7 => (self.test_str.as_str(), self.test_style),
+                8 => (self.stab_str.as_str(), self.stab_style),
+                9 => (self.speed_str.as_str(), self.speed_style),
+                10 => (self.outbound_flag.as_str(), self.row_style),
+                11 => (self.outbound_addr.as_str(), self.exit_style),
                 _ => ("", self.row_style),
             };
             let max_w = col_widths.get(i).copied().unwrap_or(0) as usize;
@@ -302,6 +305,9 @@ impl DataTableRow for DisplayRowData {
                 let mut host_buf = FmtBuf::<HOST_TEXT_BUF>::default();
                 let host = truncate_host(text, max_w, &mut host_buf);
                 buf.set_stringn(x, y, host, max_w, style);
+            } else if logical == 11 && unicode_width::UnicodeWidthStr::width(text) > max_w {
+                let clipped = crate::ui::textfit::truncate(text, max_w);
+                buf.set_stringn(x, y, &clipped, max_w, style);
             } else {
                 buf.set_stringn(x, y, text, max_w, style);
             }
@@ -356,11 +362,11 @@ impl DataTableRow for DisplayRowData {
 
     fn height(&self, _available_width: u16) -> u16 {
         if self.expanded {
-            // 1 endpoint line + panel (top border + IPs + separator + up to
-            // PANEL_MAX_ROWS sub rows + bottom border) + 1 gap line after the
-            // panel. The cap keeps a long variant list from growing the row
-            // past the viewport.
-            1 + self.panel_rows.len().min(PANEL_MAX_ROWS) as u16 + 4 + 1
+            // 1 endpoint line + panel (top border + optional IPs line +
+            // header + up to PANEL_MAX_ROWS sub rows + bottom border) + 1 gap.
+            let panel = self.panel_rows.len().min(PANEL_MAX_ROWS) as u16
+                + if self.panel_show_ips { 4 } else { 3 };
+            1 + panel + 1
         } else {
             1
         }
@@ -402,10 +408,9 @@ impl DisplayRowData {
         let inner_x = x0 + 1;
         let inner_w = (panel_w - 2) as usize;
 
-        // IPs line (y0+1 is inside the top border). Drawn as two borrowed
-        // writes: `format!(" IPs: {}", …)` allocated on every frame an
-        // expanded row was visible.
-        if y0 + 1 < clip_bottom {
+        // The resolved-IPs line belongs to domain-host endpoints; an
+        // IP-literal endpoint already names its address, so the line is absent.
+        if self.panel_show_ips && y0 + 1 < clip_bottom {
             let prefix = " IPs: ";
             buf.set_stringn(inner_x, y0 + 1, prefix, inner_w, row_style);
             if inner_w > prefix.len() {
@@ -433,9 +438,10 @@ impl DisplayRowData {
 
         // Header line: the sub-table's column labels sit ON the separator
         // under the IP list, so the fields below read as named columns.
-        if y0 + 2 < clip_bottom {
+        let header_y = if self.panel_show_ips { y0 + 2 } else { y0 + 1 };
+        if header_y < clip_bottom {
             let sep_x = inner_x;
-            let sep_y = y0 + 2;
+            let sep_y = header_y;
             // A char loop, not `"─".repeat(inner_w)`: the separator is one
             // frame-local row, never worth a heap string. Clamped to the
             // buffer — `set_stringn` clipped, and a panel wider than the
@@ -481,7 +487,7 @@ impl DisplayRowData {
         for n in 0..visible {
             let pr = &self.panel_rows[win + n];
             let selected = self.panel_selected == Some(win + n);
-            let y = y0 + 3 + n as u16;
+            let y = header_y + 1 + n as u16;
             if y >= clip_bottom {
                 break;
             }
@@ -1509,6 +1515,7 @@ fn build_display_rows(
     cache_rows.resize_with(rows.len(), DisplayRowData::default);
     for (i, row) in rows.iter().enumerate() {
         let d = &mut cache_rows[i];
+        d.endpoint_id = row.endpoint.id.get();
         let is_connected = state.connected_protocol_id.as_ref() == Some(&row.endpoint.id.get());
         let base_style = match (i == selected, is_connected) {
             (true, true) => ThemeStyles::table_row_connected(theme)
@@ -1524,6 +1531,9 @@ fn build_display_rows(
         if is_connected {
             d.indicator.push('●');
             d.indicator_fg = ThemeStyles::success(theme);
+        } else if state.multi_select.contains(&row.endpoint.id.get()) {
+            d.indicator.push('■');
+            d.indicator_fg = ThemeStyles::warning(theme);
         } else {
             let active_id = row.active_link().map(|l| l.protocol_id.get());
             let glyph = active_id
@@ -1615,7 +1625,8 @@ fn build_display_rows(
         // Panel content is rendered only inside an expanded row; a collapsed
         // row never formats IPs or sub-rows.
         d.panel_ips.clear();
-        let panel_resolve_hint = row.expanded && {
+        d.panel_show_ips = row.expanded && row.endpoint.is_dns();
+        let panel_resolve_hint = row.expanded && d.panel_show_ips && {
             if let Some(info) = info {
                 let mut first = true;
                 for ip in &info.resolved_ips {
@@ -1626,7 +1637,7 @@ fn build_display_rows(
                     let _ = write!(d.panel_ips, "[{ip}]");
                 }
             }
-            if d.panel_ips.is_empty() && row.endpoint.is_dns() {
+            if d.panel_ips.is_empty() {
                 d.panel_ips.push_str("[?]");
                 true
             } else {
@@ -1648,9 +1659,14 @@ fn build_display_rows(
                         (None, Some(delay)) => format!("{delay}ms"),
                         (None, None) => "-".to_string(),
                     };
-                    let speed = link
-                        .speed_bps
-                        .map_or_else(|| "-".to_string(), |s| format_traffic(s as u64));
+                    let speed = link.speed_bps.map_or_else(
+                        || "—".to_string(),
+                        |s| {
+                            let mut out = String::new();
+                            write_speed_mibps(&mut out, s as u64);
+                            out
+                        },
+                    );
                     let traffic = {
                         let total = link.traffic.total_down + link.traffic.total_up;
                         if total == 0 {
@@ -1794,31 +1810,74 @@ fn build_display_rows(
 /// measurement is the fact a row has BEFORE its verdict, so a reader sees
 /// "the server answered in 12 ms, the real probe failed" left to right.
 /// A decisive auth state prefixes the Real cell instead of a column.
-const GRID_COLUMNS: [(usize, &str, u16); 15] = [
+const GRID_COLUMNS: [(usize, &str, u16); 12] = [
     (0, "", 2),         // status glyph + expand chevron in the gap cell
     (1, "Flag", 5),     // inbound flag
     (2, "Address", 24), // host (full width; the chevron moved to column 0)
     (3, "Port", 6),     // port
-    (4, "│", 1),        // separator: Port │ Protocol
-    (5, "Protocol", PROTOCOL_WIDTH as u16),
-    (6, "Config", CONFIG_WIDTH as u16),
-    (7, "│", 1),      // separator: Config │ Fast
-    (8, "Fast", 4),   // the transport span (spec D2); saturates at 9999
-    (9, "Real", 8),   // real span/marker, decisive auth glyph prefixed
-    (10, "Stab", 8),  // ring successes/attempts + streak suffix when Alive
-    (11, "Speed", 6), // representative link's peak download rate
-    (12, "│", 1),     // separator: Speed │ Out
-    (13, "Out", 5),   // exit flag
-    (14, "Exit", 14), // exit IP
+    (4, "Protocol", PROTOCOL_WIDTH as u16),
+    (5, "Config", CONFIG_WIDTH as u16),
+    (6, "Fast", 4),   // the transport span (spec D2); saturates at 9999
+    (7, "Real", 8),   // real span/marker, decisive auth glyph prefixed
+    (8, "Stab", 8),   // ring successes/attempts + streak suffix when Alive
+    (9, "MiB/s", 6),  // representative link's peak download rate
+    (10, "Out", 5),   // exit flag
+    (11, "Exit", 14), // exit IP
 ];
+
+/// One width solve for header and body: pane width minus the 2-cell frameless
+/// inset and the 1-cell scrollbar, minus inter-column spacing. Drop order:
+/// Exit, Out, Stab, Fast, Speed; then shrink Address toward a 12-cell floor.
+fn grid_column_widths(width: u16) -> [u16; GRID_COLUMNS.len()] {
+    let mut widths = [0u16; GRID_COLUMNS.len()];
+    for (slot, (_, _, w)) in widths.iter_mut().zip(GRID_COLUMNS.iter()) {
+        *slot = *w;
+    }
+    let budget = width.saturating_sub(3);
+    let mut kept = [true; GRID_COLUMNS.len()];
+    let drops = [11usize, 10, 8, 6, 9];
+    let mut next_drop = 0;
+    loop {
+        let n = kept.iter().filter(|&&k| k).count();
+        let total: u16 = widths
+            .iter()
+            .zip(kept.iter())
+            .filter(|(_, k)| **k)
+            .map(|(w, _)| *w)
+            .sum::<u16>()
+            + n.saturating_sub(1) as u16;
+        if total <= budget || next_drop >= drops.len() {
+            break;
+        }
+        kept[drops[next_drop]] = false;
+        next_drop += 1;
+    }
+    let n = kept.iter().filter(|&&k| k).count();
+    let total: u16 = widths
+        .iter()
+        .zip(kept.iter())
+        .filter(|(_, k)| **k)
+        .map(|(w, _)| *w)
+        .sum::<u16>()
+        + n.saturating_sub(1) as u16;
+    if total > budget {
+        let shrink = (total - budget).min(widths[2].saturating_sub(12));
+        widths[2] -= shrink;
+    }
+    for (i, slot) in widths.iter_mut().enumerate() {
+        if !kept[i] {
+            *slot = 0;
+        }
+    }
+    widths
+}
 
 /// The Profiles grid's header, cached per `(pane width, header role)`.
 ///
 /// Width-aware drop (tui-polish D7, re-derived for the §7 grid): the inner
 /// width decides which columns survive. `Real` is protected — a row without
 /// its verdict is useless. Drop order: Exit, Out, Stab, Fast, Speed;
-/// then Address shrinks toward a 12-cell floor. The three
-/// separator columns are structural and stay. Surviving columns carry their
+/// then Address shrinks toward a 12-cell floor. Surviving columns carry their
 /// LOGICAL id through `order`, so a drop never shifts another column's
 /// meaning.
 ///
@@ -1844,22 +1903,7 @@ impl GridHeaderCache {
     }
 
     fn rebuild(&mut self, width: u16, header_style: Style) {
-        let mut widths = [0u16; GRID_COLUMNS.len()];
-        for (slot, (_, _, w)) in widths.iter_mut().zip(GRID_COLUMNS.iter()) {
-            *slot = *w;
-        }
-        let inner_w = width.saturating_sub(2); // frameless inset
-        for &drop in &[14usize, 13, 10, 8, 11] {
-            if widths.iter().sum::<u16>() > inner_w {
-                widths[drop] = 0;
-            }
-        }
-        let excess = widths.iter().sum::<u16>().saturating_sub(inner_w);
-        if excess > 0 {
-            // Address shrinks toward a 12-cell floor; anything still over clips.
-            let shrink = excess.min(widths[2].saturating_sub(12));
-            widths[2] -= shrink;
-        }
+        let widths = grid_column_widths(width);
         self.columns.clear();
         self.order.clear();
         for (logical, (_, label, _)) in GRID_COLUMNS.iter().enumerate() {
@@ -1869,7 +1913,7 @@ impl GridHeaderCache {
             self.order.push(logical);
             let header = if label.is_empty() {
                 Line::raw("")
-            } else if logical == 5 {
+            } else if logical == 4 {
                 // The Protocol column is right-aligned: pad the header the
                 // same way the row cell pads its kind.
                 Line::from(Span::styled(
@@ -1919,11 +1963,18 @@ fn render_data_grid(
     );
     let scrollbar_total = usize::try_from(state.page_total).unwrap_or(usize::MAX);
     let scrollbar_offset = state.page_offset.saturating_add(data_offset);
+    let multi_selected: std::collections::HashSet<usize> = display_rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| state.multi_select.contains(&row.endpoint_id))
+        .map(|(index, _)| index)
+        .collect();
 
     // No sort indicator: the page order is fixed by the ordering law, and the
     // header carries no arrow at all.
     let data_table = DataTable::new(columns, display_rows)
         .highlight_style(ThemeStyles::table_row_selected(theme))
+        .selection_style(ThemeStyles::table_row_selected(theme))
         .column_spacing(1)
         .column_order(order)
         .total_rows(Some(scrollbar_total))
@@ -1936,7 +1987,7 @@ fn render_data_grid(
     let mut table_state = DataTableState {
         offset: data_offset,
         selected: Some(selected_display_idx),
-        multi_selected: std::collections::HashSet::new(),
+        multi_selected,
     };
 
     let inner = Rect {
@@ -2213,10 +2264,23 @@ fn render_filter_strip(frame: &mut Frame, area: Rect, state: &AppState, theme: &
     let warning = ThemeStyles::warning(theme);
     // Borrowed pieces into ONE span vec: the strip is rebuilt every frame, and
     // the old shape allocated two `String`s plus a wrapper `Vec` for them.
-    let mut spans = Vec::with_capacity(6);
+    let mut spans = Vec::with_capacity(10);
     spans.push(Span::styled(" View: ", title));
     spans.push(Span::styled(view_label, title));
     spans.push(Span::styled(" [P]", title));
+    let mask = leas_linkstate::StateMask::from_bits_truncate(*crate::ui::filter::page_bits(state));
+    let mask_bits = mask.bits().count_ones();
+    let mut mask_buf = FmtBuf::<24>::default();
+    spans.push(Span::styled(
+        mask_buf.put(format_args!("  States {mask_bits}/7 [f]")),
+        title,
+    ));
+    if !state.multi_select.is_empty() {
+        spans.push(Span::styled(
+            format!("  {} selected", state.multi_select.len()),
+            title,
+        ));
+    }
     spans.push(Span::raw("  "));
     if state.search_focused {
         spans.push(Span::styled("/ ", warning));
@@ -2799,8 +2863,8 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "", "Flag", "Address", "Port", "│", "Protocol", "Config", "│", "Fast", "Real",
-                "Stab", "Speed", "│", "Out", "Exit"
+                "", "Flag", "Address", "Port", "Protocol", "Config", "Fast", "Real", "Stab",
+                "MiB/s", "Out", "Exit"
             ],
         );
         let real_pos = GRID_COLUMNS.iter().position(|&(_, l, _)| l == "Real");
@@ -2896,6 +2960,7 @@ mod tests {
 
     fn sample_row(expanded: bool, panel_rows: Vec<PanelRow>) -> DisplayRowData {
         DisplayRowData {
+            endpoint_id: 0,
             indicator: String::new(),
             indicator_fg: Style::default(),
             inbound_flag: String::new(),
@@ -2934,6 +2999,7 @@ mod tests {
             panel_header_style: Style::default(),
             panel_selected: None,
             panel_ips: String::new(),
+            panel_show_ips: true,
             panel_resolve_hint: false,
             panel_rows,
         }
@@ -3171,6 +3237,30 @@ mod tests {
         assert_eq!(row.height(0), 8);
         let collapsed = sample_row(false, vec![]);
         assert_eq!(collapsed.height(0), 1);
+        let mut literal = sample_row(true, vec![sample_panel_row("●")]);
+        literal.panel_show_ips = false;
+        assert_eq!(literal.height(0), 6, "IP-literal panel drops the IPs line");
+    }
+
+    #[tokio::test]
+    async fn expanded_panel_shows_ips_for_domains_only() {
+        use crate::ops::profiles::test_support::{fake_row, test_state};
+        let state = test_state(Vec::new()).await;
+        let theme = state.theme();
+        let mut domain = fake_row(1, "example.com", 2);
+        domain.expanded = true;
+        let mut literal = fake_row(2, "1.2.3.4", 2);
+        literal.expanded = true;
+        let rows = [&domain, &literal];
+        let built = build_display_rows(&rows, 0, &state, theme);
+        assert!(
+            built[0].panel_show_ips,
+            "domain-host row shows resolved IPs"
+        );
+        assert!(
+            !built[1].panel_show_ips,
+            "IP-literal row hides resolved IPs"
+        );
     }
 
     #[test]
@@ -4080,10 +4170,49 @@ mod tests {
         );
     }
 
-    /// The table's separators are real columns: the header and every row carry
-    /// the three vertical rules, and no sort arrow is painted.
+    /// The table is frameless and has no vertical separator columns; the
+    /// header and row geometry agree at 120 columns.
+    #[test]
+    fn grid_widths_fit_spacing_and_scrollbar_at_common_widths() {
+        for width in [120u16, 100, 80] {
+            let widths = grid_column_widths(width);
+            let kept = widths.iter().filter(|&&w| w > 0).count();
+            let total = widths.iter().sum::<u16>() + kept.saturating_sub(1) as u16;
+            assert!(
+                total <= width.saturating_sub(3),
+                "width {width}: {total} cells > budget {} ({widths:?})",
+                width.saturating_sub(3)
+            );
+            assert!(widths[2] > 0 && widths[7] > 0, "protected columns survive");
+        }
+        assert!(grid_column_widths(120).iter().all(|&w| w > 0));
+        assert_eq!(grid_column_widths(100)[11], 0, "Exit drops at 100");
+        assert_eq!(grid_column_widths(100)[10], 0, "Out drops at 100");
+        assert_eq!(grid_column_widths(80)[11], 0, "Exit drops at 80");
+    }
+
     #[tokio::test]
-    async fn grid_renders_separators_without_a_sort_arrow() {
+    async fn filter_strip_surfaces_state_mask_and_selection_count() {
+        let mut state = crate::ops::profiles::test_support::test_state(Vec::new()).await;
+        state.multi_select.insert(1);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 1)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_filter_strip(frame, frame.area(), &state, state.theme());
+            })
+            .unwrap();
+        let line: String = (0..100)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(line.contains("States"), "state mask missing: {line:?}");
+        assert!(
+            line.contains("1 selected"),
+            "selection count missing: {line:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn grid_renders_without_separators_or_sort_arrow() {
         let state = crate::ops::profiles::test_support::test_state(Vec::new()).await;
         let mut row = sample_row(false, vec![]);
         row.protocol_str = "vless".to_string();
@@ -4115,11 +4244,7 @@ mod tests {
             header.contains("Protocol"),
             "the header renders: {header:?}"
         );
-        assert_eq!(
-            header.matches('│').count(),
-            3,
-            "three separators: {header:?}"
-        );
+        assert_eq!(header.matches('│').count(), 0, "no separators: {header:?}");
         assert!(
             !header.contains('↑') && !header.contains('↓'),
             "no sort arrow"
@@ -4127,7 +4252,7 @@ mod tests {
         let data: String = (0..area.width)
             .map(|x| terminal.backend().buffer()[(x, 2)].symbol())
             .collect();
-        assert_eq!(data.matches('│').count(), 3, "row separators: {data:?}");
+        assert_eq!(data.matches('│').count(), 0, "row separators: {data:?}");
     }
 
     /// The streak suffix: only a currently Alive link shows a run, and a

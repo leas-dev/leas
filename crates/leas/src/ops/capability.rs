@@ -22,6 +22,35 @@ pub(crate) fn verdict(kind: ProtocolKind, config: &ProtocolConfig) -> (u8, Optio
     })
 }
 
+/// Marker used in `app_meta` for a completed full capability sweep of a
+/// `leas_native::capability::SUPPORT_REVISION`. New imports classify at write
+/// time (`state::protocol_from_parsed`), so a bounded number of older rows
+/// need only this one revision-gated sweep.
+const SWEEP_MARKER: &str = "capability_sweep_revision";
+
+/// True when `db` has not completed a full sweep for `revision`.
+pub async fn capability_sweep_needed(
+    db: &Database,
+    revision: i64,
+) -> Result<bool, leas_db::DatabaseError> {
+    Ok(db.meta_get(SWEEP_MARKER).await?.as_deref() != Some(&revision.to_string()))
+}
+
+/// Run the full capability sweep only when the stored marker is behind
+/// `revision`, then stamp it. A failed sweep leaves the marker absent/stale so
+/// the next boot retries.
+pub async fn refresh_native_testability_if_needed(
+    db: &Database,
+    revision: i64,
+) -> Result<usize, leas_db::DatabaseError> {
+    if !capability_sweep_needed(db, revision).await? {
+        return Ok(0);
+    }
+    let changed = refresh_native_testability(db).await?;
+    db.meta_set(SWEEP_MARKER, &revision.to_string()).await?;
+    Ok(changed)
+}
+
 /// Re-evaluate native testability and refresh the affected links' states.
 ///
 /// Returns the number of persisted rows whose verdict changed. A protocol whose
@@ -71,5 +100,35 @@ fn reason_code(kind: ProtocolKind, reason: &str) -> u16 {
         ProtocolKind::WireGuard => 16,
         ProtocolKind::Shadowsocks | ProtocolKind::Shadowsocks2022 => 17,
         _ => 99,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sweep_marker_skips_same_revision_and_reruns_on_bump() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path().join("cap.db")).await.expect("db");
+        assert!(
+            capability_sweep_needed(&db, 7).await.expect("needed"),
+            "a missing marker needs the sweep"
+        );
+        assert_eq!(
+            refresh_native_testability_if_needed(&db, 7)
+                .await
+                .expect("sweep"),
+            0,
+            "empty db has nothing to change"
+        );
+        assert!(
+            !capability_sweep_needed(&db, 7).await.expect("needed"),
+            "the marker gates the same revision"
+        );
+        assert!(
+            capability_sweep_needed(&db, 8).await.expect("needed"),
+            "a revision bump reruns the sweep"
+        );
     }
 }

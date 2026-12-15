@@ -250,6 +250,10 @@ pub struct AppState {
     pub mode: AppMode,
     /// Previous mode before opening help overlay
     pub previous_mode: Option<Box<AppMode>>,
+    /// Scroll offset (wrapped rows) inside the Help overlay.
+    pub help_scroll: usize,
+    /// Maximum scroll offset published by the Help renderer.
+    pub help_max_scroll: std::cell::Cell<usize>,
     pub multi_select: HashSet<i64>,
     pub clipboard: Option<String>,
     pub confirmation: Option<ConfirmAction>,
@@ -931,6 +935,8 @@ impl AppState {
             should_quit: false,
             mode: AppMode::List,
             previous_mode: None,
+            help_scroll: 0,
+            help_max_scroll: std::cell::Cell::new(0),
             multi_select: HashSet::new(),
             clipboard: None,
             confirmation: None,
