@@ -244,8 +244,9 @@ Observed structure:
 - Trailing columns silently drop at 120 columns with no cue.
 
 **Fix:** a two-line variant card per expanded row (`vless · tcp/reality · active` then
-`real 249 ms · fast 34 ms · stab 6/6 · 10.7 MiB/s · ↓237 MB`), hide the `IPs:` line when it equals the
-row Address, put units in labels/headers, and keep the card to per-variant deltas.
+`real 249 ms · fast 34 ms · stab 6/6 · 10.7 MiB/s · ↓237 MB`), show the `IPs:` line for every
+domain-based endpoint host and hide it when the host is an IP literal, put units in
+labels/headers, and keep the card to per-variant deltas.
 
 ### 11. Minor: Sniffer, Settings and Test menu presentation
 
@@ -300,7 +301,8 @@ in the captured screens:
    `Global | View` block.
 
 5. **Variant card.** Expanded rows as clean two-line cards with labelled pairs and consistent units;
-   `IPs:` hidden when identical to the row Address; `Outbound` clearly labelled `Exit IP`.
+   `IPs:` shown for domain-host endpoints and hidden for IP-literal hosts; `Outbound` clearly
+   labelled `Exit IP`.
 
 6. **Status + toast.** A single status line with neutral `○ Offline` / `● Connected · native` pill,
    active profile, view/filter chips (`Active`, `States 3/7`, `12 selected`). Reuse the shell log row as

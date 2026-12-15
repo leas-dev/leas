@@ -115,7 +115,8 @@ dependency is expected; use existing widgets (`DataTable`, popup/block helpers,
   large-feed startup paints before capability sweep completes; Help fits/scrolls
   and is contextual; Exit values ellipsize at 120 cols; pane2 collapses on
   unrelated tabs; status never clips the state word and popups own their hints;
-  expanded panel shows inbound IPs only when useful and labels Outbound as exit;
+  expanded panel shows resolved IPs for every domain-based endpoint host and hides
+  them for IP-literal hosts, and labels Outbound as exit;
   colour-only meaning has glyphs.
 - Open blocker questions: none. Decisions taken here: FilterPopup `Enter`
   applies and auto-saves, `Esc` discards, `s` remains an explicit save without
@@ -361,8 +362,9 @@ style if widget-level), tests in both UI files.
   verdict block) with real delay/stability readable; Speed/Exit no longer
   needed in the main row at 120 cols (or compactly shown without starvation);
   blank/missing values use one sentinel; grid and Details format the same
-  speed/stability units (`10.7 MiB/s`, `6/6`); expanded panel labels
-  `Resolved IPs` only when it differs from the row’s Address, labels
+  speed/stability units (`10.7 MiB/s`, `6/6`); expanded panel shows the
+  `Resolved IPs` line for every domain-based endpoint host (even when it
+  repeats the Address) and hides it for IP-literal endpoint hosts, labels
   `Outbound` as the exit IP, shows a clean two-line variant card (no welded
   rule header, no duplicate active marker), and omits/zero-fills absent
   columns deliberately.
@@ -370,7 +372,8 @@ style if widget-level), tests in both UI files.
   add subtle zebra row styling and non-colour verdict glyphs/badges; add one
   shared speed/stability formatter used by grid, expanded panel and Details;
   rebuild the expanded panel rows as a two-line variant card with consistent
-  labels/units and Address-equality suppression; keep detail pane facts
+  labels/units; derive host kind (domain vs IP literal) to show resolved IPs
+  for domains and hide that line for IP literals; keep detail pane facts
   unchanged except formatting consistency. Update help/manual column
   descriptions in T11.
 - **Repair Track:** fixes ambiguous unitless verdicts and expanded-panel
