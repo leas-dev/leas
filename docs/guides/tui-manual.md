@@ -33,18 +33,19 @@ The window is two framed panes, a shell-level log row, and a status bar.
 | --- | --- |
 | Pane 1 | `Profiles` (endpoint table), `Sniffer` (per-host traffic for the native session), `DNS` (resolvers + measurements), `Sources` (subscription groups and DNS sources), `Logs` (core log viewer) |
 | Pane 2 | `Details` (selected server's static facts plus DB aggregates), `Metrics` (connection status, traffic, native connection ring, core stats), `Tasks` (job queue) |
-| Log row | Newest log line, between pane 2's bottom border and the status bar. It is outside pane 2's frame, so the pane stays a complete rectangle; it is dropped when pane 2 collapses to one row |
+| Log row | Newest log line, between pane 2's bottom border and the status bar. It is outside pane 2's frame, so the pane stays a complete rectangle; it is dropped when pane 2 collapses to one row or no recent event exists |
 | Status bar | Connection state and mode on the left, contextual keys on the right (`## Status bar`) |
 
 - Each pane carries an inline tab bar in its border title: pane index (`1:`/`2:`)
   and the active tab are accent-bold (`[Profiles]`), inactive tabs plain. The
   focused pane draws an accent border, the other a muted one.
-- Pane 2's default height is 16 rows on every tab, so switching tabs never
-  resizes. `Alt+↑`/`Alt+↓` resizes it in steps of two rows, clamped to
-  `3..term_height/2` and to leave pane 1 at least 6 rows; the height is
-  session-only.
+- Pane 2's default height caps at 16 rows and shrinks on short terminals,
+  reserving pane 1 at least 10 rows (border, filter/footer strip and grid body)
+  plus the log/status rows; switching to non-Profiles tabs with Details
+  collapses it until `F1` or `Alt+↓` expands it. `Alt+↑`/`Alt+↓` resizes it in
+  steps of two rows; the height is session-only.
 - Terminals under 20 rows always collapse pane 2 to the one-line compact bar.
-- Settings is a popup (`,`), not a tab. Overlays (help `?`, speed-test menu `t`,
+- Settings is a popup (`,`), not a tab. Overlays (help `?`, Tests menu `t`,
   export `Ctrl+E`, add/edit/import forms, delete confirmation) render on top of
   the shell, and only the top-most consumes keys.
 
@@ -61,32 +62,29 @@ per-link panel.
 | `Flag` | 5 | Inbound country as `<flag emoji> <ISO>` (e.g. `🇳🇱 NL`) when the terminal renders flag emoji, bare `<ISO>` when it does not (`LEAS_NO_FLAGS`/`NO_EMOJI` force the fallback); `—` unknown. Accent-bold when a known exit IP is not one of the resolved inbound addresses (multi-hop); plain when the exit is unknown or matches an inbound address |
 | `Address` | 24 | Host, full width. A DNS name whose subdomain overflows elides the subdomain's tail, keeping the registrable domain (`jp-tyo-05….synthetic-node.example`); IP literals right-truncate with `…`. Green when the resolved IP is on the IP/CIDR whitelist |
 | `Port` | 6 | Port, right-aligned. Green when it is a conventional mimic port for the representative link's transport: `tcp`/`ws`/`httpupgrade` → any web port (`80`, `443`, `8080`, `8443`, `8880`, `2052`/`2053`, `2082`/`2083`, `2086`/`2087`, `2095`/`2096`); `grpc`/`http`/`xhttp`/`quic`/`kcp` → the TLS set (`443`, `8443`, `2053`, `2083`, `2087`, `2096`). Display hint only; it never affects ordering or testing |
-| `│` | 1 | Separator between `Port` and `Protocol` |
 | `Protocol` | 10 | Protocol kind (e.g. `vless`, `vmess`), right-aligned. Green when the representative link's SNI is whitelisted |
 | `Config` | 14 | Transport/security pair (e.g. `tcp/reality`), left-aligned; `~` marks a substituted ClientHello. Green on the same SNI verdict as `Protocol` |
-| `│` | 1 | Separator between `Config` and `Fast` |
 | `Fast` | 4 | The transport measurement (e.g. ` 12`), coloured green below 500 ms, yellow at 500 ms or more, red at 1000 ms or more; saturates at `9999`. Independent of `Real`: a row whose transport answered but whose config did not shows a number here beside `Real`'s failure marker. A row with no transport measurement shows blanks. A `[fast]` marker in `Real` suppresses the number, because the marker means the transport did not come up |
 | `Real` | 8 | The real probe's delay (e.g. ` 12`), coloured as `Fast`. Red problem labels: `[name]` (DNS unresolved), `[n-a]` (the native engine cannot serve this row, so no probe ran), `[fast]`/`[real]`. A marker appears only when the active/preferred link has no measured delay; a measurement always wins over a stale marker, and real beats fast. `[name]` is suppressed when the row carries a transport measurement, because that probe dialled the name successfully and the measurement is the fresher fact. A decisive auth state prefixes the cell: `✗` when the config was rejected (EOF during the VLESS response-header peel, an auth error, a framing error), `?` when an ack was possible but not observed in time and the cell is otherwise blank. `✓` beside a delay, `·` (the family has no server ack) and never-observed render no glyph — the delay implies the ack, and blank is not `?` |
 | `Stab` | 8 | The representative link's stability ring as `successes/attempts` (e.g. `14/16`; `—` no samples), plus a `·n` suffix for the consecutive-success streak at the newest end of the ring, shown only for endpoints that are currently `Alive`. Coloured by success rate: green at 80% or more, yellow at 50% or more, red below; dashed when there are no samples |
-| `Speed` | 6 | The representative link's peak download rate in MiB/s, one decimal (e.g. `12.3`), from `Speed Test (Successful)`; blank when never measured. Neutral colour: a speed number says nothing about the link's health |
-| `│` | 1 | Separator between `Speed` and `Out` |
+| `MiB/s` | 6 | The representative link's peak download rate in MiB/s, one decimal (e.g. `12.3`), from `Speed Test (Successful)`; blank when never measured. Neutral colour: a speed number says nothing about the link's health |
 | `Out` | 5 | Exit country flag, same idiom as `Flag`; `—` unknown |
 | `Exit` | 14 | Exit IP of the active link's persisted real ping (`—` none); survives reruns |
 
-The three `│` cells are the only decorative separators; every other cell
-carries the header role. There is no sort arrow: page order is always the
+There are no decorative separator columns; column spacing separates every
+cell. There is no sort arrow: page order is always the
 ordering law ([ordering law](../reference/ordering-law.md)), where the `Alive` band (0)
 leads `Active` (1), which leads `Purgatory` (2).
 
 **Expandable endpoints.** An endpoint with more than one protocol variant shows
 `▸` (collapsed) or `▾` (expanded) in the status column's gap cell. `→` expands:
-a rounded panel opens under the row with an `IPs:` line (resolved inbound
-addresses; `[?]` and an `(x resolve)` hint while the DNS name is unresolved)
-plus a per-protocol sub-table.
+a rounded panel opens under the row. Domain-name endpoints show an `IPs:` line
+(resolved inbound addresses; `[?]` and an `(x resolve)` hint while unresolved);
+IP-literal endpoints omit it. A per-protocol sub-table follows.
 
-- The sub-table's labels sit on the separator line under the IPs row: `ID`,
-  `Last Seen`, `Last Used`, `Protocol`, `Config`, `Delay`, `Speed`, `Traffic`,
-  `Outbound`, `Exit`, `Stab`.
+- The sub-table's labels sit on the separator line: `ID`, `Last Seen`,
+  `Last Used`, `Protocol`, `Config`, `Delay`, `MiB/s`, `Traffic`, `Exit IP`,
+  `Flag`, `Stab`, `State`.
 - The panel border widens past the endpoint grid to fit them. On a narrow pane
   the trailing columns drop whole (never half-drawn) and the border follows the
   last shown column.
@@ -191,7 +189,7 @@ core
   api http://127.0.0.1:62789
 ```
 
-- **status**: the connection indicator (`● Connected [native]`, `⠋ Connecting...`,
+- **status**: the connection indicator (`● Connected`, `⠋ Connecting...`,
   `⏹ Error: ...`, `○ Disconnected`).
 - **session**: the connected profile's traffic (today and total, up and down from
   the link's persisted `profile_stats` plus the session delta). Shows
@@ -218,12 +216,12 @@ Real Test (Successful) 1,240/3,000 ~12m ━━━●─────────�
 The bar is a `LineGauge` with a manual thumb at the fill boundary, themed from
 the same tokens as the settings download bar. When nothing runs, the label names
 the scheduler state: `paused — N queued, press r to resume`,
-`no tasks — pick one from the Speed Test menu`, or `queued: …`.
+`no tasks — pick one from the Tests menu`, or `queued: …`.
 
 **Keys are tab-scoped** (see the reference tables) so `d`, `s`, `r` do not collide
 with the Profiles tab's delete or the global stop-test.
 
-**Scheduling.** The Speed Test menu is the entry point: picking an item enqueues
+**Scheduling.** The Tests menu is the entry point: picking an item enqueues
 it rather than starting it. A duplicate identity (`(kind, scope)` for batched
 tasks, `(kind, test type, endpoint)` for the Selected variants) is ignored, so a
 task can never be queued or re-armed while it runs. One job at a time is
@@ -392,16 +390,12 @@ only the mode.
 
 ```
 ┌ Settings * ─────────────────────────────────────────────┐
-│ ┌ Search ─────────────────────────────────────────────┐ │   filter / edit bar
-│ │Press / to filter settings                          │ │
-│ └─────────────────────────────────────────────────────┘ │
-│ ┌ Sections · 2/20 ─────────┐ ┌ Values · 1/2 ──────────┐ │   section list / fields
-│ │  ▾ Routing               │ │›* Servers (JSON)   x█  │ │
-│ │›    DNS                  │ │ · DNS Cache TTL    —   │ │
-│ └──────────────────────────┘ └────────────────────────┘ │
-│ ┌ Help · DNS ─────────────────────────────────────────┐ │   field help
-│ │Type     Text                                        │ │
-│ └─────────────────────────────────────────────────────┘ │
+│ Search  Press / to filter settings                      │   filter / edit band
+│ Sections · 2/20                  Values · 1/2            │   section list / fields
+│   ▾ Routing                      ›* Servers (JSON)   x█  │
+│ ›   DNS                          · DNS Cache TTL     —   │
+│ Help · DNS                                               │   field help
+│ Type     Text                                            │
 │ Saved DNS                                                │   status (errors/notice)
 └────────────────── [Enter] Open  [Esc] Close ────────────┘
 ```
@@ -415,8 +409,7 @@ moves the cursor into the fields.
 1. **Filter / edit bar.** Idle it reads `Search` with `Press / to filter settings`;
    while filtering the title is `Filter` and the body is the query behind a `█`
    cursor; with a field focused it names what you are editing (`Edit Servers (JSON) · Text`).
-   Its border is accented while active. In narrow mode the idle bar collapses to a
-   borderless one-line hint.
+   The band is one line with a bold title while active, without nested borders.
 2. **Sections** (left, 30%; a fixed 18 columns in narrow mode) and **Values**
    (right). The titles count position: `Sections · n/N` counts display rows
    (group headers included, each carrying its leaf count: `▾ Routing · 3`),
@@ -531,10 +524,11 @@ The batch screen lists one result per URL with success or failure. `↑`/`↓`
 scroll, `Enter` saves every successful import and returns to the list, `Esc`
 cancels the whole batch.
 
-### Speed test menu
+### Tests menu
 
 `t` from the Profiles tab. The top of the menu is the **target editor**; the
-action list below it uses that target.
+action list below it uses that target, grouped under `Selected`, `Batch`,
+`Maintenance`, and `Danger`.
 
 Target:
 
@@ -578,8 +572,11 @@ Behaviour:
 
 ### Help overlay
 
-`?` opens a rounded modal listing shortcuts for the current context. `Esc` or `?`
-closes it.
+`?` opens a rounded, content-sized modal listing shortcuts for the current
+context (focused pane/tab, Settings, Tests menu, or the filter popup).
+Long descriptions wrap; `↑↓`/`PgUp`/`PgDn`/`Home`/`End` scroll when the list
+exceeds the terminal, with a `▼ n-m/total` indicator. `Esc` or `?` closes it
+and restores the mode you opened it from.
 
 ### Purgatory (view `p`)
 
@@ -619,13 +616,13 @@ The bottom row. Left: mode prefix, then connection state. Right: contextual keys
 | Testing | `Testing...` or `Testing: <done>/<total>` (yellow) |
 | Maintenance | `Maintenance...`, `Name: n/N`, `Comp: n/N`, or both (yellow) |
 | Error | `Error: <message>` (red bold) |
-| Disconnected | `Disconnected` (red) |
-| Connected | `Connected [native]` (green) |
+| Disconnected | `○ Disconnected` (neutral) |
+| Connected | `● Connected` (green) |
 
 Mode prefixes: none in List mode, then `Settings`,
-`Settings > Routing`, `Settings > Subscriptions`,
-`Add Server`, `Edit Server`, `Speed Test`, `Export`, `Export File`,
-`Batch Import`, `Help`.
+`Settings > Routing`, `Add Server`, `Edit Server`, `Tests`, `Export`,
+`Export File`, `Batch Import`, `Help`. The status bar reserves the state label
+before fitting hints so the state word is never clipped.
 
 updates, and `⇩<name> <pct>%` while a backend downloads. The Settings popup's
 own title reads `Settings *` while a form is dirty.
@@ -647,7 +644,7 @@ Hints by context:
 | Pane 2 · Details | `[↑↓] Scroll  [F1] Compact  [1] Pane 1  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit` |
 | Pane 2 · Tasks | `[↑↓] Select  [d] Delete  [s] Stop  [r] Resume  [1] Pane 1  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit` |
 | Confirm modal | `[y] Confirm  [n/Esc] Cancel` |
-| Speed test menu | `[↑↓] Navigate  [Enter] Select  [Esc] Close` |
+| Tests menu | `[↑↓] Navigate  [Enter] Select  [Esc] Close` |
 | Help overlay | `[Esc] Close help` |
 | Export scope/destination | `[↑↓] Navigate  [Enter] Select  [Esc] Close` |
 | Export overwrite | `[Y] Overwrite  [N] Cancel` |
@@ -681,9 +678,9 @@ typed (use `Esc` to leave, `Ctrl+C` to quit).
 | `1` / `2` | Focus pane 1 / pane 2 |
 | `[` / `]` | Previous / next tab of the focused pane |
 | `Alt+↑` / `Alt+↓` | Resize pane 2 by two rows (pane 2 focused; clamped 3..term/2) |
-| `F1` | Toggle pane 2 between full and the one-line compact bar |
+| `F1` | Toggle pane 2 between full and the one-line compact bar; pane 2 also collapses to a summary on non-Profiles tabs until resized |
 | `,` | Open the Settings popup (List mode) |
-| `?` | Open help; `?` or `Esc` closes it |
+| `?` | Open contextual help; `↑↓`/`PgUp`/`PgDn`/`Home`/`End` scroll, `?` or `Esc` closes and restores the prior mode |
 | `q` / `Ctrl+C` | Quit (asks first while connected) |
 | `Ctrl+D` | Disconnect the running core |
 | `Ctrl+V` | Paste into the focused text field, or open the import screen on Profiles |
@@ -704,11 +701,11 @@ typed (use `Esc` to leave, `Ctrl+C` to quit).
 | `a` | Add a server |
 | `e` | Edit the selected server |
 | `d` | Delete the selected server, or every multi-selected server (confirm) |
-| `g` | Open Settings → Subscriptions |
+| `g` | Open the Sources tab |
 | `t` | Open the test menu (target + actions) |
 | `s` | Stop the running speed test |
 | `x` | Force a DNS resolution of the selected endpoint |
-| `f` | Edit the current page view's state mask |
+| `f` | Edit the current page view's state mask (Enter applies/saves, Esc cancels, `s` saves without closing) |
 | `p` | Cycle the view: Active → Purgatory → All |
 | `r` | Restore the selected row from Purgatory |
 | `/` | Focus search (edit the existing query) |
@@ -841,15 +838,15 @@ These apply wherever the popup is open and no text field owns the key:
 
 1. Select a profile and press `Ctrl+Enter` (or `Ctrl+G` where the terminal eats
    `Ctrl+Enter`).
-2. The status bar shows the spinner, then `Connected [native]`,
-   `[native]`); `Metrics` starts reporting traffic.
-3. `Ctrl+D` disconnects; the status bar returns to `Disconnected`.
+2. The status bar shows the spinner, then `● Connected`; `Metrics` starts
+   reporting traffic.
+3. `Ctrl+D` disconnects; the status bar returns to `○ Disconnected`.
 
 ### Manage subscription groups
 
-1. On Profiles, press `g` to open Settings → Subscriptions.
+1. On Profiles, press `g` to open the Sources tab.
 2. `a` adds a group, `e` edits, `d` deletes (`y` confirms), `u` updates all.
-3. `Esc` returns to the section list, `Esc` again closes Settings.
+3. `[ / ]` returns to Profiles, or `Tab` moves to pane 2.
 
 ### Re-prove a purged link
 
