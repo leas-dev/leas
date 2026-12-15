@@ -1846,23 +1846,20 @@ fn grid_column_widths(width: u16) -> [u16; GRID_COLUMNS.len()] {
             .map(|(w, _)| *w)
             .sum::<u16>()
             + n.saturating_sub(1) as u16;
-        if total <= budget || next_drop >= drops.len() {
+        if total <= budget {
+            break;
+        }
+        let excess = total - budget;
+        let shrink = excess.min(widths[2].saturating_sub(12));
+        if shrink > 0 {
+            widths[2] -= shrink;
+            continue;
+        }
+        if next_drop >= drops.len() {
             break;
         }
         kept[drops[next_drop]] = false;
         next_drop += 1;
-    }
-    let n = kept.iter().filter(|&&k| k).count();
-    let total: u16 = widths
-        .iter()
-        .zip(kept.iter())
-        .filter(|(_, k)| **k)
-        .map(|(w, _)| *w)
-        .sum::<u16>()
-        + n.saturating_sub(1) as u16;
-    if total > budget {
-        let shrink = (total - budget).min(widths[2].saturating_sub(12));
-        widths[2] -= shrink;
     }
     for (i, slot) in widths.iter_mut().enumerate() {
         if !kept[i] {
@@ -4187,7 +4184,7 @@ mod tests {
         }
         assert!(grid_column_widths(120).iter().all(|&w| w > 0));
         assert_eq!(grid_column_widths(100)[11], 0, "Exit drops at 100");
-        assert_eq!(grid_column_widths(100)[10], 0, "Out drops at 100");
+        assert!(grid_column_widths(100)[10] > 0, "Out stays at 100");
         assert_eq!(grid_column_widths(80)[11], 0, "Exit drops at 80");
     }
 
