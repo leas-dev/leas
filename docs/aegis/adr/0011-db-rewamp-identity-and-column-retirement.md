@@ -51,7 +51,12 @@ the file) with no production reader.
    domain/sub/addr keys and ONE covering index `endpoint_rank_key`; the sort
    cycle is deleted (D1).
 8. **D6 — search** is a `domain`/`sub_domain` PREFIX plus an IP/CIDR range over
-   the packed `rank_addr`.
+   the packed `rank_addr`. **Amended 2026-12-14:** the predicate also matches
+   the canonical full-host prefix by ORing bounded dot-boundary clauses over the
+   same two columns (`rank_sub_domain = head` and `rank_domain` prefix `tail`);
+   terms are trimmed and DNS names normalized through the PSL/IDNA split owner;
+   a numeric term matches `endpoints.port` exactly (no substring `LIKE`). No
+   materialized full-host column and no schema cursor bump were added.
 9. **D5 — the direct page reader.** A long-lived `turso::Connection` serves the
    page id+count (the 108 ms toasty path; Active Test page **1.52 ms** at 50k).
 10. **Schema tag 14 → 18** (a wipe): 15 dropped the rewamp columns, 16 added

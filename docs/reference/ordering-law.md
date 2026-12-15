@@ -358,21 +358,27 @@ deletion is informed.
 ## 7. Search
 
 `PageRequest.search` is a prefix predicate over the same index columns: a prefix
-of `domain` or of `sub_domain`, or, when the term parses as an IP or CIDR, a byte
-range on the packed `rank_addr`.
+of `domain` or of `sub_domain`, the canonical full-host prefix as a bounded
+dot-boundary combination of those two columns, or, when the term parses as an IP
+or CIDR, a byte range on the packed `rank_addr`.
 
 ```
 k.rank_domain     >= x AND k.rank_domain     < x + U+10FFFF   -- prefix
 k.rank_sub_domain >= x AND k.rank_sub_domain < x + U+10FFFF   -- prefix
+k.rank_sub_domain = head AND k.rank_domain >= tail
+                          AND k.rank_domain < tail + U+10FFFF -- full host
 k.rank_addr       >= lo AND k.rank_addr      < hi             -- IP/CIDR range
-CAST(e.port AS TEXT) LIKE '%x%'                               -- port, substring
+k.endpoint_id IN (SELECT id FROM endpoints WHERE port = p)    -- exact port
 ```
 
 The range end is the term plus `U+10FFFF`, above every real code point, so the
-scan is an index seek rather than `LIKE '%...%'` over the feed. The port keeps its
-substring match; every other clause is a prefix. Not a substring, not a suffix,
-not the assembled full host, which is not stored. The packed key is the only IP
-fact, so there are no two spellings of one address to disagree.
+scan is an index seek rather than `LIKE '%...%'` over the feed. The full-host
+clause splits the typed term at each dot, so `www.example.com` and a progressive
+`www.ex…` match without storing the assembled host; the dot-clause count and
+term length are bounded. Terms are trimmed and DNS names normalized through the
+PSL/IDNA split owner, so a Unicode paste matches the stored punycode spelling.
+A numeric term is an exact port match, not a substring. The packed key is the
+only IP fact, so there are no two spellings of one address to disagree.
 
 ## 8. Measurements
 

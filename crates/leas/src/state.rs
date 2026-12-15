@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -43,6 +44,14 @@ pub struct AggregateKey {
     pub view: LinkDomain,
     pub search: Option<String>,
     pub group_id: Option<String>,
+}
+
+/// What the UI loop should reload for the Profiles page on this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileReloadAction {
+    None,
+    Immediate,
+    Debounced,
 }
 
 /// The cached aggregate counts plus the key they were computed for.
@@ -174,6 +183,11 @@ pub struct AppState {
     /// Set when the Profiles page needs a refetch (search, sort, view, or a
     /// mutation landed); the event loop refetches before rendering.
     pub filter_cache_valid: Cell<bool>,
+    /// Set when a scope change (search, view, page filter) must reload from
+    /// page zero without preserving the old selected row.
+    pub profile_scope_reset: bool,
+    /// Deadline for a debounced search-driven Profiles reload.
+    pub search_reload_due: Option<Instant>,
     /// Generation counter bumped on every profile mutation.
     /// Used to skip redundant reloads.
     pub endpoints_gen: u64,
@@ -886,6 +900,8 @@ impl AppState {
             sources_counts: rapidhash::RapidHashMap::new(),
             endpoints: Vec::new(),
             filter_cache_valid: Cell::new(true),
+            profile_scope_reset: false,
+            search_reload_due: None,
             page_total: 0,
             page_offset: 0,
             endpoints_gen: 0,
@@ -1142,6 +1158,54 @@ impl AppState {
         tokio::spawn(async move {
             crate::ops::geodata::rebuild(&inputs, false).await;
         });
+    }
+
+    /// Search reload debounce window.
+    pub const SEARCH_RELOAD_DEBOUNCE: Duration = Duration::from_millis(120);
+
+    /// Start a Profiles scope change: return to page zero, clear the cursor
+    /// and multi-select, and mark the next reload as non-anchoring.
+    pub fn begin_profile_scope_change(&mut self) {
+        self.page_offset = 0;
+        self.selected_index = 0;
+        self.selected_sub = None;
+        self.multi_select.clear();
+        self.profile_scope_reset = true;
+    }
+
+    /// Arm the debounced search reload at an explicit instant (deterministic in
+    /// tests).
+    pub fn arm_search_debounce_at(&mut self, now: Instant) {
+        self.search_reload_due = Some(now + Self::SEARCH_RELOAD_DEBOUNCE);
+    }
+
+    /// Arm the debounced search reload from the wall clock.
+    pub fn arm_search_debounce(&mut self) {
+        self.arm_search_debounce_at(Instant::now());
+    }
+
+    /// Flush a pending search deadline so the next loop reloads immediately.
+    pub fn flush_search_debounce(&mut self) {
+        if self.search_reload_due.is_some() {
+            self.search_reload_due = Some(Instant::now());
+        }
+    }
+
+    /// Decide what the UI loop should reload this tick. An external
+    /// invalidation wins immediately and cancels any pending search deadline;
+    /// otherwise an elapsed search deadline triggers the debounced reload.
+    pub fn profile_reload_action(&mut self, now: Instant) -> ProfileReloadAction {
+        if !self.filter_cache_valid.get() {
+            self.search_reload_due = None;
+            return ProfileReloadAction::Immediate;
+        }
+        match self.search_reload_due {
+            Some(due) if now >= due => {
+                self.search_reload_due = None;
+                ProfileReloadAction::Debounced
+            }
+            _ => ProfileReloadAction::None,
+        }
     }
 
     /// The filtered total across all pages (the page holds one window of it).

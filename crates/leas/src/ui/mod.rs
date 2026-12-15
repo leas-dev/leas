@@ -16,6 +16,7 @@ pub mod textfit;
 pub mod theme;
 pub mod widgets;
 use crate::ops::job_scheduler::{self, TaskKind, TaskSpec};
+use crate::state::ProfileReloadAction;
 use crate::ui::theme::ThemeStyles;
 use crate::{AppMode, AppState, ConfirmAction};
 use crossterm::cursor::SetCursorStyle;
@@ -314,13 +315,29 @@ pub async fn run(state: &mut AppState) -> anyhow::Result<()> {
             events_seen = true;
         }
 
+        // Refetch the Profiles page when something invalidated it, or when the
+        // debounced search deadline fired. External invalidations win
+        // immediately and cancel a pending search deadline inside
+        // `profile_reload_action`; one reload per tick at most.
+        let reload_action = state.profile_reload_action(std::time::Instant::now());
+        if matches!(
+            reload_action,
+            ProfileReloadAction::Immediate | ProfileReloadAction::Debounced
+        ) {
+            state.filter_cache_valid.set(true);
+            crate::ops::profiles::reload_profiles_preserving_selection(state).await;
+            events_seen = true;
+        }
+
         // Refresh the aggregate cache when the filter scope changed or a job
-        // finished. A filter change is a key comparison (cheap, per tick); a
-        // job event sets the dirty flag in `handle_terminal`. No timer — the
-        // counts freeze while idle (spec D21).
+        // finished, but not while a debounced search is still pending. A filter
+        // change is a key comparison (cheap, per tick); a job event sets the
+        // dirty flag in `handle_terminal`.
         let key = state.aggregate_key();
         let scope_changed = state.aggregates.as_ref().is_none_or(|a| a.key != key);
-        if scope_changed || state.aggregates_dirty.replace(false) {
+        if state.search_reload_due.is_none()
+            && (scope_changed || state.aggregates_dirty.replace(false))
+        {
             state.refresh_aggregates().await;
         }
 
@@ -329,17 +346,6 @@ pub async fn run(state: &mut AppState) -> anyhow::Result<()> {
         // just cleared the running task's meters. The drain is a no-op when
         // nothing is running, the queue is empty, or the scheduler is paused.
         crate::ops::job_scheduler::drain(state).await;
-
-        // Refetch the Profiles page when something invalidated it: a ping
-        // result (the row must move to its new place), a search keystroke, a
-        // sort or view change, a delete. The reload preserves the selection by
-        // endpoint id and re-anchors the window on it, so a reorder never
-        // scrolls the user away. One reload per tick, at most.
-        if !state.filter_cache_valid.get() {
-            state.filter_cache_valid.set(true);
-            crate::ops::profiles::reload_profiles_preserving_selection(state).await;
-            events_seen = true;
-        }
 
         // Lazy-load initial logs on first Logs tab access
         if !state.logs_loaded && matches!(state.pane1_tab, crate::Pane1Tab::Logs) {
@@ -499,6 +505,20 @@ fn paste_into_focused_field(state: &mut AppState) -> bool {
         return import_clipboard_payload(state);
     }
 
+    // Profiles search: paste the lookup term into the focused query field.
+    if state.search_focused {
+        let Some(payload) = crate::ops::clipboard::get_text().ok() else {
+            return true;
+        };
+        let trimmed = payload.trim();
+        if !trimmed.is_empty() {
+            state.begin_profile_scope_change();
+            state.search_query.push_str(trimmed);
+            state.arm_search_debounce();
+        }
+        return true;
+    }
+
     // Settings split: paste into the focused field's value.
     if let crate::AppMode::Settings {
         mode: crate::SettingsMode::Split { right, .. },
@@ -605,6 +625,19 @@ const fn details_max_scroll(state: &AppState) -> usize {
 /// clamps its own copy, so an unclamped state stalls every up-key.
 fn set_details_scroll(state: &mut AppState, offset: usize) {
     state.details_scroll = offset.min(details_max_scroll(state));
+}
+
+fn leave_search_field(state: &mut AppState, clear: bool) {
+    state.search_focused = false;
+    if clear {
+        state.search_reload_due = None;
+        state.begin_profile_scope_change();
+        state.search_query.clear();
+        state.filter_cache_valid.set(false);
+    } else {
+        state.flush_search_debounce();
+    }
+    let _ = execute!(std::io::stdout(), SetCursorStyle::DefaultUserShape);
 }
 
 async fn handle_key(key: &KeyEvent, state: &mut AppState) {
@@ -745,25 +778,28 @@ async fn handle_key(key: &KeyEvent, state: &mut AppState) {
         return;
     }
 
-    // Search mode captures all printable input. `Ctrl` chords are not text:
-    // the global handler above owns `Ctrl+C`, and every other chord stays
-    // dead here rather than being typed as its bare letter.
+    // Search mode captures printable input. `Ctrl` chords are not text:
+    // the global handler above owns `Ctrl+C`, `Ctrl+U` clears, and every
+    // other chord stays dead here rather than being typed as its bare letter.
     if state.search_focused {
         match key.code {
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.begin_profile_scope_change();
+                state.search_query.clear();
+                state.arm_search_debounce();
+            }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.begin_profile_scope_change();
                 state.search_query.push(c);
-                state.filter_cache_valid.set(false);
+                state.arm_search_debounce();
             }
             KeyCode::Backspace => {
+                state.begin_profile_scope_change();
                 state.search_query.pop();
-                state.filter_cache_valid.set(false);
+                state.arm_search_debounce();
             }
-            KeyCode::Esc => {
-                state.search_focused = false;
-                state.search_query.clear();
-                state.filter_cache_valid.set(false);
-                let _ = execute!(std::io::stdout(), SetCursorStyle::DefaultUserShape);
-            }
+            KeyCode::Enter => leave_search_field(state, false),
+            KeyCode::Esc => leave_search_field(state, true),
             _ => {}
         }
         return;
@@ -1256,7 +1292,7 @@ async fn handle_key(key: &KeyEvent, state: &mut AppState) {
                 state.toggle_multi_select(id);
             }
         }
-        // Ctrl+A: select all filtered profiles
+        // Ctrl+A: select all rows on the loaded filtered page
         KeyCode::Char('a')
             if key.modifiers.contains(KeyModifiers::CONTROL) && state.profiles_active() =>
         {
@@ -1276,8 +1312,6 @@ async fn handle_key(key: &KeyEvent, state: &mut AppState) {
         }
         KeyCode::Char('/') if state.profiles_active() => {
             state.search_focused = true;
-            state.search_query.clear();
-            state.filter_cache_valid.set(false);
             let _ = execute!(std::io::stdout(), SetCursorStyle::BlinkingBlock);
         }
         KeyCode::Char('e')
@@ -1318,6 +1352,7 @@ async fn handle_key(key: &KeyEvent, state: &mut AppState) {
             state.mode = crate::AppMode::FilterPopup { selected: 0 };
         }
         KeyCode::Char('p' | 'P') if state.profiles_active() => {
+            state.begin_profile_scope_change();
             state.cycle_purgatory_view();
             state.reload_profiles().await;
         }
@@ -2724,6 +2759,287 @@ mod tests {
         )
         .await;
         assert!(!state.search_focused, "Esc leaves search");
+        assert!(state.search_query.is_empty(), "Esc clears the query");
+    }
+
+    #[tokio::test]
+    async fn search_slash_keeps_query_and_enter_applies_it() {
+        let mut state = crate::ops::profiles::test_support::test_state(Vec::new()).await;
+        state.search_query = "www.example.com".to_string();
+
+        handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)),
+            &mut state,
+        )
+        .await;
+        assert!(state.search_focused, "/ focuses the search field");
+        assert_eq!(
+            state.search_query, "www.example.com",
+            "/ must edit the existing query instead of clearing it"
+        );
+
+        handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut state,
+        )
+        .await;
+        assert!(!state.search_focused, "Enter applies and leaves search");
+        assert_eq!(
+            state.search_query, "www.example.com",
+            "Enter keeps the applied filter"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_ctrl_u_clears_and_esc_clears_while_focused() {
+        let mut state = crate::ops::profiles::test_support::test_state(Vec::new()).await;
+        state.search_focused = true;
+        state.search_query = "www.example.com".to_string();
+
+        handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+            &mut state,
+        )
+        .await;
+        assert!(state.search_query.is_empty(), "Ctrl+U clears while typing");
+        assert!(state.search_focused, "Ctrl+U keeps the field focused");
+
+        state.search_query = "again".to_string();
+        handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut state,
+        )
+        .await;
+        assert!(!state.search_focused, "Esc leaves search");
+        assert!(state.search_query.is_empty(), "Esc clears the query");
+    }
+
+    #[tokio::test]
+    async fn search_ctrl_v_pastes_instead_of_importing() {
+        let _clipboard = crate::ops::clipboard::set_test_clipboard("  www.example.com  ");
+        let mut state = crate::ops::profiles::test_support::test_state(Vec::new()).await;
+        state.search_focused = true;
+
+        handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+            &mut state,
+        )
+        .await;
+
+        assert!(state.search_focused, "paste keeps the search field focused");
+        assert_eq!(
+            state.search_query, "www.example.com",
+            "Ctrl+V must paste trimmed text into the focused search field"
+        );
+        assert!(
+            matches!(state.mode, crate::AppMode::List),
+            "paste in search must not open the import screen"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_typing_arms_debounce_without_invalidating_filter() {
+        let mut state = crate::ops::profiles::test_support::test_state(Vec::new()).await;
+        state.search_focused = true;
+        state.filter_cache_valid.set(true);
+
+        handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE)),
+            &mut state,
+        )
+        .await;
+        assert!(
+            state.filter_cache_valid.get(),
+            "search typing must arm the debounce, not request an immediate reload"
+        );
+        assert!(
+            state.profile_scope_reset,
+            "search typing still resets the scope"
+        );
+
+        handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut state,
+        )
+        .await;
+        assert!(state.search_query.is_empty(), "Esc clears the query");
+        assert!(
+            !state.filter_cache_valid.get(),
+            "Esc clearing the query requests the immediate full-list reload"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_debounce_action_waits_for_deadline_and_external_invalidation_wins() {
+        let mut state = crate::ops::profiles::test_support::test_state(Vec::new()).await;
+        let t0 = std::time::Instant::now();
+        state.filter_cache_valid.set(true);
+        state.arm_search_debounce_at(t0);
+
+        assert_eq!(
+            state.profile_reload_action(t0 + Duration::from_millis(119)),
+            ProfileReloadAction::None,
+            "before the deadline the loop must wait"
+        );
+        assert!(state.search_reload_due.is_some());
+
+        state.filter_cache_valid.set(false);
+        assert_eq!(
+            state.profile_reload_action(t0),
+            ProfileReloadAction::Immediate,
+            "an external invalidation reloads immediately"
+        );
+        assert!(
+            state.search_reload_due.is_none(),
+            "the immediate path cancels a pending search deadline"
+        );
+
+        state.filter_cache_valid.set(true);
+        state.arm_search_debounce_at(t0);
+        assert_eq!(
+            state.profile_reload_action(t0 + AppState::SEARCH_RELOAD_DEBOUNCE),
+            ProfileReloadAction::Debounced,
+            "the elapsed deadline triggers one debounced reload"
+        );
+        assert!(state.search_reload_due.is_none());
+        assert_eq!(
+            state.profile_reload_action(t0 + Duration::from_secs(1)),
+            ProfileReloadAction::None,
+            "the deadline fires once"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_enter_flushes_and_esc_cancels_the_pending_deadline() {
+        let mut state = crate::ops::profiles::test_support::test_state(Vec::new()).await;
+        state.filter_cache_valid.set(true);
+        state.search_focused = true;
+        handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE)),
+            &mut state,
+        )
+        .await;
+        assert!(
+            state.search_reload_due.is_some(),
+            "typing arms the deadline"
+        );
+
+        handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            state.profile_reload_action(std::time::Instant::now()),
+            ProfileReloadAction::Debounced,
+            "Enter flushes a pending search reload"
+        );
+
+        state.search_focused = true;
+        handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE)),
+            &mut state,
+        )
+        .await;
+        assert!(state.search_reload_due.is_some());
+        handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut state,
+        )
+        .await;
+        assert!(
+            state.search_reload_due.is_none(),
+            "Esc cancels the deadline"
+        );
+        assert!(
+            !state.filter_cache_valid.get(),
+            "Esc requests an immediate reload"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_change_resets_stale_page_offset_and_scope_state() {
+        let db = std::sync::Arc::new(leas_db::Database::in_memory().await.unwrap());
+        let row = crate::ops::profiles::test_support::fake_row(1, "match.example", 1);
+        let endpoint = row.endpoint.clone();
+        let protocol = crate::ops::profiles::leas_db_helper::vless_protocol(100);
+        let mut link = row.links[0].clone();
+        link.last_seen_at = crate::ops::profiles::test_support::ts(0);
+        db.upsert_endpoint(&endpoint).await.unwrap();
+        db.upsert_protocol(&protocol).await.unwrap();
+        db.upsert_link(&link).await.unwrap();
+
+        let mut state = crate::ops::profiles::test_support::test_state(Vec::new()).await;
+        state.db = db;
+        state.purgatory_view = leas_linkstate::LinkDomain::All;
+        state.page_offset = crate::ops::profiles::PROFILES_PAGE_SIZE;
+        state.selected_index = 3;
+        state.selected_sub = Some(1);
+        state.multi_select.insert(9);
+        state.search_focused = true;
+
+        handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),
+            &mut state,
+        )
+        .await;
+        assert_eq!(state.page_offset, 0, "search change resets the page offset");
+        assert_eq!(state.selected_index, 0, "search change resets selection");
+        assert_eq!(
+            state.selected_sub, None,
+            "search change resets sub-selection"
+        );
+        assert!(
+            state.multi_select.is_empty(),
+            "search change clears multi-select"
+        );
+
+        crate::ops::profiles::reload_profiles_preserving_selection(&mut state).await;
+        assert_eq!(state.page_offset, 0);
+        assert_eq!(
+            state.endpoints.len(),
+            1,
+            "the matching row must not be hidden behind the stale offset"
+        );
+        assert_eq!(state.selected_profile_id(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn view_and_filter_close_reset_scope_state() {
+        let mut state = crate::ops::profiles::test_support::test_state(Vec::new()).await;
+        state.page_offset = crate::ops::profiles::PROFILES_PAGE_SIZE;
+        state.selected_index = 4;
+        state.selected_sub = Some(1);
+        state.multi_select.insert(7);
+
+        handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)),
+            &mut state,
+        )
+        .await;
+        assert_eq!(state.page_offset, 0, "view change resets the page offset");
+        assert_eq!(state.selected_index, 0, "view change resets selection");
+        assert_eq!(state.selected_sub, None);
+        assert!(
+            state.multi_select.is_empty(),
+            "view change clears multi-select"
+        );
+
+        state.mode = crate::AppMode::FilterPopup { selected: 0 };
+        state.page_offset = crate::ops::profiles::PROFILES_PAGE_SIZE;
+        state.selected_index = 4;
+        state.multi_select.insert(7);
+        crate::ui::filter::handle_key(
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+        )
+        .await;
+        assert_eq!(state.page_offset, 0, "filter close resets the page offset");
+        assert_eq!(state.selected_index, 0, "filter close resets selection");
+        assert!(
+            state.multi_select.is_empty(),
+            "filter close clears multi-select"
+        );
     }
 
     /// 076: `End` stores a real offset, so `↑` keeps working, and `Down` parks

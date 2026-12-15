@@ -225,6 +225,7 @@ pub(crate) fn apply_profiles_rows(state: &mut AppState, rows: Vec<EndpointRow>, 
 pub async fn reload_profiles(state: &mut AppState) {
     // A synchronous reload supersedes any background load still in flight.
     state.reload_gen = state.reload_gen.wrapping_add(1);
+    state.profile_scope_reset = false;
     // Make staged writes durable BEFORE the load: the load starts with the
     // error-TTL sweep, which writes the same error columns a staged result
     // patch carries — flushing afterwards would resurrect the markers the
@@ -256,6 +257,10 @@ pub async fn reload_profiles(state: &mut AppState) {
 /// when it left the loaded page. Deliberate navigation uses [`reload_profiles`]
 /// instead — it sets the offset on purpose and must not be pulled back.
 pub async fn reload_profiles_preserving_selection(state: &mut AppState) {
+    if state.profile_scope_reset {
+        reload_profiles(state).await;
+        return;
+    }
     let selected = state
         .selected_profile_id()
         .map(leas_db::models::EndpointId::new);

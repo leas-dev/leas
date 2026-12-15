@@ -214,7 +214,7 @@ fn build_hints(state: &AppState) -> Cow<'static, str> {
                     if state.connected {
                         if state.search_focused {
                             Cow::Owned(format!(
-                                " [Ctrl+D] Disconnect  [,] Settings  [Tab] Pane  [?] Help  {quit} "
+                                " [Enter] Apply  [Esc] Clear  [Ctrl+D] Disconnect  [,] Settings  [?] Help  {quit} "
                             ))
                         } else {
                             " [Ctrl+D] Disconnect  [,] Settings  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit "
@@ -223,12 +223,16 @@ fn build_hints(state: &AppState) -> Cow<'static, str> {
                     } else if state.connecting {
                         if state.search_focused {
                             Cow::Owned(format!(
-                                " [,] Settings  [Tab] Pane  [?] Help  {quit} "
+                                " [Enter] Apply  [Esc] Clear  [,] Settings  [?] Help  {quit} "
                             ))
                         } else {
                             " [,] Settings  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit ".into()
                         }
-                    } else if state.search_focused || !state.search_query.is_empty() {
+                    } else if state.search_focused {
+                        Cow::Owned(format!(
+                            " [Enter] Apply  [Esc] Clear  [Ctrl+U] Clear  {quit} "
+                        ))
+                    } else if !state.search_query.is_empty() {
                         // A prefix filter that matched nothing is not an empty
                         // store: say what filtered it out, and how to undo it.
                         if state.endpoints.is_empty() {

@@ -112,6 +112,7 @@ pub async fn handle_key(key: &KeyEvent, state: &mut AppState) {
         KeyCode::Down => selected = (selected + 1).min(row_count.saturating_sub(1)),
         KeyCode::Esc | KeyCode::Enter => {
             state.mode = crate::AppMode::List;
+            state.begin_profile_scope_change();
             state.reload_profiles().await;
             return;
         }

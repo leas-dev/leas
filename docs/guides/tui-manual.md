@@ -107,8 +107,11 @@ across launches, so group updates and restarts do not re-resolve.
 speed-test menu pings all protocols of the endpoint (endpoint-scoped batch); on
 a panel sub-row it pings the exact protocol.
 
-**Search.** `/` focuses the search field; typing filters by address and port.
-`Esc` clears the filter and leaves search mode.
+**Search.** `/` focuses the search field and edits any active query. Typing
+filters by canonical host/domain/sub-domain prefix, IP/CIDR, and exact numeric
+port; input is trimmed and DNS names are IDNA-normalized. `Enter` applies and
+leaves search mode while keeping the filter; `Esc` clears the filter and leaves;
+`Ctrl+U` clears while typing; `Ctrl+V` pastes into the focused search field.
 
 **Views.** `p` cycles `Active → Purgatory → All` (`### Purgatory`).
 
@@ -635,8 +638,9 @@ Hints by context:
 | Pane 1 · Profiles (connecting) | `[,] Settings  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit` |
 | Pane 1 · Profiles (connected) | `[Ctrl+D] Disconnect  [,] Settings  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit` |
 | Pane 1 · Profiles (rows loaded) | `[→] Expand  [↑↓] Variant  [Ctrl+Enter/Ctrl+G] Connect  [,] Settings  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit` |
-| Pane 1 · Profiles (filtered-empty) | `No match for "<q>"  [Esc] Clear  [q/Ctrl+C] Quit` (`[Ctrl+C] Quit` while the search field is focused) |
-| Pane 1 · Profiles (filter applied) | `[Esc] Clear filter  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit` (`[Ctrl+C] Quit` while the search field is focused) |
+| Pane 1 · Profiles (filtered-empty) | `No match for "<q>"  [Esc] Clear  [q/Ctrl+C] Quit` |
+| Pane 1 · Profiles (filter applied) | `[Esc] Clear filter  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit` |
+| Pane 1 · Profiles (search field focused) | `[Enter] Apply  [Esc] Clear  [Ctrl+U] Clear  [Ctrl+C] Quit` |
 | Pane 1 · Sniffer | `[↑↓] Scroll  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit` |
 | Pane 1 · Logs | `[↑↓] Scroll  [c] Clear  [t] Targets  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit` |
 | Pane 2 · Metrics | `[↑↓] Scroll  [Alt+↑↓] Resize  [1] Pane 1  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit` |
@@ -696,7 +700,7 @@ typed (use `Esc` to leave, `Ctrl+C` to quit).
 | `Enter` | Set the selected endpoint active; on a sub-row, pin that protocol as default |
 | `Ctrl+Enter` / `Ctrl+G` | Connect to the selected endpoint |
 | `Space` | Toggle multi-select |
-| `Ctrl+A` | Select every filtered profile |
+| `Ctrl+A` | Select all rows on the loaded filtered page |
 | `a` | Add a server |
 | `e` | Edit the selected server |
 | `d` | Delete the selected server, or every multi-selected server (confirm) |
@@ -707,14 +711,16 @@ typed (use `Esc` to leave, `Ctrl+C` to quit).
 | `f` | Edit the current page view's state mask |
 | `p` | Cycle the view: Active → Purgatory → All |
 | `r` | Restore the selected row from Purgatory |
-| `/` | Focus search |
-| `Ctrl+V` | Import from the clipboard (batch screen when it holds several URLs) |
+| `/` | Focus search (edit the existing query) |
+| `Ctrl+V` | Import from the clipboard (batch screen when it holds several URLs); pastes into the focused search/form field when one owns the keyboard |
 | `Ctrl+E` | Open the export menu |
 | `Ctrl+Shift+S` | Copy the active link's share URL |
 
 Search mode takes printable characters and `Backspace`; `q` is text while the
-field is focused, `Ctrl+C` still quits (the status bar advertises only
-`[Ctrl+C] Quit` there), and `Esc` clears the query and leaves search mode.
+field is focused and `Ctrl+C` still quits. `Enter` applies and leaves search
+mode with the query kept, `Esc` clears the query and leaves, and `Ctrl+U`
+clears while typing. Changing the query, view, or page filter resets to page
+zero and clears multi-select.
 
 ### Logs tab
 

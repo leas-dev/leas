@@ -173,7 +173,7 @@ Stats cadence: the xray arm polls `query_stats` every 3 s and `get_sys_stats` ev
 | Config and theme | `config: AppConfig`, `theme: opaline::Theme`, `settings_form_snapshot` | `config.theme_name` is the slug the theme was loaded from |
 | Shell | `focused_pane`, `pane1_tab`, `pane2_tab`, `pane2_height` | replaces the old single tab cycle; `pane2_height` 0 means the 16-row default |
 | Profiles page | `endpoints`, `page_total`, `page_offset`, `filter_cache_valid`, `endpoints_gen`, `reload_gen`, `selected_index`, `selected_sub`, `multi_select` | `selected_index` indexes the loaded page, never the whole feed |
-| Filters and view | `search_query`, `search_focused`, `purgatory_view`, `purgatory_ttl_secs`, `purgatory_retention_secs` | |
+| Filters and view | `search_query`, `search_focused`, `search_reload_due`, `profile_scope_reset`, `purgatory_view`, `purgatory_ttl_secs`, `purgatory_retention_secs` | search input is debounced; a scope change resets page zero and multi-select before reload |
 | Logs | `log_cache`, `log_scroll`, `log_select_anchor`, `log_viewport_rows`, `log_has_older`, `known_targets`, `selected_targets`, `heed_storage`, `last_seen_log_ns`, `log_sender_tx`, `core_log_tx` | watermark reconciles pushed lines with the heed poll |
 | Connection | `connected_core`, `connected_protocol_id`, `connecting`, `connection_error`, `live_proxy`, `disconnect_tx`, `core_task_handle` | |
 | Events | `core_event_rx`, `core_event_tx` | the `CoreEvent` channel |

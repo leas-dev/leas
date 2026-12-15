@@ -324,16 +324,75 @@ fn next_key(mut k: Vec<u8>) -> Vec<u8> {
     k
 }
 
-/// Escape LIKE metacharacters for an `ESCAPE '\'` clause.
-fn escape_like(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(ch);
+/// Longest possible DNS hostname (excluding the root dot); longer search terms
+/// cannot match a canonical host prefix.
+const HOST_SEARCH_MAX_BYTES: usize = 253;
+/// Bound the dot-boundary full-host clauses so a long pasted term cannot
+/// generate an unbounded SQL disjunction.
+const HOST_SEARCH_MAX_DOT_CLAUSES: usize = 16;
+
+/// Normalize one search term for the indexed prefix predicates.
+///
+/// Trim records accidental whitespace; DNS names are normalized through the
+/// one PSL/IDNA split owner so a Unicode paste matches the stored punycode
+/// spelling. IP/CIDR terms keep their literal spelling for `ip_range_bounds`.
+fn normalized_search_term(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_lowercase();
+    let is_ip = trimmed.parse::<IpAddr>().is_ok();
+    let is_cidr = trimmed.contains('/') && {
+        let mut parts = trimmed.split('/');
+        matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(addr), Some(bits), None)
+                if addr.trim().parse::<IpAddr>().is_ok() && bits.trim().parse::<u8>().is_ok()
+        )
+    };
+    if is_ip || is_cidr {
+        return lower;
     }
-    out
+    leas_proto::domain::split(trimmed)
+        .map(|s| s.ascii.to_lowercase())
+        .unwrap_or(lower)
+}
+
+/// Append the domain/sub-domain prefix ranges and the canonical full-host
+/// ranges (the query prefix can span a sub-domain/domain dot boundary).
+fn push_host_search_clauses(sql: &mut Sql, term: &str, clauses: &mut Vec<String>) {
+    let l = sql.bind(term.to_string());
+    let h = sql.bind(format!("{term}\u{10ffff}"));
+    clauses.push(format!("(k.rank_domain >= {l} AND k.rank_domain < {h})"));
+    let l2 = sql.bind(term.to_string());
+    let h2 = sql.bind(format!("{term}\u{10ffff}"));
+    clauses.push(format!(
+        "(k.rank_sub_domain >= {l2} AND k.rank_sub_domain < {h2})"
+    ));
+
+    if term.len() > HOST_SEARCH_MAX_BYTES {
+        return;
+    }
+    let mut added = 0;
+    for (index, _) in term.match_indices('.') {
+        if added == HOST_SEARCH_MAX_DOT_CLAUSES {
+            break;
+        }
+        let head = &term[..index];
+        let tail = &term[index + 1..];
+        if head.is_empty() {
+            continue;
+        }
+        added += 1;
+        let sub = sql.bind(head.to_string());
+        if tail.is_empty() {
+            clauses.push(format!("k.rank_sub_domain = {sub}"));
+        } else {
+            let l = sql.bind(tail.to_string());
+            let h = sql.bind(format!("{tail}\u{10ffff}"));
+            clauses.push(format!(
+                "(k.rank_sub_domain = {sub} AND k.rank_domain >= {l} AND k.rank_domain < {h})"
+            ));
+        }
+    }
 }
 
 // ── Ordering ────────────────────────────────────────────────────────────
@@ -473,45 +532,28 @@ fn base_from_where(sql: &mut Sql, req: &PageRequest, join_endpoints: bool) {
     if let Some(search) = &req.search
         && !search.is_empty()
     {
-        // The indexed PREFIX search (db-rewamp D6): the materialized
-        // `rank_domain` / `rank_sub_domain` (lowercased) are matched by a byte
-        // RANGE (`>= term AND < term||U+10FFFF`) rather than `LIKE '%term%'`,
-        // so a keystroke is an index seek, not a full scan.
-        //
-        // CONTRACT (deliberate, per D6): the match is a PREFIX of the domain or
-        // of the sub-domain — never a substring, a suffix, or the assembled
-        // full host. `exa` finds `example.com`; `www` finds the `www` label;
-        // but typing the whole `www.example.com`, or a mid-name `ample`, matches
-        // nothing (the pre-D6 `LIKE '%…%'` did). An IP/CIDR term ranges over the
-        // packed `rank_addr`; the port keeps its substring match.
-        let term = search.to_lowercase();
-        let escaped = escape_like(&term);
-        let port_pat = sql.bind(format!("%{escaped}%"));
-        // The port arm is a SUBQUERY on `endpoints`, not a predicate on the
-        // joined row: an unindexable `CAST(e.port …) LIKE '%…%'` inside the OR
-        // poisons the whole disjunction, so neither prefix range below can be
-        // index-served (issue 019 — measured: still a full rank-table scan).
-        // `k.endpoint_id IN (SELECT id …)` is a PK-equality arm the planner can
-        // `MULTI-INDEX OR` with the two range arms, and it resolves the ids in
-        // the same statement, so the footer count and the page share it.
-        let mut clauses = vec![format!(
-            "k.endpoint_id IN (SELECT id FROM endpoints WHERE CAST(port AS TEXT) LIKE {port_pat} ESCAPE '\\')"
-        )];
-        if let Some((lo, hi)) = ip_range_bounds(&term) {
-            let l = sql.bind(Value::Bytes(lo));
-            let h = sql.bind(Value::Bytes(hi));
-            clauses.push(format!("(k.rank_addr >= {l} AND k.rank_addr < {h})"));
-        } else {
-            let l = sql.bind(term.clone());
-            let h = sql.bind(format!("{term}\u{10ffff}"));
-            clauses.push(format!("(k.rank_domain >= {l} AND k.rank_domain < {h})"));
-            let l2 = sql.bind(term.clone());
-            let h2 = sql.bind(format!("{term}\u{10ffff}"));
-            clauses.push(format!(
-                "(k.rank_sub_domain >= {l2} AND k.rank_sub_domain < {h2})"
-            ));
+        // Indexed prefix search: byte ranges over the materialized
+        // `rank_domain`/`rank_sub_domain` keys (the canonical full host is the
+        // dot-boundary combination of those two columns), the packed
+        // `rank_addr` range for IP/CIDR, and an exact numeric port arm.
+        let term = normalized_search_term(search);
+        if !term.is_empty() {
+            let mut clauses = Vec::new();
+            if let Ok(port) = term.parse::<u16>() {
+                let port = sql.bind(i64::from(port));
+                clauses.push(format!(
+                    "k.endpoint_id IN (SELECT id FROM endpoints WHERE port = {port})"
+                ));
+            }
+            if let Some((lo, hi)) = ip_range_bounds(&term) {
+                let l = sql.bind(Value::Bytes(lo));
+                let h = sql.bind(Value::Bytes(hi));
+                clauses.push(format!("(k.rank_addr >= {l} AND k.rank_addr < {h})"));
+            } else {
+                push_host_search_clauses(sql, &term, &mut clauses);
+            }
+            sql.push(&format!(" AND ({})", clauses.join(" OR ")));
         }
-        sql.push(&format!(" AND ({})", clauses.join(" OR ")));
     }
     state_predicate(sql, req);
 }

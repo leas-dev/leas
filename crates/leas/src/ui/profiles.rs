@@ -539,12 +539,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
 
     // Empty state guidance
     if rows.is_empty() {
-        let msg = if state.filtered_len() == 0 && state.endpoints.is_empty() {
-            " No profiles — press 'a' to add one "
-        } else if state.filtered_len() == 0 {
-            " No profiles match the current filter "
+        let msg = if state.search_query.is_empty() {
+            " No profiles — press 'a' to add one ".to_string()
         } else {
-            unreachable!()
+            format!(" No match for \"{}\" ", state.search_query)
         };
         let paragraph = Paragraph::new(msg)
             .style(ThemeStyles::hint(theme))
@@ -2582,6 +2580,40 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use rstest::rstest;
+
+    fn rendered_text(state: &AppState, area: Rect) -> String {
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| render(frame, area, state)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn filtered_empty_state_names_the_search_query() {
+        let mut state = crate::ops::profiles::test_support::test_state(Vec::new()).await;
+        state.search_query = "nope".to_string();
+        let area = Rect::new(0, 0, 100, 8);
+        let text = rendered_text(&state, area);
+        assert!(
+            text.contains("No match for \"nope\""),
+            "filtered-empty search must name the query, got:\n{text}"
+        );
+
+        state.search_query.clear();
+        let text = rendered_text(&state, area);
+        assert!(
+            text.contains("No profiles — press 'a' to add one"),
+            "an empty store keeps the add guidance, got:\n{text}"
+        );
+    }
 
     /// The panel's stability cell (spec §8): a ratio when the link has samples,
     /// and the neutral marker — never a fake `0/0` — when it has none.

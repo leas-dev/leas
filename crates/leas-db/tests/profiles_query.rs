@@ -40,18 +40,21 @@ const fn request(sort: PageSort, ascending: bool, offset: usize, limit: usize) -
     }
 }
 
-async fn seed_endpoint(
+async fn seed_endpoint_host(
     conn: &mut toasty::Connection,
     id: i64,
+    host: &str,
     host_type: HostType,
+    port: u16,
     resolved: &[&str],
 ) {
+    let (domain, sub_domain) = Endpoint::derive_domain(host, host_type);
     toasty::create!(Endpoint {
         created_at: 0,
         id: EndpointId::new(id),
-        domain: Endpoint::derive_domain(&format!("h{id}.example"), host_type).0,
-        sub_domain: Endpoint::derive_domain(&format!("h{id}.example"), host_type).1,
-        port: 443,
+        domain,
+        sub_domain,
+        port,
         ports: Vec::<u16>::new(),
     })
     .exec(&mut *conn)
@@ -69,6 +72,16 @@ async fn seed_endpoint(
         .await
         .expect("create address");
     }
+}
+
+async fn seed_endpoint(
+    conn: &mut toasty::Connection,
+    id: i64,
+    host_type: HostType,
+    resolved: &[&str],
+) {
+    let host = format!("h{id}.example");
+    seed_endpoint_host(conn, id, &host, host_type, 443, resolved).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -341,6 +354,133 @@ async fn seed_into(db: &Database) {
     // Establish the same invariant they do, explicitly.
     let ids: Vec<EndpointId> = (1..=8).map(EndpointId::new).collect();
     db.refresh_endpoint_ranks(&ids).await.expect("seed ranks");
+}
+
+/// Search-specific fixture: multi-label subdomain, IDN host, and ports that
+/// discriminate exact numeric matching from a substring match.
+async fn seed_search_into(db: &Database) {
+    let mut conn = db.connection().await.expect("conn");
+    seed_endpoint_host(
+        &mut conn,
+        101,
+        "www.example.com",
+        HostType::Dns,
+        443,
+        &["10.0.0.1"],
+    )
+    .await;
+    seed_link(&mut conn, 101, 1101, Some(20), None, 100).await;
+    seed_endpoint_host(
+        &mut conn,
+        102,
+        "a.b.example.com",
+        HostType::Dns,
+        443,
+        &["10.0.0.2"],
+    )
+    .await;
+    seed_link(&mut conn, 102, 1102, Some(30), None, 110).await;
+    seed_endpoint_host(
+        &mut conn,
+        103,
+        "食狮.公司.cn",
+        HostType::Dns,
+        8443,
+        &["10.0.0.3"],
+    )
+    .await;
+    seed_link(&mut conn, 103, 1103, Some(40), None, 120).await;
+    seed_endpoint_host(
+        &mut conn,
+        104,
+        "port.example",
+        HostType::Dns,
+        1443,
+        &["10.0.0.4"],
+    )
+    .await;
+    seed_link(&mut conn, 104, 1104, Some(50), None, 130).await;
+    drop(conn);
+    let ids: Vec<EndpointId> = (101..=104).map(EndpointId::new).collect();
+    db.refresh_endpoint_ranks(&ids).await.expect("search ranks");
+}
+
+async fn search_page(db: &Database, query: &str) -> leas_db::profiles_query::PageMeta {
+    db.profiles_page(&PageRequest {
+        state: leas_linkstate::StateMask::ALL,
+        search: Some(query.to_string()),
+        ..request(PageSort::Test, true, 0, 100)
+    })
+    .await
+    .expect("search page")
+}
+
+#[tokio::test]
+async fn search_matches_full_host_prefixes_and_normalizes_terms() {
+    let mem = Database::in_memory().await.expect("in-memory db");
+    seed_search_into(&mem).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = Database::open(dir.path().join("search.db"))
+        .await
+        .expect("file db");
+    assert!(file.uses_direct_reader(), "a file db has a direct reader");
+    seed_search_into(&file).await;
+
+    for (query, expected_ids) in [
+        ("www.example.com".to_string(), vec![101_i64]),
+        ("www.exam".to_string(), vec![101]),
+        ("www.".to_string(), vec![101]),
+        ("a.b.exam".to_string(), vec![102]),
+        ("example.com".to_string(), vec![101, 102]),
+        ("  www.example.com  ".to_string(), vec![101]),
+        ("食狮.公司.cn".to_string(), vec![103]),
+        ("xn--85x722f.xn--55qx5d.cn".to_string(), vec![103]),
+        ("ample".to_string(), vec![]),
+        (format!("{}.com", "a".repeat(300)), vec![]),
+    ] {
+        let direct = search_page(&file, &query).await;
+        let toasty = search_page(&mem, &query).await;
+        let mut got = direct.ids.iter().map(|id| id.get()).collect::<Vec<_>>();
+        let mut expected = expected_ids;
+        got.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(got, expected, "file search={query:?}");
+        assert_eq!(direct.ids, toasty.ids, "direct vs toasty search={query:?}");
+        assert_eq!(direct.total, toasty.total, "total search={query:?}");
+        assert_eq!(
+            direct.total,
+            expected.len() as u64,
+            "count search={query:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn search_port_match_is_exact_for_numeric_terms() {
+    let mem = Database::in_memory().await.expect("in-memory db");
+    seed_search_into(&mem).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = Database::open(dir.path().join("search-port.db"))
+        .await
+        .expect("file db");
+    seed_search_into(&file).await;
+
+    for (query, expected_ids) in [
+        ("443", vec![101_i64, 102]),
+        ("1443", vec![104]),
+        ("8443", vec![103]),
+    ] {
+        let direct = search_page(&file, query).await;
+        let toasty = search_page(&mem, query).await;
+        let mut direct_ids = direct.ids.iter().map(|id| id.get()).collect::<Vec<_>>();
+        let mut toasty_ids = toasty.ids.iter().map(|id| id.get()).collect::<Vec<_>>();
+        direct_ids.sort_unstable();
+        toasty_ids.sort_unstable();
+        let mut expected = expected_ids;
+        expected.sort_unstable();
+        assert_eq!(direct_ids, expected, "file port search={query}");
+        assert_eq!(toasty_ids, expected, "toasty port search={query}");
+    }
 }
 
 /// The direct turso reader must return the SAME page the toasty path does —
