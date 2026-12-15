@@ -407,14 +407,9 @@ impl DisplayRowData {
             let mut label_buf = FmtBuf::<32>::default();
             let label = label_buf.put(format_args!(" {}-{}/{} ", win + 1, win + visible, total));
             let lx = inner_x + (inner_w.saturating_sub(label.len())) as u16;
-            if lx < buf.area().right() && y0 + u16::from(self.panel_show_ips) < clip_bottom {
-                buf.set_stringn(
-                    lx,
-                    y0 + u16::from(self.panel_show_ips),
-                    label,
-                    label.len(),
-                    row_style,
-                );
+            let border_y = y0 + panel_height.saturating_sub(1);
+            if lx < buf.area().right() && border_y < clip_bottom {
+                buf.set_stringn(lx, border_y, label, label.len(), row_style);
             }
         }
 
@@ -1387,7 +1382,6 @@ fn restyle_row(
             .add_modifier(ratatui::style::Modifier::UNDERLINED),
         (false, true) => ThemeStyles::table_row_connected(theme),
         (true, false) => ThemeStyles::table_row_selected(theme),
-        (false, false) if index % 2 == 1 => ThemeStyles::table_row_alt(theme),
         (false, false) => ThemeStyles::table_row_normal(theme),
     };
     row.panel_selected = if index == selected {
@@ -1459,7 +1453,6 @@ fn build_display_rows(
                 .add_modifier(ratatui::style::Modifier::UNDERLINED),
             (false, true) => ThemeStyles::table_row_connected(theme),
             (true, false) => ThemeStyles::table_row_selected(theme),
-            (false, false) if i % 2 == 1 => ThemeStyles::table_row_alt(theme),
             (false, false) => ThemeStyles::table_row_normal(theme),
         };
 
@@ -1972,6 +1965,7 @@ fn render_data_grid(
     let data_table = DataTable::new(columns, display_rows)
         .highlight_style(ThemeStyles::table_row_selected(theme))
         .selection_style(ThemeStyles::table_row_selected(theme))
+        .alternate_style(ThemeStyles::table_row_alt(theme))
         .column_spacing(1)
         .column_order(order)
         .total_rows(Some(scrollbar_total))
@@ -3467,8 +3461,8 @@ mod tests {
             !first_line.contains("00000000"),
             "row 0 must be scrolled out of view: {first_line:?}"
         );
-        // The IPs/header line (y=2) carries the visible range + total.
-        let separator: String = (0..120).map(|x| buf[(x, 2)].symbol()).collect();
+        // The bottom border carries the visible range + total.
+        let separator: String = (0..120).map(|x| buf[(x, 19)].symbol()).collect();
         assert!(
             separator.contains("6-13/23"),
             "range label missing: {separator:?}"
@@ -3668,7 +3662,7 @@ mod tests {
 
         let first = build_display_rows(&refs, 0, &state, theme);
         assert_eq!(first[0].row_style, ThemeStyles::table_row_selected(theme));
-        assert_eq!(first[1].row_style, ThemeStyles::table_row_alt(theme));
+        assert_eq!(first[1].row_style, ThemeStyles::table_row_normal(theme));
 
         // Move the selection: row 0 and row 1 restyle, row 2 is untouched.
         let moved = build_display_rows(&refs, 1, &state, theme);

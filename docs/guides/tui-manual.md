@@ -88,7 +88,7 @@ IP-literal endpoints omit it. A per-protocol sub-table follows.
   panel edge rather than painting over the scrollbar.
 - At most 8 cards are visible (fewer when the viewport is short). Longer lists
   scroll: the window follows the selected card and the range (`6-13/23`) rides
-  the IPs line.
+  the bottom border.
 - `→` lands on the first sub-row; `↑`/`↓` walk the variants. `↑` at the first
   sub-row returns to the endpoint row; `↓` at the last moves to the next
   profile; `↓` from the full row of an expanded endpoint re-enters the
