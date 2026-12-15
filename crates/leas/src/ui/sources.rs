@@ -136,6 +136,9 @@ fn format_updated(last_refreshed: Option<i64>, now: i64) -> String {
     last_refreshed.map_or_else(
         || "—".to_string(),
         |secs| {
+            if secs <= 0 {
+                return "—".to_string();
+            }
             let days = now.saturating_sub(secs).max(0) as u64 / 86_400;
             if days == 0 {
                 "today".to_string()
@@ -532,7 +535,8 @@ mod tests {
         assert_eq!(format_updated(Some(now - 2 * 86_400), now), "2d ago");
         assert_eq!(format_updated(Some(now - 60), now), "today");
         assert_eq!(format_updated(Some(now + 60), now), "today");
-        assert_eq!(format_updated(Some(0), now), "20833d ago");
+        assert_eq!(format_updated(Some(0), now), "—");
+        assert_eq!(format_updated(Some(-5), now), "—");
     }
 
     /// The tab is part of the cycle, between DNS and Logs.

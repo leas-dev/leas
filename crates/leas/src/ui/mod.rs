@@ -1372,7 +1372,8 @@ async fn handle_key(key: &KeyEvent, state: &mut AppState) {
         }
         // Speed test menu
         KeyCode::Char('t' | 'T') if state.profiles_active() => {
-            state.mode = crate::AppMode::SpeedTestMenu { selected: 0 };
+            // Open on the first action; Up enters the target editor.
+            state.mode = crate::AppMode::SpeedTestMenu { selected: 9 };
         }
         // Stop current speed test
         KeyCode::Char('s' | 'S')
@@ -2479,7 +2480,25 @@ fn render_speed_test_menu(frame: &mut Frame, area: Rect, state: &AppState) {
     let target = current_batch_target(state);
     frame.render_widget(ratatui::widgets::Clear, area);
     let mut lines: Vec<Line> = Vec::new();
+    let compact_target = selected >= 9;
+    if compact_target {
+        let domain = match target.domain() {
+            LinkDomain::Active => "Active",
+            LinkDomain::Purgatory => "Purgatory",
+            LinkDomain::All => "All",
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Target: {domain} · {}/7 states  (↑ to edit)",
+                target.states().bits().count_ones()
+            ),
+            ThemeStyles::hint(theme),
+        )));
+    }
     for (i, item) in SPEED_TEST_MENU_ITEMS.iter().enumerate() {
+        if compact_target && i < 8 {
+            continue;
+        }
         let prefix = if i == selected { "► " } else { "  " };
         let (text, disabled) = match item {
             SpeedTestMenuItem::Domain => {
@@ -2536,11 +2555,15 @@ fn render_speed_test_menu(frame: &mut Frame, area: Rect, state: &AppState) {
         lines.push(Line::from(Span::styled(text, style)));
     }
     lines.push(Line::from(Span::styled(
-        "Space toggle · ←/→ domain · s save · r reset · Esc close",
+        if compact_target {
+            "↑ target · Enter run · s save · r reset · Esc close"
+        } else {
+            "Space toggle · ←/→ domain · s save · r reset · Esc close"
+        },
         ThemeStyles::hint(theme),
     )));
     let popup_width = 56u16.min(area.width.saturating_sub(4));
-    let popup_height = (SPEED_TEST_MENU_ITEMS.len() as u16 + 3).min(area.height.saturating_sub(4));
+    let popup_height = (lines.len() as u16 + 2).min(area.height.saturating_sub(4));
     let para = Paragraph::new(lines).alignment(Alignment::Left);
     let sized = KnownSizeWrapper::new(para, popup_width as usize, popup_height as usize);
     let popup = Popup::new(sized)
@@ -3251,6 +3274,38 @@ mod tests {
         assert!(
             matches!(state.mode, crate::AppMode::SpeedTestMenu { selected: 3 }),
             "closing help restores the Tests menu"
+        );
+    }
+
+    #[tokio::test]
+    async fn tests_menu_opens_with_compact_target_summary() {
+        let states = crate::ops::profiles::test_support::test_state(Vec::new());
+        let mut state = states.await;
+        handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE)),
+            &mut state,
+        )
+        .await;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
+        terminal
+            .draw(|frame| render_speed_test_menu(frame, frame.area(), &state))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let area = *buffer.area();
+        let text: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Target:"), "target summary missing:\n{text}");
+        assert!(text.contains("── Selected ──"), "groups missing:\n{text}");
+        assert!(
+            !text.contains("Domain:"),
+            "target editor should be collapsed:\n{text}"
         );
     }
 

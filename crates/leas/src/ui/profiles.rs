@@ -86,33 +86,6 @@ const PROTOCOL_WIDTH: usize = 10;
 /// Width of the single-row Config cell (`transport/security`).
 const CONFIG_WIDTH: usize = 14;
 
-/// Sub-table geometry inside an expanded panel: (offset within the panel
-/// interior, width, header label). One owner for both the header row and the
-/// data rows, so a column can never drift from its label.
-const PANEL_COLS: [(usize, usize, &str); 13] = [
-    (0, 3, ""),   // active marker
-    (3, 9, "ID"), // protocol id hex
-    (12, 20, "Last Seen"),
-    (32, 11, "Last Used"),
-    (43, 11, "Protocol"),
-    (54, 14, "Config"),
-    (69, 8, "Delay"), // 1-cell gap after Config
-    (77, 7, "MiB/s"),
-    (84, 10, "Traffic"),
-    (94, 16, "Exit IP"), // 1-cell gap before Flag
-    (110, 5, "Flag"),
-    (115, 7, "Stab"),   // successes/attempts
-    (122, 10, "State"), // derived lifecycle token
-];
-
-/// Interior width the sub-table needs: the end of its last column plus a
-/// one-cell pad, so the right border never lands on the `State` label.
-///
-/// The panel border is widened to cover this even when the endpoint grid is
-/// narrower, because the panel's columns are absolute offsets — a border sized
-/// to the grid clipped `Exit` and `Stab` off entirely.
-const PANEL_INNER_W: usize = 132;
-
 /// One row of the expanded per-protocol sub-table inside an endpoint panel.
 #[derive(Clone)]
 #[cfg_attr(test, derive(PartialEq, Debug))]
@@ -199,8 +172,6 @@ pub struct DisplayRowData {
     border_style: Style,
     prefix_style: Style,
     panel_selected_style: Style,
-    /// Header role for the sub-table's column labels.
-    panel_header_style: Style,
     panel_selected: Option<usize>,
     panel_ips: String,
     panel_show_ips: bool,
@@ -241,7 +212,6 @@ impl Default for DisplayRowData {
             border_style: Style::default(),
             prefix_style: Style::default(),
             panel_selected_style: Style::default(),
-            panel_header_style: Style::default(),
             panel_selected: None,
             panel_ips: String::new(),
             panel_show_ips: false,
@@ -265,6 +235,14 @@ impl DataTableRow for DisplayRowData {
         // A row that starts past the clip line has nothing visible to draw.
         if y >= clip_bottom {
             return;
+        }
+        if let Some(bg) = self.row_style.bg {
+            let start = col_xs.first().copied().unwrap_or(0);
+            for x in start..content_right.min(buf.area().right()) {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_style(Style::default().bg(bg));
+                }
+            }
         }
         for (i, &x) in col_xs.iter().enumerate() {
             // Match by LOGICAL column id: width-aware drops hide trailing
@@ -332,40 +310,29 @@ impl DataTableRow for DisplayRowData {
             // excluding the scrollbar column), so the panel can never paint
             // over the scrollbar or past the pane.
             let avail = content_right.saturating_sub(col_xs[0]);
-            let max_inner = avail.saturating_sub(2) as usize;
-            let inner = PANEL_INNER_W.min(max_inner);
-            let fitting = panel_cols_fitting(inner);
-            let last_end = if fitting == 0 {
-                0
-            } else {
-                let (off, w, _) = PANEL_COLS[fitting - 1];
-                off + w
-            };
-            // One trailing pad so the border never lands on the last label.
-            let want = (last_end + 1 + 2) as u16;
-            let total_w = grid_w.max(want).min(avail);
+            let total_w = grid_w.max(avail.min(72)).min(avail);
             // Panel is 2 lines shorter than the row: it starts one line below
             // the endpoint and leaves one blank line (gap) after its bottom
             // border so it never touches the next row.
-            self.render_expansion_panel(
-                buf,
-                col_xs[0],
-                y + 1,
-                self.height(0) - 2,
-                total_w,
-                fitting,
-                self.row_style,
-                clip_bottom,
-            );
+            if total_w >= 2 {
+                self.render_expansion_panel(
+                    buf,
+                    col_xs[0],
+                    y + 1,
+                    self.height(0) - 2,
+                    total_w,
+                    self.row_style,
+                    clip_bottom,
+                );
+            }
         }
     }
 
     fn height(&self, _available_width: u16) -> u16 {
         if self.expanded {
-            // 1 endpoint line + panel (top border + optional IPs line +
-            // header + up to PANEL_MAX_ROWS sub rows + bottom border) + 1 gap.
-            let panel = self.panel_rows.len().min(PANEL_MAX_ROWS) as u16
-                + if self.panel_show_ips { 4 } else { 3 };
+            // Two lines per variant, plus the optional IPs line and borders.
+            let visible = self.panel_rows.len().min(PANEL_MAX_ROWS) as u16;
+            let panel = visible * 2 + if self.panel_show_ips { 3 } else { 2 };
             1 + panel + 1
         } else {
             1
@@ -385,7 +352,6 @@ impl DisplayRowData {
         y0: u16,
         panel_height: u16,
         panel_w: u16,
-        fitting: usize,
         row_style: Style,
         clip_bottom: u16,
     ) {
@@ -429,65 +395,38 @@ impl DisplayRowData {
             }
         }
 
-        // Sub-table geometry: window the variant list to PANEL_MAX_ROWS and
-        // follow the selected sub-row, so a long list scrolls instead of
-        // growing the panel past the viewport.
+        // Window the two-line cards to what the viewport can actually show,
+        // following the selected card so long lists stay reachable.
         let total = self.panel_rows.len();
-        let visible = total.min(PANEL_MAX_ROWS);
-        let win = panel_window(total, self.panel_selected, PANEL_MAX_ROWS);
+        let card_start = y0 + 1 + u16::from(self.panel_show_ips);
+        let fit_cards = (clip_bottom.saturating_sub(card_start) / 2) as usize;
+        let visible = total.min(PANEL_MAX_ROWS).min(fit_cards.max(1));
+        let win = panel_window(total, self.panel_selected, visible);
 
-        // Header line: the sub-table's column labels sit ON the separator
-        // under the IP list, so the fields below read as named columns.
-        let header_y = if self.panel_show_ips { y0 + 2 } else { y0 + 1 };
-        if header_y < clip_bottom {
-            let sep_x = inner_x;
-            let sep_y = header_y;
-            // A char loop, not `"─".repeat(inner_w)`: the separator is one
-            // frame-local row, never worth a heap string. Clamped to the
-            // buffer — `set_stringn` clipped, and a panel wider than the
-            // terminal (a narrow buffer in tests) must not index past it.
-            let rule_style = Style::default();
-            let right = (sep_x + inner_w as u16).min(buf.area().right());
-            if sep_y < buf.area().bottom() {
-                for x in sep_x..right {
-                    buf[(x, sep_y)].set_char('\u{2500}').set_style(rule_style);
-                }
-            }
-            for (off, w, label) in PANEL_COLS.iter().take(fitting) {
-                let (off, w) = (*off, *w);
-                if label.is_empty() || off >= inner_w {
-                    continue;
-                }
+        if total > visible {
+            let mut label_buf = FmtBuf::<32>::default();
+            let label = label_buf.put(format_args!(" {}-{}/{} ", win + 1, win + visible, total));
+            let lx = inner_x + (inner_w.saturating_sub(label.len())) as u16;
+            if lx < buf.area().right() && y0 + u16::from(self.panel_show_ips) < clip_bottom {
                 buf.set_stringn(
-                    sep_x + off as u16,
-                    sep_y,
+                    lx,
+                    y0 + u16::from(self.panel_show_ips),
                     label,
-                    w.min(inner_w - off),
-                    self.panel_header_style,
+                    label.len(),
+                    row_style,
                 );
-            }
-            if total > visible {
-                // Windowed: the separator carries the visible range (rows N-M
-                // of T) so the panel signals the rows scrolled out of view.
-                // It owns the panel's right edge, past the last column.
-                let mut label_buf = FmtBuf::<32>::default();
-                let label =
-                    label_buf.put(format_args!(" {}-{}/{} ", win + 1, win + visible, total));
-                let lx = inner_x + (inner_w.saturating_sub(label.len())) as u16;
-                buf.set_stringn(lx, sep_y, label, label.len(), row_style);
             }
         }
 
-        // Sub-table rows. last_used is relative ("2d ago"/"never"); the
-        // protocol-type column precedes config (transport/security). Offsets
-        // are absolute within the panel interior — the untouched cell after
-        // config (68) and the one in outbound's 16th cell are deliberate gaps
-        // so a clipped/full-width value never blends into the next column.
-        let cols = PANEL_COLS;
+        // Two-line variant cards: identity/config/state and last-seen first;
+        // measurements/exit second. No welded column-rule header.
+        let start_y = card_start;
+        let mut line1_buf = FmtBuf::<256>::default();
+        let mut line2_buf = FmtBuf::<256>::default();
         for n in 0..visible {
             let pr = &self.panel_rows[win + n];
             let selected = self.panel_selected == Some(win + n);
-            let y = header_y + 1 + n as u16;
+            let y = start_y + (n as u16) * 2;
             if y >= clip_bottom {
                 break;
             }
@@ -497,32 +436,29 @@ impl DisplayRowData {
                 row_style
             };
             if selected {
-                // Reverse highlight across the ENTIRE sub-row width: replace
-                // the panel's highlight background (painted by the DataTable
-                // over the selected endpoint row) with the common background,
-                // not just over written glyphs — column gaps would keep the
-                // highlight otherwise.
-                for x in inner_x..(inner_x + inner_w as u16) {
-                    buf[(x, y)].set_style(style);
+                for row_y in y..(y + 2).min(clip_bottom) {
+                    for x in inner_x..(inner_x + inner_w as u16) {
+                        buf[(x, row_y)].set_style(style);
+                    }
                 }
             }
-            let cell_texts = [
-                pr.marker.as_str(),
-                pr.proto_id_hex.as_str(),
-                pr.last_seen.as_str(),
-                pr.last_used.as_str(),
-                pr.protocol_type.as_str(),
-                pr.config_type.as_str(),
-                pr.delay.as_str(),
-                pr.speed.as_str(),
-                pr.traffic.as_str(),
-                pr.outbound.as_str(),
-                pr.outbound_country.as_str(),
-                pr.stab.as_str(),
-                pr.state.as_str(),
-            ];
-            for ((off, w, _), text) in cols.iter().take(fitting).zip(cell_texts.iter()) {
-                buf.set_stringn(inner_x + *off as u16, y, text, *w, style);
+            let line1 = line1_buf.put(format_args!(
+                " {} {}  {} · {} · {} · seen {} · used {}",
+                pr.marker,
+                pr.proto_id_hex,
+                pr.protocol_type,
+                pr.config_type,
+                pr.state,
+                pr.last_seen,
+                pr.last_used
+            ));
+            let line2 = line2_buf.put(format_args!(
+                "    real {} · stab {} · {} MiB/s · traffic {} · exit {} {}",
+                pr.delay, pr.stab, pr.speed, pr.traffic, pr.outbound, pr.outbound_country
+            ));
+            buf.set_stringn(inner_x, y, line1, inner_w, style);
+            if y + 1 < clip_bottom {
+                buf.set_stringn(inner_x, y + 1, line2, inner_w, style);
             }
         }
     }
@@ -1451,6 +1387,7 @@ fn restyle_row(
             .add_modifier(ratatui::style::Modifier::UNDERLINED),
         (false, true) => ThemeStyles::table_row_connected(theme),
         (true, false) => ThemeStyles::table_row_selected(theme),
+        (false, false) if index % 2 == 1 => ThemeStyles::table_row_alt(theme),
         (false, false) => ThemeStyles::table_row_normal(theme),
     };
     row.panel_selected = if index == selected {
@@ -1522,6 +1459,7 @@ fn build_display_rows(
                 .add_modifier(ratatui::style::Modifier::UNDERLINED),
             (false, true) => ThemeStyles::table_row_connected(theme),
             (true, false) => ThemeStyles::table_row_selected(theme),
+            (false, false) if i % 2 == 1 => ThemeStyles::table_row_alt(theme),
             (false, false) => ThemeStyles::table_row_normal(theme),
         };
 
@@ -1627,15 +1565,15 @@ fn build_display_rows(
         d.panel_ips.clear();
         d.panel_show_ips = row.expanded && row.endpoint.is_dns();
         let panel_resolve_hint = row.expanded && d.panel_show_ips && {
-            if let Some(info) = info {
-                let mut first = true;
-                for ip in &info.resolved_ips {
-                    if !first {
-                        d.panel_ips.push(' ');
-                    }
-                    first = false;
-                    let _ = write!(d.panel_ips, "[{ip}]");
+            // Persisted resolved addresses are the source of truth; the
+            // display cache can lag on a cold start.
+            let mut first = true;
+            for ip in &row.resolved_ips {
+                if !first {
+                    d.panel_ips.push(' ');
                 }
+                first = false;
+                let _ = write!(d.panel_ips, "[{ip}]");
             }
             if d.panel_ips.is_empty() {
                 d.panel_ips.push_str("[?]");
@@ -1776,7 +1714,6 @@ fn build_display_rows(
         d.border_style = ThemeStyles::container_border(theme);
         d.prefix_style = ThemeStyles::container_title(theme).add_modifier(Modifier::BOLD);
         d.panel_selected_style = ThemeStyles::panel_row_selected(theme);
-        d.panel_header_style = ThemeStyles::table_header(theme);
         d.panel_selected = if i == selected {
             state.selected_sub
         } else {
@@ -1929,6 +1866,49 @@ impl GridHeaderCache {
     }
 }
 
+fn render_group_band(
+    frame: &mut Frame,
+    inner: Rect,
+    columns: &[Column],
+    order: &[usize],
+    theme: &opaline::Theme,
+) {
+    const GROUPS: [&str; 4] = ["Identity", "Route", "Latency & Health", "Exit"];
+    let mut spans = [(u16::MAX, 0u16); 4];
+    let mut x = inner.x;
+    let right = inner.right().saturating_sub(1);
+    for (i, column) in columns.iter().enumerate() {
+        let logical = order.get(i).copied().unwrap_or(i);
+        let width = match column.width {
+            ColumnWidth::Fixed(w) => w,
+            _ => 0,
+        };
+        let group = match logical {
+            0..=3 => 0,
+            4..=5 => 1,
+            6..=9 => 2,
+            _ => 3,
+        };
+        if width > 0 && x < right {
+            spans[group].0 = spans[group].0.min(x);
+            spans[group].1 = spans[group].1.max(x.saturating_add(width));
+        }
+        x = x.saturating_add(width).saturating_add(1);
+    }
+    let style = ThemeStyles::container_title(theme);
+    for (group, (start, end)) in spans.into_iter().enumerate() {
+        if start == u16::MAX || end <= start {
+            continue;
+        }
+        let width = end.min(right).saturating_sub(start) as usize;
+        if width >= GROUPS[group].len() {
+            frame
+                .buffer_mut()
+                .set_stringn(start, inner.y, GROUPS[group], width, style);
+        }
+    }
+}
+
 fn render_data_grid(
     frame: &mut Frame,
     area: Rect,
@@ -1948,15 +1928,35 @@ fn render_data_grid(
     let mut header_cache = state.grid_header_cache.borrow_mut();
     let (columns, order) = header_cache.for_width(area.width, header_style);
 
+    let inner = Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    let show_groups = inner.height >= 6 && inner.width >= 80;
+    if show_groups {
+        render_group_band(frame, inner, columns, order, theme);
+    }
+    let table_inner = if show_groups {
+        Rect {
+            y: inner.y.saturating_add(1),
+            height: inner.height.saturating_sub(1),
+            ..inner
+        }
+    } else {
+        inner
+    };
+
     // Scroll offset: keep the selected row roughly centered, in line units —
     // expanded rows are taller than 1, so row-index math would strand the
     // last rows below the viewport. Heights are read straight off the rows
     // (each is an O(1) match), so they never need a per-frame `Vec`.
     let data_offset = compute_scroll_offset(
         display_rows.len(),
-        |index| display_rows[index].height(area.width.saturating_sub(2)),
+        |index| display_rows[index].height(table_inner.width),
         selected_display_idx,
-        area.height,
+        table_inner.height,
     );
     let scrollbar_total = usize::try_from(state.page_total).unwrap_or(usize::MAX);
     let scrollbar_offset = state.page_offset.saturating_add(data_offset);
@@ -1987,24 +1987,7 @@ fn render_data_grid(
         multi_selected,
     };
 
-    let inner = Rect {
-        x: area.x + 1,
-        y: area.y + 1,
-        width: area.width.saturating_sub(2),
-        height: area.height.saturating_sub(2),
-    };
-    frame.render_stateful_widget(data_table, inner, &mut table_state);
-}
-
-/// How many of [`PANEL_COLS`] fit inside an interior width of `inner`.
-///
-/// Columns are absolute offsets, so a column is shown only when its whole
-/// width fits — a half-drawn header (`St`) reads as a different field.
-fn panel_cols_fitting(inner: usize) -> usize {
-    PANEL_COLS
-        .iter()
-        .take_while(|(off, w, _)| off + w <= inner)
-        .count()
+    frame.render_stateful_widget(data_table, table_inner, &mut table_state);
 }
 
 /// First visible sub-row of a windowed panel: keeps the selected sub-row near
@@ -2993,7 +2976,6 @@ mod tests {
             border_style: Style::default(),
             prefix_style: Style::default(),
             panel_selected_style: Style::default(),
-            panel_header_style: Style::default(),
             panel_selected: None,
             panel_ips: String::new(),
             panel_show_ips: true,
@@ -3230,8 +3212,8 @@ mod tests {
     #[test]
     fn expanded_row_height_includes_gap() {
         let row = sample_row(true, vec![sample_panel_row("●"), sample_panel_row("○")]);
-        // 1 endpoint + panel (2 rows + 4 border/IPs/sep lines) + 1 gap
-        assert_eq!(row.height(0), 8);
+        // 1 endpoint + 2 two-line cards + IPs/border rows + 1 gap.
+        assert_eq!(row.height(0), 9);
         let collapsed = sample_row(false, vec![]);
         assert_eq!(collapsed.height(0), 1);
         let mut literal = sample_row(true, vec![sample_panel_row("●")]);
@@ -3253,6 +3235,10 @@ mod tests {
         assert!(
             built[0].panel_show_ips,
             "domain-host row shows resolved IPs"
+        );
+        assert!(
+            built[0].panel_ips.contains("10.0.0.1"),
+            "persisted resolved IPs render even with an empty display cache"
         );
         assert!(
             !built[1].panel_show_ips,
@@ -3381,16 +3367,15 @@ mod tests {
     #[test]
     fn panel_height_is_capped_at_eight_sub_rows() {
         let capped = sample_row(true, (0..20).map(|_| sample_panel_row("○")).collect());
-        // 1 + PANEL_MAX_ROWS + 4 + 1 — the row can no longer grow past the
-        // viewport, which used to blank the table when expanded.
-        assert_eq!(capped.height(0), 14);
+        // 8 two-line cards + IPs/borders + gap.
+        assert_eq!(capped.height(0), 21);
         // Shorter lists keep their exact panel height.
         let short = sample_row(true, (0..7).map(|_| sample_panel_row("○")).collect());
-        assert_eq!(short.height(0), 13);
+        assert_eq!(short.height(0), 19);
     }
 
     #[test]
-    fn panel_config_and_delay_keep_a_gap() {
+    fn panel_renders_two_line_variant_card() {
         let theme = crate::ui::theme::load("tokyo-night").unwrap();
         let mut pr = sample_panel_row("●");
         // A config value wider than its 14-cell column (the cell clips it):
@@ -3407,7 +3392,7 @@ mod tests {
             col_xs.push(x);
             x += w;
         }
-        let mut buf = Buffer::empty(Rect::new(0, 0, 120, 20));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 120, 21));
 
         row.render(
             &col_xs,
@@ -3419,10 +3404,15 @@ mod tests {
             120,
         );
 
-        let line: String = (0..120).map(|x| buf[(x, 4)].symbol()).collect();
+        let line1: String = (0..120).map(|x| buf[(x, 3)].symbol()).collect();
+        let line2: String = (0..120).map(|x| buf[(x, 4)].symbol()).collect();
         assert!(
-            line.contains("splithttp/real 1234ms"),
-            "config must not blend into the latency cell: {line:?}"
+            line1.contains("splithttp/reality") && !line1.contains("1234ms"),
+            "line 1 carries config only: {line1:?}"
+        );
+        assert!(
+            line2.contains("real 1234ms"),
+            "line 2 carries the measurement: {line2:?}"
         );
     }
 
@@ -3454,7 +3444,7 @@ mod tests {
             col_xs.push(x);
             x += w;
         }
-        let mut buf = Buffer::empty(Rect::new(0, 0, 120, 20));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 120, 21));
 
         row.render(
             &col_xs,
@@ -3468,7 +3458,7 @@ mod tests {
 
         // Window = panel rows 5..13 (centered on the selected 9): the first
         // visible sub-row line carries row 5's id, not row 0's.
-        let first_line: String = (0..120).map(|x| buf[(x, 4)].symbol()).collect();
+        let first_line: String = (0..120).map(|x| buf[(x, 3)].symbol()).collect();
         assert!(
             first_line.contains("00000005"),
             "window must start at the selected window: {first_line:?}"
@@ -3477,18 +3467,18 @@ mod tests {
             !first_line.contains("00000000"),
             "row 0 must be scrolled out of view: {first_line:?}"
         );
-        // The separator (y0+2 = 3) carries the visible range + total.
-        let separator: String = (0..120).map(|x| buf[(x, 3)].symbol()).collect();
+        // The IPs/header line (y=2) carries the visible range + total.
+        let separator: String = (0..120).map(|x| buf[(x, 2)].symbol()).collect();
         assert!(
             separator.contains("6-13/23"),
             "range label missing: {separator:?}"
         );
-        // The selected sub-row (global 9 → local 4 → y = 8) keeps the reverse
-        // highlight.
-        assert_eq!(buf[(1, 8)].style().bg, Some(ratatui::style::Color::Reset));
-        // Nothing is written at or past the clip line.
+        // The selected sub-row (global 9 -> local 4 -> y = 3 + 4*2) keeps
+        // the reverse highlight.
+        assert_eq!(buf[(1, 11)].style().bg, Some(ratatui::style::Color::Reset));
+        // Nothing is written at or past the clip line (y=20).
         for x in 0..120u16 {
-            assert_eq!(buf[(x, 19)].symbol(), " ");
+            assert_eq!(buf[(x, 20)].symbol(), " ");
         }
     }
 
@@ -3521,22 +3511,17 @@ mod tests {
             40,
         );
 
-        // Panel starts at y=1; sub-rows at y0+3 → sub-row 0 at y=4, sub-row 1
-        // at y=5. x=1 is the panel's first inner cell.
-        // Selected sub-row drops back to the common (terminal-default)
-        // background…
+        // Panel starts at y=1; sub-row 0 spans y=3..5, sub-row 1 y=5..7.
         assert_eq!(
-            buf[(1, 4)].style().bg,
+            buf[(1, 3)].style().bg,
             Some(ratatui::style::Color::Reset),
             "selected sub-row must use the common background (reverse highlight)"
         );
-        // …across the ENTIRE row width, not just written glyphs.
         assert_eq!(
             buf[(13, 4)].style().bg,
             Some(ratatui::style::Color::Reset),
             "reverse highlight must span the full sub-row width"
         );
-        // …the unselected sub-row keeps the panel's highlight background.
         assert_eq!(
             buf[(1, 5)].style().bg,
             Some(theme.color("bg.highlight").into()),
@@ -3568,17 +3553,17 @@ mod tests {
             &col_widths,
             &(0..col_xs.len()).collect::<Vec<_>>(),
             &mut buf,
-            8,
+            9,
             20,
             125,
         );
 
-        // Panel (height 6) sits at y=1..6: bottom-left corner at y=6.
-        assert_eq!(buf[(0, 6)].symbol(), "\u{2570}"); // ╰
-        // y=7 is the blank gap line — the next row must not start there.
-        assert_eq!(buf[(0, 7)].symbol(), " ");
-        // Next row's content starts at y=8, untouched by the panel.
-        assert_eq!(buf[(0, 8)].symbol(), "1");
+        // Panel height 7 sits at y=1..8: bottom-left corner at y=7.
+        assert_eq!(buf[(0, 7)].symbol(), "\u{2570}"); // ╰
+        // y=8 is the blank gap line — the next row must not start there.
+        assert_eq!(buf[(0, 8)].symbol(), " ");
+        // Next row's content starts at y=9, untouched by the panel.
+        assert_eq!(buf[(0, 9)].symbol(), "1");
     }
 
     #[test]
@@ -3683,7 +3668,7 @@ mod tests {
 
         let first = build_display_rows(&refs, 0, &state, theme);
         assert_eq!(first[0].row_style, ThemeStyles::table_row_selected(theme));
-        assert_eq!(first[1].row_style, ThemeStyles::table_row_normal(theme));
+        assert_eq!(first[1].row_style, ThemeStyles::table_row_alt(theme));
 
         // Move the selection: row 0 and row 1 restyle, row 2 is untouched.
         let moved = build_display_rows(&refs, 1, &state, theme);
@@ -4206,6 +4191,35 @@ mod tests {
             line.contains("1 selected"),
             "selection count missing: {line:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn grid_renders_grouped_header_band() {
+        let state = crate::ops::profiles::test_support::test_state(Vec::new()).await;
+        let rows = vec![sample_row(false, vec![])];
+        let area = Rect::new(0, 0, 120, 20);
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_data_grid(
+                    frame,
+                    area,
+                    &rows,
+                    state.selected_index,
+                    &state,
+                    state.theme(),
+                );
+            })
+            .unwrap();
+        let band: String = (0..area.width)
+            .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
+            .collect();
+        assert!(
+            band.contains("Identity"),
+            "identity group missing: {band:?}"
+        );
+        assert!(band.contains("Route"), "route group missing: {band:?}");
     }
 
     #[tokio::test]

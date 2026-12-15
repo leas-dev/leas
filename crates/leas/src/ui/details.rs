@@ -466,6 +466,26 @@ fn render_aggregates(frame: &mut Frame, area: Rect, state: &AppState, theme: &op
     let active = active_buf.put(format_args!("{}", c.active));
     let reliable = reliable_buf.put(format_args!("{}", c.reliable));
     let exit_ips = exit_ips_buf.put(format_args!("{}", c.exit_ips));
+    if area.height < 9 {
+        let view = view_label(state);
+        let mut first = FmtBuf::<192>::default();
+        let mut second = FmtBuf::<128>::default();
+        let partition_text = first.put(format_args!(
+            "DB {total} {view} · proven {proven} · untested {untested} · failed {failed} · other {other}"
+        ));
+        let orthogonal_text = second.put(format_args!(
+            "alive {alive} · active {active} · reliable {reliable} · exit IPs {exit_ips}"
+        ));
+        let style = ThemeStyles::footer_value(theme);
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::styled(partition_text, style),
+                Line::styled(orthogonal_text, style),
+            ]),
+            area,
+        );
+        return;
+    }
 
     lines.push(Line::from(vec![
         Span::styled("DB ", ThemeStyles::container_title(theme)),
@@ -482,7 +502,9 @@ fn render_aggregates(frame: &mut Frame, area: Rect, state: &AppState, theme: &op
     ] {
         lines.push(field(label, value, theme));
     }
-    lines.push(Line::raw(""));
+    if area.height >= 10 {
+        lines.push(Line::raw(""));
+    }
     // Orthogonal block, separated so it cannot be summed into the partition.
     lines.push(field("alive", alive, theme));
     lines.push(field("active", active, theme));
@@ -598,6 +620,25 @@ mod tests {
 
     /// Below 100 cols the sections STACK: the facts first, the aggregate block
     /// after (spec D9).
+    #[tokio::test]
+    async fn stacked_compact_shows_exit_ips() {
+        let state = state_with_aggregates().await;
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 10))
+            .expect("test backend");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &state))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        assert!(out.contains("exit IPs"), "exit IPs clipped:\n{out}");
+    }
+
     #[tokio::test]
     async fn stacked_below_100_cols() {
         let state = state_with_aggregates().await;

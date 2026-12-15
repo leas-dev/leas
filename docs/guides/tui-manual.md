@@ -82,14 +82,13 @@ a rounded panel opens under the row. Domain-name endpoints show an `IPs:` line
 (resolved inbound addresses; `[?]` and an `(x resolve)` hint while unresolved);
 IP-literal endpoints omit it. A per-protocol sub-table follows.
 
-- The sub-table's labels sit on the separator line: `ID`, `Last Seen`,
-  `Last Used`, `Protocol`, `Config`, `Delay`, `MiB/s`, `Traffic`, `Exit IP`,
-  `Flag`, `Stab`, `State`.
-- The panel border widens past the endpoint grid to fit them. On a narrow pane
-  the trailing columns drop whole (never half-drawn) and the border follows the
-  last shown column.
-- At most 8 sub-rows are visible. Longer lists scroll: the window follows the
-  selected sub-row and the separator shows the visible range (`6-13/23`).
+- Each variant renders as a two-line card: marker, id, protocol/config, state
+  and last-seen; then real delay, stability, MiB/s, traffic and exit IP/flag.
+- The panel width fits the table content area; long card text clips at the
+  panel edge rather than painting over the scrollbar.
+- At most 8 cards are visible (fewer when the viewport is short). Longer lists
+  scroll: the window follows the selected card and the range (`6-13/23`) rides
+  the IPs line.
 - `→` lands on the first sub-row; `↑`/`↓` walk the variants. `↑` at the first
   sub-row returns to the endpoint row; `↓` at the last moves to the next
   profile; `↓` from the full row of an expanded endpoint re-enters the
@@ -526,8 +525,9 @@ cancels the whole batch.
 
 ### Tests menu
 
-`t` from the Profiles tab. The top of the menu is the **target editor**; the
-action list below it uses that target, grouped under `Selected`, `Batch`,
+`t` from the Profiles tab. Opens on the first action with a compact
+`Target: <domain> · <n>/7 states` summary; `↑` enters the target editor. The
+action list below the summary is grouped under `Selected`, `Batch`,
 `Maintenance`, and `Danger`.
 
 Target:

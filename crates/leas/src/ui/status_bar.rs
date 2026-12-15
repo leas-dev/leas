@@ -353,17 +353,36 @@ pub(crate) fn fit_hints(hints: &str, budget: usize) -> Cow<'_, str> {
     }
     // Only the truncating path allocates from here on.
     let segments: Vec<&str> = hint_segments(hints).collect();
-    let mut kept: Vec<&str> = Vec::new();
+    let mut kept_flags = vec![false; segments.len()];
     let mut used = 0;
-    for seg in segments.iter().rev() {
+    // Reserve the primary action first so narrow widths never trade Connect
+    // for the trailing Help/Quit groups.
+    for (i, seg) in segments.iter().enumerate() {
+        if seg.contains("Connect") {
+            let cost = crate::ui::textfit::width(seg) + 2;
+            if used + cost <= budget {
+                kept_flags[i] = true;
+                used += cost;
+            }
+        }
+    }
+    for (i, seg) in segments.iter().enumerate().rev() {
+        if kept_flags[i] {
+            continue;
+        }
         let cost = crate::ui::textfit::width(seg) + 2;
         if used + cost > budget {
-            break;
+            continue;
         }
-        kept.push(seg);
+        kept_flags[i] = true;
         used += cost;
     }
-    kept.reverse();
+    let kept: Vec<&str> = segments
+        .iter()
+        .zip(kept_flags.iter())
+        .filter(|(_, k)| **k)
+        .map(|(s, _)| *s)
+        .collect();
     let mut out = String::new();
     for (i, seg) in kept.iter().enumerate() {
         if i > 0 {
@@ -404,6 +423,17 @@ mod tests {
         (0..width)
             .map(|x| buffer[(x, 0)].symbol().to_string())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn narrow_profiles_keeps_connect_before_quit() {
+        let state = crate::ops::profiles::test_support::test_state(vec![
+            crate::ops::profiles::test_support::fake_row(1, "example.com", 1),
+        ])
+        .await;
+        let line = screen_line(80, &state);
+        assert!(line.contains("Connect"), "primary action dropped: {line:?}");
+        assert!(line.contains("Quit"), "quit survived: {line:?}");
     }
 
     #[tokio::test]
