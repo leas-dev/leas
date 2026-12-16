@@ -121,10 +121,6 @@ pub fn with_app_roles(mut theme: Theme) -> Theme {
     // and the settings popup read as slabs of colour.
     theme.register_default_style("app.dialog", OpalineStyle::fg(theme.color("text.primary")));
     theme.register_default_style(
-        "app.table_row_alt",
-        OpalineStyle::fg(theme.color("text.primary")).with_bg(theme.color("bg.panel")),
-    );
-    theme.register_default_style(
         "app.badge",
         OpalineStyle::fg(theme.color("error")).with_bg(theme.color("bg.elevated")),
     );
@@ -171,10 +167,6 @@ impl ThemeStyles {
     #[must_use]
     pub fn table_row_normal(theme: &Theme) -> Style {
         Style::default().fg(theme.color("text.primary").into())
-    }
-    #[must_use]
-    pub fn table_row_alt(theme: &Theme) -> Style {
-        theme.style("app.table_row_alt").into()
     }
     #[must_use]
     pub fn table_row_connected(theme: &Theme) -> Style {

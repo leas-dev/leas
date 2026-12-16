@@ -114,8 +114,6 @@ pub struct DataTable<'a, R: DataTableRow> {
     /// Positional -> logical column id (default identity).
     pub order: &'a [usize],
     pub selection_style: Style,
-    /// Optional faint alternate-row background for zebra striping.
-    pub alternate_style: Style,
     pub sort_column: Option<usize>,
     pub sort_direction: SortDirection,
     pub column_spacing: u16,
@@ -139,7 +137,6 @@ impl<R: DataTableRow> Default for DataTable<'_, R> {
             rows: &[],
             highlight_style: Style::default().add_modifier(Modifier::REVERSED),
             selection_style: Style::default(),
-            alternate_style: Style::default(),
             sort_column: None,
             sort_direction: SortDirection::Ascending,
             column_spacing: 1,
@@ -163,7 +160,6 @@ impl<'a, R: DataTableRow> DataTable<'a, R> {
             rows,
             highlight_style: Style::new().add_modifier(Modifier::REVERSED),
             selection_style: Style::new(),
-            alternate_style: Style::new(),
             sort_column: None,
             sort_direction: SortDirection::Ascending,
             column_spacing: 1,
@@ -186,12 +182,6 @@ impl<'a, R: DataTableRow> DataTable<'a, R> {
     #[must_use]
     pub const fn selection_style(mut self, style: Style) -> Self {
         self.selection_style = style;
-        self
-    }
-
-    #[must_use]
-    pub const fn alternate_style(mut self, style: Style) -> Self {
-        self.alternate_style = style;
         self
     }
 
@@ -527,12 +517,6 @@ impl<R: DataTableRow> StatefulWidget for DataTable<'_, R> {
                 for row_y in y..row_bottom {
                     for x in content_inner.x..content_inner.right() {
                         buf[(x, row_y)].set_style(self.selection_style);
-                    }
-                }
-            } else if row_idx % 2 == 1 && self.alternate_style != Style::default() {
-                for row_y in y..row_bottom {
-                    for x in content_inner.x..content_inner.right() {
-                        buf[(x, row_y)].set_style(self.alternate_style);
                     }
                 }
             }

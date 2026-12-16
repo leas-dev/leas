@@ -870,7 +870,6 @@ still override them.
 | `table_header` | `app.table_header` (`text.primary` on `bg.selection`, bold) | Grid header row |
 | `table_row_selected` | `selected` | Selected grid row |
 | `table_row_normal` | `text.primary` | Grid rows |
-| `table_row_alt` | `app.table_row_alt` (`text.primary` on `bg.panel`) | Alternating rows |
 | `table_row_connected` | `active_selected` | The connected endpoint's row |
 | `panel_row_selected` | `text.primary`, background reset, bold | Selected sub-row inside an expanded panel |
 | `test_delay_ok` / `test_delay_warn` / `test_delay_bad` | `success_style` / `warning_style` / `error_style` | `Fast`/`Real` delay thresholds |

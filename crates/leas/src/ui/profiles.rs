@@ -1965,7 +1965,6 @@ fn render_data_grid(
     let data_table = DataTable::new(columns, display_rows)
         .highlight_style(ThemeStyles::table_row_selected(theme))
         .selection_style(ThemeStyles::table_row_selected(theme))
-        .alternate_style(ThemeStyles::table_row_alt(theme))
         .column_spacing(1)
         .column_order(order)
         .total_rows(Some(scrollbar_total))
