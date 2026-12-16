@@ -500,18 +500,37 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                 state.log_trace("info", "core::process", "Connected [native]");
                 // Heartbeat: arm, publish the active link, and refresh the
                 // exit baseline through the live session (D8/D9).
-                let _ = state.heartbeat.connected.send_replace(true);
                 // `connected_link` is (protocol, endpoint) by construction;
                 // the actor works in (endpoint, protocol) order, so the pair
                 // is normalized HERE — a swap makes the active-link probe
                 // address a nonexistent link and every check round look
                 // tunnel-dead.
+                let active_pair = state
+                    .connected_link
+                    .map(|(protocol, endpoint)| (endpoint, protocol));
+                // Publish the pair BEFORE the watch value: a waiter woken by
+                // `changed()` must already observe the pair it waits for.
                 *state
                     .heartbeat
                     .active
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    state.connected_link.map(|(protocol, endpoint)| (endpoint, protocol));
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = active_pair;
+                let switch_owned = state
+                    .heartbeat
+                    .pending_switch
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .is_some_and(|pending| Some(pending) == active_pair);
+                let _ = state.heartbeat.connected.send_replace(true);
+                // A session Heartbeat started must not invalidate its own round;
+                // any other session is a USER action and aborts stale rounds.
+                if !switch_owned {
+                    state
+                        .heartbeat
+                        .generation
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 crate::ops::heartbeat::spawn_baseline_refresh(state);
             }
             CoreEvent::Disconnected => {
@@ -542,10 +561,18 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                         .baseline
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                    state
+                    let switch_owned = state
                         .heartbeat
-                        .generation
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        .pending_switch
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_some();
+                    if !switch_owned {
+                        state
+                            .heartbeat
+                            .generation
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     state.log_trace("info", "core::process", "Core process stopped");
                 }
             }
@@ -569,10 +596,19 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                     .baseline
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                state
+                let switch_owned = state
                     .heartbeat
-                    .generation
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    .pending_switch
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .is_some();
+                if !switch_owned {
+                    state
+                        .heartbeat
+                        .generation
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 state.log_trace(
                     "error",
                     "core::process",
@@ -951,9 +987,22 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                                 // MISS a sample here, never double one.
                                 if sample {
                                     let ok = error.is_none();
+                                    // READ-MODIFY-WRITE over STAGED state: the
+                                    // drain removes entries, so a snapshot-only
+                                    // append drops a sample another producer
+                                    // already staged (batch/heartbeat race).
+                                    let staged = writer
+                                        .get(&(
+                                            ProtocolId::new(protocol_id),
+                                            EndpointId::new(endpoint_id),
+                                            LinkGroups::STAB,
+                                        ))
+                                        .map(|row| (row.link.stab_mask, row.link.stab_len));
+                                    let (base_mask, base_len) =
+                                        staged.unwrap_or((link.stab_mask, link.stab_len));
                                     let (mask, len) = leas_db::endpoint_rank::append_sample(
-                                        link.stab_mask.cast_unsigned(),
-                                        u8::try_from(link.stab_len.clamp(
+                                        base_mask.cast_unsigned(),
+                                        u8::try_from(base_len.clamp(
                                             0,
                                             i64::from(leas_db::endpoint_rank::STAB_WINDOW),
                                         ))
@@ -1046,13 +1095,16 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                             "heartbeat result for an off-page link could not load the row"
                         ),
                     }
-                    state
-                        .heartbeat
-                        .owned_probes
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&(endpoint_id, protocol_id));
                 }
+                // Ownership ends with ANY result for the pair, on-page or
+                // off-page: a lingering entry would mark a later unrelated
+                // probe as Heartbeat-owned and double-stage its sample.
+                state
+                    .heartbeat
+                    .owned_probes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&(endpoint_id, protocol_id));
                 // Heartbeat probe ticket: the actor waits on this report.
                 let ticket = state
                     .heartbeat
@@ -1380,6 +1432,16 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                     "tui::ops::heartbeat",
                     &format!("switching to endpoint {endpoint_id} protocol {protocol_id}"),
                 );
+                // Attribute the coming teardown/connect to Heartbeat: its
+                // session events must not bump the USER generation and
+                // invalidate this very round (one round may try several
+                // candidates).
+                *state
+                    .heartbeat
+                    .pending_switch
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((endpoint_id, protocol_id));
                 // The candidate need not be on the loaded page (the page is a
                 // ≤200-row window): load the row from the DB and connect the
                 // EXPLICIT link.
@@ -1392,12 +1454,28 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                     Ok(rows) => {
                         if let Some(row) = rows.into_iter().next() {
                             let pid = leas_db::models::ProtocolId::new(protocol_id);
-                            if let Some(protocol) = row.protocols.get(&pid) {
+                            let purged = row
+                                .links
+                                .iter()
+                                .find(|l| l.protocol_id == pid)
+                                .is_none_or(|link| link.purge_reason.is_some());
+                            if purged {
+                                state.log_trace(
+                                    "warn",
+                                    "tui::ops::heartbeat",
+                                    "switch aborted: the candidate is gone or purged",
+                                );
+                                *state
+                                    .heartbeat
+                                    .pending_switch
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                            } else if let Some(protocol) = row.protocols.get(&pid) {
                                 let proto_kind = protocol.proto_kind;
                                 let endpoint = row.endpoint.clone();
                                 let addresses = row.resolved_ips.clone();
                                 // Spec §4.4 order: disconnect, pin, connect.
-                                state.disconnect();
+                                crate::ops::connect::disconnect_for_switch(state);
                                 let pinned = crate::ops::profiles::set_protocol_default(
                                     state, endpoint_id, protocol_id,
                                 )
@@ -1418,6 +1496,11 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                                     "tui::ops::heartbeat",
                                     "switch aborted: the protocol row is gone",
                                 );
+                                *state
+                                    .heartbeat
+                                    .pending_switch
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                             }
                         } else {
                             state.log_trace(
@@ -1425,13 +1508,25 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                                 "tui::ops::heartbeat",
                                 "switch aborted: the endpoint row is gone",
                             );
+                            *state
+                                .heartbeat
+                                .pending_switch
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                         }
                     }
-                    Err(e) => state.log_trace(
-                        "error",
-                        "tui::ops::heartbeat",
-                        &format!("switch aborted: candidate load failed: {e}"),
-                    ),
+                    Err(e) => {
+                        state.log_trace(
+                            "error",
+                            "tui::ops::heartbeat",
+                            &format!("switch aborted: candidate load failed: {e}"),
+                        );
+                        *state
+                            .heartbeat
+                            .pending_switch
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    }
                 }
             }
             CoreEvent::HostFeaturesLoaded(checker) => {
@@ -1807,11 +1902,37 @@ pub(crate) fn drain_pending_stats_updates(state: &mut AppState) -> Vec<ProfileSt
                     touched.push(link);
                 }
             }
+            // A queued probe request dies with the session: report it so the
+            // actor does not wait out its whole budget.
+            CoreEvent::HeartbeatProbeRequest {
+                endpoint_id,
+                protocol_id,
+            } => {
+                let key = (endpoint_id, protocol_id);
+                let ticket = state
+                    .heartbeat
+                    .pending_probes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+                if let Some(tx) = ticket {
+                    let _ = tx.send(crate::ops::heartbeat::ProbeReport {
+                        ok: false,
+                        exit: None,
+                        error: Some("session ended before the probe ran".to_string()),
+                    });
+                }
+                state
+                    .heartbeat
+                    .owned_probes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+            }
             // Session-scoped: dropped at the disconnect boundary.
             CoreEvent::Connected
             | CoreEvent::Disconnected
             | CoreEvent::Error(_)
-            | CoreEvent::HeartbeatProbeRequest { .. }
             | CoreEvent::HeartbeatSwitch { .. } => {}
             other => non_stats.push(other),
         }

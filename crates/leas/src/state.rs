@@ -120,11 +120,16 @@ pub struct HeartbeatRuntime {
     /// Publish of the session's connected state, so the actor arms and
     /// disarms without polling.
     pub connected: tokio::sync::watch::Sender<bool>,
-    /// Monotonic session generation: bumped on every Connected/Disconnected/
-    /// Error and on a user disconnect. The actor snapshots it before a switch
-    /// so a user action mid-round aborts the stale decision, and the switch
-    /// handler ignores a request from an older generation.
+    /// Monotonic USER session generation: bumped by a manual connect intent, a
+    /// manual disconnect, and session loss. Heartbeat's own switch does not
+    /// bump it (it sets `pending_switch` first), so one round can try several
+    /// candidates while a user action still aborts it.
     pub generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The `(endpoint, protocol)` Heartbeat is switching to during the current
+    /// teardown/connect, if any. Session events consult it to attribute
+    /// themselves to the switch instead of the user.
+    pub pending_switch:
+        std::sync::Arc<std::sync::Mutex<Option<(i64, i64)>>>,
     /// Links whose probe the actor OWNS even after its ticket times out: the
     /// late result still stages RESULT+STAB off-page (ownership is a set, not
     /// the ticket's presence).
@@ -141,6 +146,7 @@ impl Default for HeartbeatRuntime {
             config: std::sync::Arc::default(),
             connected: tokio::sync::watch::channel(false).0,
             generation: std::sync::Arc::default(),
+            pending_switch: std::sync::Arc::default(),
             owned_probes: std::sync::Arc::default(),
         }
     }

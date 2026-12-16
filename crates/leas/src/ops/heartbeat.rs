@@ -325,6 +325,17 @@ pub(crate) async fn observe_identity(
 pub struct ObservedExit {
     pub ip: IpAddr,
     pub identity: Identity,
+    /// True when the exit came from the link's STORED `latency.ip` because no
+    /// provider answered (D9): decision lines say so.
+    pub stale: bool,
+}
+
+impl ObservedExit {
+    /// ` (stale)` marker for decision lines.
+    #[must_use]
+    pub(crate) const fn origin(&self) -> &'static str {
+        if self.stale { " (stale)" } else { "" }
+    }
 }
 
 // ── Probe tickets ───────────────────────────────────────────────────────
@@ -375,6 +386,10 @@ async fn probe_link(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&(endpoint_id, protocol_id));
+        let _ = owned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(endpoint_id, protocol_id));
         return ProbeReport {
             ok: false,
             exit: None,
@@ -383,6 +398,10 @@ async fn probe_link(
     }
     let Ok(Some(report)) = tokio::time::timeout(PROBE_WAIT, rx.recv()).await else {
         let _ = probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(endpoint_id, protocol_id));
+        let _ = owned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&(endpoint_id, protocol_id));
@@ -431,12 +450,20 @@ async fn fetch_exit_via_proxy(
 /// with its identity. Falls back to the link's persisted exit IP when every
 /// provider is blocked (spec D9).
 pub(crate) fn spawn_baseline_refresh(state: &crate::AppState) {
+    // An inert actor needs no baseline; without this guard every connect pays
+    // a provider fetch for a feature the user never enabled.
+    if !state.config.heartbeat.enabled {
+        return;
+    }
     let Some(proxy) = state.live_proxy.get() else {
         return;
     };
     // The connected link need not be on the loaded page (Heartbeat switches
     // off-page candidates), so the fallback exit is read from the DB by id.
     let connected = state.connected_link;
+    let generation = Arc::clone(&state.heartbeat.generation);
+    let gen_at_spawn = generation.load(std::sync::atomic::Ordering::Relaxed);
+    let active_slot = Arc::clone(&state.heartbeat.active);
     let db = Arc::clone(&state.db);
     let provider = state.config.speed_test.ip_provider;
     let timeout = *state.config.speed_test.real_ping_timeout_secs;
@@ -460,16 +487,18 @@ pub(crate) fn spawn_baseline_refresh(state: &crate::AppState) {
                     .and_then(exit_ip);
             }
         }
-        let exit = fetch_exit_via_proxy(&proxy, provider, timeout)
-            .await
-            .or(fallback);
+        let fetched = fetch_exit_via_proxy(&proxy, provider, timeout).await;
+        let from_store = fetched.is_none();
+        let exit = fetched.or(fallback);
         let Some(ip) = exit else {
             // No stale baseline may survive a session that could not observe
             // its own exit: a restricted policy then stays put instead of
             // comparing against the previous link's identity.
-            *baseline
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            if generation.load(std::sync::atomic::Ordering::Relaxed) == gen_at_spawn {
+                *baseline
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
             tracing::warn!(
                 target: "tui::ops::heartbeat",
                 "baseline unknown: no exit-IP provider answered and the link has no stored exit"
@@ -478,14 +507,33 @@ pub(crate) fn spawn_baseline_refresh(state: &crate::AppState) {
         };
         // mmdb work (and the 70 MB city artifact download) is only worth it
         // when a restricted policy will read the identity.
+        // A refresh that outlived its session must never overwrite the new
+        // session's baseline (rapid A->B reconnect, or a switch mid-fetch).
+        let still_current = || {
+            generation.load(std::sync::atomic::Ordering::Relaxed) == gen_at_spawn
+                && *active_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    == connected.map(|(protocol, endpoint)| (endpoint, protocol))
+        };
+        if !still_current() {
+            return;
+        }
         let identity = if restricted {
             observe_identity(ip, geo.as_deref(), asn.as_deref()).await
         } else {
             Identity::default()
         };
+        if !still_current() {
+            return;
+        }
         *baseline
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ObservedExit { ip, identity });
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ObservedExit {
+            ip,
+            identity,
+            stale: from_store,
+        });
     });
 }
 
@@ -521,6 +569,7 @@ async fn write_cursor(db: &leas_db::Database, offset: usize) {
 /// unchanged (spec D12). Never zero.
 #[must_use]
 pub(crate) fn effective_batch_concurrency(configured: usize, hb: &HeartbeatConfig) -> usize {
+    let hb = hb.clamped();
     let reserved = if hb.enabled {
         hb.reserved_slots as usize
     } else {
@@ -570,6 +619,7 @@ async fn candidates(
     baseline: Option<&ObservedExit>,
     geo: Option<&leas_geoip::GeoIp>,
     asn: Option<&leas_geoip::AsnDb>,
+    active: Option<(i64, i64)>,
 ) -> (Vec<Candidate>, usize) {
     use leas_db::profiles_query::{PageRequest, PageSort};
     if policy.is_restricted() && baseline.is_none() {
@@ -595,6 +645,9 @@ async fn candidates(
             limit: window.max(1),
         };
         let Ok(page) = db.profiles_page(&request).await else {
+            // A read failure must not move the cursor: the window was never
+            // examined.
+            next = offset;
             break;
         };
         let total = usize::try_from(page.total).unwrap_or(usize::MAX);
@@ -611,6 +664,7 @@ async fn candidates(
             .load_page_projection(&page.ids, leas_linkstate::LinkDomain::Active)
             .await
         else {
+            next = off;
             break;
         };
         for row in rows {
@@ -618,6 +672,10 @@ async fn candidates(
             continue;
         };
         if link.purge_reason.is_some() {
+            continue;
+        }
+        // The link we are already on is not a switch target.
+        if active.is_some_and(|(endpoint, _)| endpoint == row.endpoint.id.get()) {
             continue;
         }
         let candidate = Candidate {
@@ -648,6 +706,20 @@ async fn candidates(
 
 // ── Actor ───────────────────────────────────────────────────────────────
 
+/// Whether the round's session changed under it (user connect/stop or a dead
+/// tunnel). Any change aborts the decision.
+fn round_changed(
+    generation: &Arc<std::sync::atomic::AtomicU64>,
+    live: &crate::state::LiveProxy,
+    proxy: &crate::state::ProxyEndpoint,
+    gen0: u64,
+    connected: &tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    generation.load(std::sync::atomic::Ordering::Relaxed) != gen0
+        || live.get().as_ref() != Some(proxy)
+        || !*connected.borrow()
+}
+
 /// Wait until the session reports Connected AND the active pair is the
 /// candidate we asked for, bounded. A manual connect elsewhere during the
 /// switch therefore cannot be mistaken for our success.
@@ -673,8 +745,15 @@ async fn wait_switch_active(
     }
     let waited = tokio::time::timeout(budget, async {
         loop {
-            if connected.changed().await.is_err() {
-                return false;
+            tokio::select! {
+                changed = connected.changed() => {
+                    if changed.is_err() {
+                        return false;
+                    }
+                }
+                // Safety poll: a wakeup that races the pair write must not
+                // cost the whole budget.
+                () = tokio::time::sleep(Duration::from_millis(500)) => {}
             }
             if matches(connected, active, expected) {
                 return true;
@@ -771,16 +850,22 @@ async fn actor_loop(
         let Some(proxy) = live.get() else {
             continue;
         };
+        // Snapshot the USER generation at the round's start: a manual connect
+        // or stop anywhere in the round aborts it (spec §5).
+        let gen0 = generation.load(std::sync::atomic::Ordering::Relaxed);
         let urls = conf.usable_check_urls();
         let timeout = Duration::from_secs(conf.check_timeout_secs);
         let first = run_check_round(&urls, timeout, Some(&proxy)).await;
-        if !first.all_failed() {
+        if !first.all_failed() || round_changed(&generation, &live, &proxy, gen0, &connected) {
             backoff = Duration::from_secs(60);
             continue;
         }
         tokio::time::sleep(CONFIRM_DELAY).await;
+        if round_changed(&generation, &live, &proxy, gen0, &connected) {
+            continue;
+        }
         let second = run_check_round(&urls, timeout, Some(&proxy)).await;
-        if !second.all_failed() {
+        if !second.all_failed() || round_changed(&generation, &live, &proxy, gen0, &connected) {
             backoff = Duration::from_secs(60);
             continue;
         }
@@ -808,7 +893,11 @@ async fn actor_loop(
                     *baseline
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(ObservedExit { ip: exit, identity });
+                        Some(ObservedExit {
+                        ip: exit,
+                        identity,
+                        stale: false,
+                    });
                 }
                 log(
                     &events,
@@ -841,12 +930,22 @@ async fn actor_loop(
                     base.identity = identity;
                 }
             }
-            if policy == SwitchPolicy::SameAsn && asn.is_none() {
+            if policy == SwitchPolicy::SameAsn
+                && baseline
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .is_none_or(|base| base.identity.asn.is_none())
+            {
+                let path = asn
+                    .as_ref()
+                    .map_or_else(|| "GeoLite2-ASN.mmdb".to_string(), |db| db.path().display().to_string());
                 log(
                     &events,
                     "warn",
-                    "heartbeat: GeoLite2-ASN.mmdb is unavailable; Same ASN cannot be satisfied"
-                        .to_string(),
+                    format!(
+                        "heartbeat: no ASN identity available ({path}); Same ASN cannot be satisfied"
+                    ),
                 );
             }
         }
@@ -854,8 +953,10 @@ async fn actor_loop(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let gen0 = generation.load(std::sync::atomic::Ordering::Relaxed);
         let offset = read_cursor(&db).await;
+        let active_snapshot = *active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (found, next) = candidates(
             &db,
             offset,
@@ -864,9 +965,9 @@ async fn actor_loop(
             base.as_ref(),
             geo.as_deref(),
             asn.as_deref(),
+            active_snapshot,
         )
         .await;
-        write_cursor(&db, next).await;
         let mut switched = false;
         for candidate in found.into_iter().take(conf.attempt_cap as usize) {
             // A user action (disconnect/reconnect) mid-round aborts the
@@ -920,12 +1021,13 @@ async fn actor_loop(
                         &events,
                         "info",
                         format!(
-                            "heartbeat: candidate {}:{} rejected by policy {}: {} -> {}",
+                            "heartbeat: candidate {}:{} rejected by policy {}: {} -> {}{}",
                             candidate.endpoint_id,
                             candidate.protocol_id,
                             policy,
                             base.identity.describe(),
-                            identity.describe()
+                            identity.describe(),
+                            base.origin()
                         ),
                     );
                     continue;
@@ -980,16 +1082,18 @@ async fn actor_loop(
                     Some(ObservedExit {
                         ip: exit,
                         identity: identity.clone(),
+                        stale: false,
                     });
                 let decision = base.as_ref().map_or_else(
                     || format!("heartbeat: switched -> {exit}"),
                     |base| {
                         format!(
-                            "heartbeat: switched {} -> {} ({} -> {})",
+                            "heartbeat: switched {} -> {} ({} -> {}){}",
                             base.ip,
                             exit,
                             base.identity.describe(),
-                            identity.describe()
+                            identity.describe(),
+                            base.origin()
                         )
                     },
                 );
@@ -998,6 +1102,9 @@ async fn actor_loop(
                 break;
             }
         }
+        // Persist the window only after every attempt in it settled, so an
+        // aborted round does not skip unexamined rows.
+        write_cursor(&db, next).await;
         if switched {
             backoff = Duration::from_secs(60);
             continue;
@@ -1122,6 +1229,7 @@ mod transport_tests {
                 country: Some("US".into()),
                 continent: Some("NA".into()),
             },
+            stale: false,
         };
         let same = Identity {
             asn: Some(1),
@@ -1207,7 +1315,7 @@ mod candidate_tests {
         persist(&db, &purged, pid3).await;
 
         let (found, next) =
-            candidates(&db, 0, 10, SwitchPolicy::Unrestricted, None, None, None).await;
+            candidates(&db, 0, 10, SwitchPolicy::Unrestricted, None, None, None, None).await;
         let ids: Vec<i64> = found.iter().map(|c| c.endpoint_id).collect();
         assert_eq!(
             ids,
@@ -1239,6 +1347,7 @@ mod candidate_tests {
                 country: None,
                 continent: None,
             },
+            stale: false,
         };
         let (found, _) = candidates(
             &db,
@@ -1246,6 +1355,7 @@ mod candidate_tests {
             10,
             SwitchPolicy::SameAsn,
             Some(&baseline),
+            None,
             None,
             None,
         )

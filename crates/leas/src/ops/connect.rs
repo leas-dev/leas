@@ -77,6 +77,17 @@ fn connect_to_profile_with_gate(state: &mut AppState, endpoint_id: i64, enforce_
     if state.connecting {
         return;
     }
+    if enforce_gate {
+        // A newer connect intent supersedes an older pending verification:
+        // otherwise the older probe's success would auto-connect a link the
+        // user already navigated away from. The intent also bumps the USER
+        // generation, aborting a Heartbeat round that was about to switch.
+        state.heartbeat.pending_activation.clear();
+        state
+            .heartbeat
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if enforce_gate
         && let Some(row) = state
             .endpoints
@@ -343,6 +354,24 @@ pub(crate) fn connect_selected(
 
 /// Disconnect the currently running core.
 pub fn disconnect(state: &mut AppState) {
+    // A user stop cancels a Heartbeat switch in flight: it owns the pending
+    // flag, so clearing it here makes the switch's session events count as
+    // user actions and bump the generation.
+    *state
+        .heartbeat
+        .pending_switch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    disconnect_inner(state, false);
+}
+
+/// The Heartbeat switch's own teardown: attributes the session events to the
+/// switch (no USER generation bump) instead of cancelling itself.
+pub(crate) fn disconnect_for_switch(state: &mut AppState) {
+    disconnect_inner(state, true);
+}
+
+fn disconnect_inner(state: &mut AppState, switch_owned: bool) {
     // Flush the final traffic delta: a poller tick landing just before the
     // stop can still sit in the event channel, unprocessed (the event loop
     // drains once per frame). Accumulate those deltas into the owning link
@@ -393,8 +422,9 @@ pub fn disconnect(state: &mut AppState) {
     state.live_proxy.clear();
     state.heartbeat.pending_activation.clear();
     // A user stop disarms Heartbeat even if the session task swallows its own
-    // Disconnected: publish, clear the active pair and the baseline, and bump
-    // the generation so a stale switch request is ignored.
+    // Disconnected: publish, clear the active pair and the baseline. The
+    // generation counts USER actions only, so Heartbeat's own switch
+    // teardown (pending_switch set) must not bump it.
     let _ = state.heartbeat.connected.send_replace(false);
     *state
         .heartbeat
@@ -406,10 +436,12 @@ pub fn disconnect(state: &mut AppState) {
         .baseline
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    state
-        .heartbeat
-        .generation
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !switch_owned {
+        state
+            .heartbeat
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     state.connected_protocol_id = None;
     state.connected_link = None;
     state.pending_link_alive = None;

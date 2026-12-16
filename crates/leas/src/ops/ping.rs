@@ -320,6 +320,17 @@ pub(crate) fn start_real_ping_selected(
     if state.testing_profiles.contains(&(endpoint_id, protocol_id)) {
         return false;
     }
+    // An off-page row may carry no persisted address even though its host IS
+    // an IP literal: probe the literal rather than dialing nothing.
+    let addresses = if addresses.is_empty() {
+        endpoint
+            .dns_name()
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map_or_else(Vec::new, |ip| vec![ip])
+    } else {
+        addresses
+    };
 
     let tx = match &state.core_event_tx {
         Some(tx) => tx.clone(),
