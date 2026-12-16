@@ -10,6 +10,7 @@ pub mod fast_perc;
 pub mod forms;
 pub mod geo_dataset;
 pub mod geo_ruleset;
+pub mod heartbeat;
 pub mod import_export;
 pub mod ip_provider;
 pub mod npvt;
@@ -23,5 +24,6 @@ pub use app_config::{
 pub use duration_or_secs::{DurationOrSecs, format_duration, parse_duration};
 pub use geo_dataset::GeoDataset;
 pub use geo_ruleset::{GeoCountry, RulesetMode};
+pub use heartbeat::{HeartbeatConfig, SwitchPolicy};
 pub use import_export::{ValidationSettings, ValidationSummary, profile_user_id};
 pub use ip_provider::IpProvider;

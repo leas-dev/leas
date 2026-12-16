@@ -51,6 +51,9 @@ pub struct AppConfig {
     pub import: ImportConfig,
     #[serde(default)]
     pub filters: FilterConfig,
+    /// Heartbeat liveness loop and switch policy. Inert by default.
+    #[serde(default)]
+    pub heartbeat: crate::HeartbeatConfig,
 }
 
 /// Ceilings on ONE subscription feed.
