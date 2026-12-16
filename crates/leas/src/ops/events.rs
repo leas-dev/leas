@@ -1485,21 +1485,11 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                                 let proto_kind = protocol.proto_kind;
                                 let endpoint = row.endpoint.clone();
                                 let addresses = row.resolved_ips.clone();
-                                // Spec §4.4 order: disconnect, pin, connect.
+                                // Disconnect, then connect the EXPLICIT link.
+                                // No manual-protocol pin: that is a durable
+                                // USER preference, and a Heartbeat switch must
+                                // not silently rewrite it.
                                 crate::ops::connect::disconnect_for_switch(state);
-                                let pinned = crate::ops::profiles::set_protocol_default(
-                                    state,
-                                    endpoint_id,
-                                    protocol_id,
-                                )
-                                .await;
-                                if !pinned {
-                                    state.log_trace(
-                                        "warn",
-                                        "tui::ops::heartbeat",
-                                        "switch continues without a persisted protocol pin",
-                                    );
-                                }
                                 crate::ops::connect::connect_selected(
                                     state, endpoint, addresses, pid, proto_kind,
                                 );
@@ -2789,6 +2779,108 @@ mod tests {
                 > before,
             "an unclaimed session ends the round"
         );
+    }
+
+    /// A failed switch connect is Heartbeat's own; only an unclaimed Error
+    /// bumps the USER generation.
+    #[tokio::test]
+    async fn error_attribution_splits_switch_from_user() {
+        let (mut state, tx) = event_state().await;
+        *state
+            .heartbeat
+            .pending_switch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((1, 2));
+        let before = state
+            .heartbeat
+            .generation
+            .load(std::sync::atomic::Ordering::Relaxed);
+        tx.send(CoreEvent::Error("switch failed".to_string()))
+            .await
+            .unwrap();
+        poll_core_events(&mut state).await;
+        assert_eq!(
+            state
+                .heartbeat
+                .generation
+                .load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "a failed switch must not abort its own round"
+        );
+        assert!(
+            state
+                .heartbeat
+                .pending_switch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "the claim is consumed"
+        );
+
+        tx.send(CoreEvent::Error("user session died".to_string()))
+            .await
+            .unwrap();
+        poll_core_events(&mut state).await;
+        assert!(
+            state
+                .heartbeat
+                .generation
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > before,
+            "an unclaimed error is a user session change"
+        );
+    }
+
+    /// The switch's own teardown keeps the round generation; a user stop
+    /// bumps it.
+    #[tokio::test]
+    async fn switch_teardown_keeps_the_generation_user_stop_bumps_it() {
+        let (mut state, _tx) = event_state().await;
+        let before = state
+            .heartbeat
+            .generation
+            .load(std::sync::atomic::Ordering::Relaxed);
+        crate::ops::connect::disconnect_for_switch(&mut state);
+        assert_eq!(
+            state
+                .heartbeat
+                .generation
+                .load(std::sync::atomic::Ordering::Relaxed),
+            before
+        );
+        state.disconnect();
+        assert!(
+            state
+                .heartbeat
+                .generation
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > before
+        );
+    }
+
+    /// A queued Heartbeat probe request that dies with the session must report
+    /// a refusal, not strand the actor until its budget expires.
+    #[tokio::test]
+    async fn a_drained_probe_request_reports_a_refusal() {
+        let (mut state, tx) = event_state().await;
+        let (ticket_tx, mut ticket_rx) = tokio::sync::mpsc::unbounded_channel();
+        state
+            .heartbeat
+            .pending_probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((5, 6), ticket_tx);
+        tx.send(CoreEvent::HeartbeatProbeRequest {
+            endpoint_id: 5,
+            protocol_id: 6,
+        })
+        .await
+        .unwrap();
+        let touched = drain_pending_stats_updates(&mut state);
+        assert!(touched.is_empty());
+        let report = ticket_rx.recv().await.expect("the ticket is answered");
+        assert!(!report.ok);
+        assert!(report.error.is_some());
     }
 
     /// A user disconnect cancels a switch in flight and bumps the generation.

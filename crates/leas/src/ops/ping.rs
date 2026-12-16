@@ -6905,6 +6905,52 @@ mod offpage_probe_tests {
 
     use crate::ops::profiles::test_support::fake_row;
 
+    /// A link with no destination address must REPORT that instead of dialing
+    /// nothing and leaving the caller's ticket to time out.
+    #[tokio::test]
+    async fn an_addressless_probe_reports_instead_of_dialing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            leas_db::Database::open(dir.path().join("t.db"))
+                .await
+                .unwrap(),
+        );
+        let mut state = crate::AppState::new(db, AppConfig::default()).await;
+        state.endpoints.clear();
+        let row = fake_row(9, "10.0.0.1", 1);
+        let pid = row.links[0].protocol_id;
+        let (ticket_tx, mut ticket_rx) = tokio::sync::mpsc::unbounded_channel();
+        state
+            .heartbeat
+            .pending_probes
+            .lock()
+            .unwrap()
+            .insert((9, pid.get()), ticket_tx);
+
+        super::start_real_ping_selected(&mut state, row.endpoint, Vec::new(), pid);
+
+        let report = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let _ = state.poll_core_events().await;
+                if let Ok(Some(report)) = ticket_rx.try_recv().map(Some) {
+                    return report;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the refusal is reported");
+        assert!(!report.ok);
+        assert!(
+            report
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("no destination address")),
+            "{report:?}"
+        );
+        assert!(state.testing_profiles.is_empty(), "the probe settled");
+    }
+
     /// Heartbeat's candidate lives outside the loaded page (the page is a
     /// ≤200-row window). The explicit-link probe must run and report anyway;
     /// a page-scoped lookup would log "Profile not found" and strand the
