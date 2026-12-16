@@ -485,11 +485,18 @@ pub(crate) fn spawn_baseline_refresh(state: &crate::AppState) {
         let fetched = fetch_exit_via_proxy(&proxy, provider, timeout).await;
         let from_store = fetched.is_none();
         let exit = fetched.or(fallback);
+        // A refresh that outlived its session must never touch the new
+        // session's baseline: the pair decides, not just the generation (a
+        // Heartbeat switch does not bump the USER generation).
+        let still_current = || {
+            generation.load(std::sync::atomic::Ordering::Relaxed) == gen_at_spawn
+                && *active_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    == connected.map(|(protocol, endpoint)| (endpoint, protocol))
+        };
         let Some(ip) = exit else {
-            // No stale baseline may survive a session that could not observe
-            // its own exit: a restricted policy then stays put instead of
-            // comparing against the previous link's identity.
-            if generation.load(std::sync::atomic::Ordering::Relaxed) == gen_at_spawn {
+            if still_current() {
                 *baseline
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -502,15 +509,6 @@ pub(crate) fn spawn_baseline_refresh(state: &crate::AppState) {
         };
         // mmdb work (and the 70 MB city artifact download) is only worth it
         // when a restricted policy will read the identity.
-        // A refresh that outlived its session must never overwrite the new
-        // session's baseline (rapid A->B reconnect, or a switch mid-fetch).
-        let still_current = || {
-            generation.load(std::sync::atomic::Ordering::Relaxed) == gen_at_spawn
-                && *active_slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    == connected.map(|(protocol, endpoint)| (endpoint, protocol))
-        };
         if !still_current() {
             return;
         }
@@ -721,21 +719,26 @@ fn round_changed(
 async fn wait_switch_active(
     connected: &mut tokio::sync::watch::Receiver<bool>,
     active: &Arc<std::sync::Mutex<Option<(i64, i64)>>>,
+    generation: &Arc<std::sync::atomic::AtomicU64>,
+    gen0: u64,
     expected: (i64, i64),
     budget: Duration,
 ) -> bool {
     fn matches(
         connected: &tokio::sync::watch::Receiver<bool>,
         active: &Arc<std::sync::Mutex<Option<(i64, i64)>>>,
+        generation: &Arc<std::sync::atomic::AtomicU64>,
+        gen0: u64,
         expected: (i64, i64),
     ) -> bool {
-        *connected.borrow()
+        generation.load(std::sync::atomic::Ordering::Relaxed) == gen0
+            && *connected.borrow()
             && *active
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 == Some(expected)
     }
-    if matches(connected, active, expected) {
+    if matches(connected, active, generation, gen0, expected) {
         return true;
     }
     let waited = tokio::time::timeout(budget, async {
@@ -750,7 +753,7 @@ async fn wait_switch_active(
                 // cost the whole budget.
                 () = tokio::time::sleep(Duration::from_millis(500)) => {}
             }
-            if matches(connected, active, expected) {
+            if matches(connected, active, generation, gen0, expected) {
                 return true;
             }
         }
@@ -964,6 +967,8 @@ async fn actor_loop(
         )
         .await;
         let mut switched = false;
+        let mut aborted = false;
+        let window_len = found.len();
         for candidate in found.into_iter().take(conf.attempt_cap as usize) {
             // A user action (disconnect/reconnect) mid-round aborts the
             // decision: never fight the user's network choice.
@@ -1047,10 +1052,19 @@ async fn actor_loop(
                 .await
                 .is_err()
             {
+                aborted = true;
                 break;
             }
             let expected = (candidate.endpoint_id, candidate.protocol_id);
-            if wait_switch_active(&mut connected, &active, expected, Duration::from_secs(20)).await
+            if wait_switch_active(
+                &mut connected,
+                &active,
+                &generation,
+                gen0,
+                expected,
+                Duration::from_secs(20),
+            )
+            .await
             {
                 // An unhealthy new link is not a success: try the next one
                 // now rather than after a whole interval.
@@ -1060,11 +1074,11 @@ async fn actor_loop(
                         .all_failed(),
                     None => true,
                 };
-                if !healthy {
+                if !healthy || generation.load(std::sync::atomic::Ordering::Relaxed) != gen0 {
                     log(
                         &events,
                         "warn",
-                        "heartbeat: the new link fails the checks; trying the next candidate"
+                        "heartbeat: the new link is unhealthy or the session changed; trying the next candidate"
                             .to_string(),
                     );
                     continue;
@@ -1094,9 +1108,17 @@ async fn actor_loop(
                 break;
             }
         }
-        // Persist the window only after every attempt in it settled, so an
-        // aborted round does not skip unexamined rows.
-        write_cursor(&db, next).await;
+        // Persist the window only after it settled: an aborted round must not
+        // skip unexamined rows, and a capped window advances by the attempts
+        // it actually made rather than past the unattempted tail.
+        if !aborted {
+            let cap = conf.attempt_cap as usize;
+            if window_len > cap {
+                write_cursor(&db, offset.saturating_add(cap)).await;
+            } else {
+                write_cursor(&db, next).await;
+            }
+        }
         if switched {
             backoff = Duration::from_secs(60);
             continue;
@@ -1217,6 +1239,57 @@ mod transport_tests {
             }
         );
         assert!(!empty.all_failed());
+    }
+
+    /// The switch wait must reject a user session change (generation) and a
+    /// different active pair, even when Connected is true.
+    #[tokio::test]
+    async fn switch_wait_requires_the_round_generation_and_pair() {
+        use super::wait_switch_active;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let active = Arc::new(std::sync::Mutex::new(Some((1, 2))));
+        let generation = Arc::new(AtomicU64::new(5));
+        let _ = tx.send_replace(true);
+        assert!(
+            wait_switch_active(
+                &mut rx,
+                &active,
+                &generation,
+                5,
+                (1, 2),
+                Duration::from_millis(50)
+            )
+            .await
+        );
+        // A user session change bumps the generation and fails the wait.
+        generation.fetch_add(1, Ordering::Relaxed);
+        assert!(
+            !wait_switch_active(
+                &mut rx,
+                &active,
+                &generation,
+                5,
+                (1, 2),
+                Duration::from_millis(50)
+            )
+            .await
+        );
+        // A different active pair fails even at the right generation.
+        generation.store(7, Ordering::Relaxed);
+        *active.lock().unwrap() = Some((9, 9));
+        assert!(
+            !wait_switch_active(
+                &mut rx,
+                &active,
+                &generation,
+                7,
+                (1, 2),
+                Duration::from_millis(50)
+            )
+            .await
+        );
     }
 
     /// The reserved slice comes out of the batch's budget, and an idle

@@ -36,6 +36,17 @@ pub fn connect_to_profile(state: &mut AppState, endpoint_id: i64) {
 /// could connect a DIFFERENT (unverified, possibly purged) link if the
 /// endpoint's selection changed while the probe ran.
 pub async fn connect_verified_link(state: &mut AppState, endpoint_id: i64, protocol_id: i64) {
+    // The verification finished a USER intent: any Heartbeat switch that
+    // started meanwhile is stale, and this session is the user's.
+    *state
+        .heartbeat
+        .pending_switch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    state
+        .heartbeat
+        .generation
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ids = [leas_db::models::EndpointId::new(endpoint_id)];
     let Ok(rows) = state
         .db
@@ -84,19 +95,25 @@ pub async fn connect_verified_link(state: &mut AppState, endpoint_id: i64, proto
 }
 
 fn connect_to_profile_with_gate(state: &mut AppState, endpoint_id: i64, enforce_gate: bool) {
-    if state.connecting {
-        return;
-    }
     if enforce_gate {
         // A newer connect intent supersedes an older pending verification:
         // otherwise the older probe's success would auto-connect a link the
         // user already navigated away from. The intent also bumps the USER
-        // generation, aborting a Heartbeat round that was about to switch.
+        // generation, aborting a Heartbeat round that was about to switch —
+        // even when a connect is already in flight and this call returns.
         state.heartbeat.pending_activation.clear();
+        *state
+            .heartbeat
+            .pending_switch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         state
             .heartbeat
             .generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    if state.connecting {
+        return;
     }
     if enforce_gate
         && let Some(row) = state

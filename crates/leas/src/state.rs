@@ -129,9 +129,9 @@ pub struct HeartbeatRuntime {
     /// teardown/connect, if any. Session events consult it to attribute
     /// themselves to the switch instead of the user.
     pub pending_switch: std::sync::Arc<std::sync::Mutex<Option<(i64, i64)>>>,
-    /// Links whose probe the actor OWNS even after its ticket times out: the
-    /// late result still stages RESULT+STAB off-page (ownership is a set, not
-    /// the ticket's presence).
+    /// Links whose probe the actor owns: the result stages RESULT+STAB
+    /// off-page even when the ticket's wait already returned. Entries are
+    /// removed when the probe settles, is refused, or its wait times out.
     pub owned_probes: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(i64, i64)>>>,
 }
 

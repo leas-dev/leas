@@ -320,17 +320,6 @@ pub(crate) fn start_real_ping_selected(
     if state.testing_profiles.contains(&(endpoint_id, protocol_id)) {
         return false;
     }
-    // An off-page row may carry no persisted address even though its host IS
-    // an IP literal: probe the literal rather than dialing nothing.
-    let addresses = if addresses.is_empty() {
-        endpoint
-            .dns_name()
-            .parse::<std::net::IpAddr>()
-            .ok()
-            .map_or_else(Vec::new, |ip| vec![ip])
-    } else {
-        addresses
-    };
 
     let tx = match &state.core_event_tx {
         Some(tx) => tx.clone(),
@@ -341,6 +330,29 @@ pub(crate) fn start_real_ping_selected(
         .insert((endpoint_id, protocol_id), TestType::RealPing);
     state.testing_profiles.insert((endpoint_id, protocol_id));
     state.mark_rows_dirty(crate::ui::profiles::ROWS_DIRTY_TEST);
+    if addresses.is_empty() {
+        // No persisted address and no literal to parse: report instead of
+        // dialing nothing (the caller's ticket must settle either way).
+        try_send_or_warn(
+            &tx,
+            CoreEvent::SpeedTestResult {
+                endpoint_id,
+                protocol_id,
+                test_type: TestType::RealPing,
+                latency_ms: None,
+                transport_ms: None,
+                speed_bps: None,
+                ip_info: None,
+                error: Some("no destination address for this link".to_string()),
+                purge: None,
+                marker_kind: None,
+                auth_ack: None,
+                failure: None,
+            },
+            "real_ping_no_address",
+        );
+        return true;
+    }
 
     let db = state.db.clone();
 

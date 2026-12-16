@@ -1072,9 +1072,19 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                                     failure,
                                 ) {
                                     let ok = error.is_none();
+                                    let staged = state
+                                        .link_stage
+                                        .get(&(
+                                            ProtocolId::new(protocol_id),
+                                            EndpointId::new(endpoint_id),
+                                            LinkGroups::STAB,
+                                        ))
+                                        .map(|row| (row.link.stab_mask, row.link.stab_len));
+                                    let (base_mask, base_len) =
+                                        staged.unwrap_or((link.stab_mask, link.stab_len));
                                     let (mask, len) = leas_db::endpoint_rank::append_sample(
-                                        link.stab_mask.cast_unsigned(),
-                                        u8::try_from(link.stab_len.clamp(
+                                        base_mask.cast_unsigned(),
+                                        u8::try_from(base_len.clamp(
                                             0,
                                             i64::from(leas_db::endpoint_rank::STAB_WINDOW),
                                         ))
