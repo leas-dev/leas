@@ -1111,7 +1111,7 @@ impl EndpointRow {
             if any.is_none_or(|(_, best)| key < best) {
                 any = Some((i, key));
             }
-            if !rl.purged && rl.latest_ok == Some(true) && live.is_none_or(|(_, best)| key < best) {
+            if rl.is_live() && live.is_none_or(|(_, best)| key < best) {
                 live = Some((i, key));
             }
         }

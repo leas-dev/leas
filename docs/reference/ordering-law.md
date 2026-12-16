@@ -37,7 +37,9 @@ The separation is the whole design:
 
 The endpoint key describes the representative link's order terms. The
 representative is chosen live-first: a link whose newest ring sample succeeded
-represents before a recently failed sibling (§8.2). Whether the endpoint is in
+represents before a recently failed sibling (§8.2). The band's `alive` term is
+stricter — live AND no failure marker, matching `State::Alive` — so a row whose
+Real cell shows a failure marker never sorts in band 0. Whether the endpoint is in
 the `Successful` scope is a separate stored fact (`rank_proven`, §6.1), so a
 proven endpoint can carry bin 12 or 13 when an untested or failing sibling is
 its representative; membership cannot ride the key.
@@ -279,8 +281,10 @@ filesort Active and All.
 
 `band` is the three-way view and freshness state (2026-11-06, `STAB_VERSION` 4):
 
-- `0` **Alive**: inside the Active window, and the representative's newest real
-  probe succeeded (`rank_alive = 1`).
+- `0` **Alive**: inside the Active window, and the representative is live with
+  no failure marker — the `State::Alive` predicate (`rank_alive = 1`). A
+  positive-evidence failure never samples the ring, so the ring's newest sample
+  alone would keep a failing row here.
 - `1` **Active**: inside the Active window, not Alive.
 - `2` **Purgatory**: `rank_newest_seen` is older than the window.
 
@@ -447,6 +451,16 @@ link whose latest real ping failed sank below every working server. The law now:
   a live slower sibling, and the row displayed the dead link.
   `EndpointRow::representative_link_index` reads the same helper, so the Test and
   Stab cells and the stored keys cannot drift apart.
+- The BAND's alive term is stricter than the representative's: the representative
+  must also carry no failure marker. A positive-evidence failure (the origin
+  answered with an error status) is persisted without sampling the ring (§2.1),
+  so the ring keeps reporting the older success. Without the marker term, a fully
+  failing endpoint stayed `rank_alive = 1`, kept band 0 and sorted between working
+  servers while its Real cell said `[real]`. `rank_alive`/band now use
+  `State::Alive`'s predicate exactly. The representative and the bin are
+  unchanged: a proven link with a failure marker still keeps its last-good delay
+  bin (§8.2's first bullet), so it orders within band 1 by that delay and
+  stability.
 - Retired: `endpoint_rank::display_link_index` and `display_rank`, which had no
   production caller. The connect and marker link stays
   `select_best_measured_link` plus `active_link` (manual override checked first).

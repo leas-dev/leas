@@ -590,13 +590,17 @@ fn write_test_cell(
     if approximated {
         out.push('~');
     }
+    // The sibling-failure count rides the cell as `+{n}!`. The `+` is a
+    // SEPARATOR: a bare `{n}!` fused with a delay reads as a bigger latency
+    // (`218` + `1!` = `2181!`). Seven cells is the budget: the Real column is
+    // 8, leaving room for a decisive auth glyph.
     if non_representatives_suspicious > 0 {
-        let badge = format!("{non_representatives_suspicious}!");
+        let badge = format!("+{non_representatives_suspicious}!");
         let trimmed = out.trim_end_matches(' ').len();
-        if trimmed + badge.len() <= 6 {
+        if trimmed + badge.len() <= 7 {
             out.truncate(trimmed);
             out.push_str(&badge);
-            while out.len() < 6 {
+            while out.len() < 7 {
                 out.push(' ');
             }
         }
@@ -3112,8 +3116,8 @@ mod tests {
 
         let (text, _) = compute_test_cell(&row, true, &theme);
         assert_eq!(
-            text, " 201! ",
-            "the clean measurement shows, followed by the sibling-failure badge"
+            text, " 20+1! ",
+            "the clean measurement shows, separated from the sibling-failure badge"
         );
     }
 
@@ -3166,14 +3170,14 @@ mod tests {
         let (text, _) = compute_test_cell(&row, true, &theme);
         assert_eq!(
             text.trim_end(),
-            "1!",
+            "+1!",
             "the empty representative cell carries the badge"
         );
-        assert_eq!(text.len(), 6, "the badge stays inside the Test column");
+        assert_eq!(text.len(), 7, "the badge stays inside the Test column");
 
         row.links[0].latency = Latency::real(1234);
         let (text, _) = compute_test_cell(&row, true, &theme);
-        assert_eq!(text.len(), 6, "a measured cell plus badge stays in width");
+        assert_eq!(text.len(), 7, "a measured cell plus badge stays in width");
         assert!(
             text.contains('!'),
             "the badge survives a measured cell: {text:?}"

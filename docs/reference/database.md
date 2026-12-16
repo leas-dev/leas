@@ -200,7 +200,7 @@ erDiagram
         TEXT rank_sub_domain "labels left of the domain"
         BLOB rank_addr "packed IP-literal key, empty for a DNS host"
         BIGINT rank_newest_seen "newest live link's last_seen_at"
-        INTEGER rank_alive "the representative's newest ring sample succeeded (raw column)"
+        INTEGER rank_alive "the representative is live: newest ring sample succeeded and no failure marker (raw column)"
     }
 ```
 
@@ -368,8 +368,9 @@ Each row is the decision-16 law evaluated for one endpoint over its links; the
 page's default order is an index scan of `endpoint_rank_key_v2`. The values are
 computed in Rust and never re-derived in SQL. Three columns are RAW, added by
 `ALTER TABLE` in `schema/ddl.rs` and absent from the model: `band` (the view
-state), `rank_alive` (the representative's newest ring sample, stored so the
-reband sweep needs no ring read) and `rank_weight` (8 big-endian bytes so SQL's
+state), `rank_alive` (the representative is live — newest ring sample succeeded
+with no failure marker — stored so the reband sweep needs no ring read) and
+`rank_weight` (8 big-endian bytes so SQL's
 memcmp order is the comparator's order). What each column means, and the law that
 produces it, is in [ordering-law.md](ordering-law.md).
 

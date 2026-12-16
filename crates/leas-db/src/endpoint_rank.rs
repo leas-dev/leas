@@ -105,24 +105,41 @@ pub type LinkKey = leas_linkstate::RankKey;
 /// `2026-10-20-stab-alive-design` D3).
 ///
 /// The rule: the min-key link among links whose NEWEST ring sample succeeded
-/// and that carry no purge verdict; when no link
-/// is live, the plain min-key link. Every representative choice — the stored
-/// rank keys and the typed in-memory panel — reads this, so the panel order,
-/// the stored keys, and the parity golden cannot drift apart.
+/// and that carry no purge verdict; when no link is live, the plain min-key
+/// link. Every representative choice — the stored rank keys and the typed
+/// in-memory panel — reads this, so the panel order, the stored keys, and the
+/// parity golden cannot drift apart.
 ///
 /// Returns the chosen link's index and its key.
 #[must_use]
 pub fn representative_index(links: &[RankLink], dns_unresolved: bool) -> Option<(usize, LinkKey)> {
-    leas_linkstate::rank::representative(links.iter().enumerate().map(|(index, link)| {
-        (
-            index,
-            !link.purged && link.latest_ok == Some(true),
-            link.key(dns_unresolved),
-        )
-    }))
+    leas_linkstate::rank::representative(
+        links
+            .iter()
+            .enumerate()
+            .map(|(index, link)| (index, link.is_live(), link.key(dns_unresolved))),
+    )
 }
 
 impl RankLink {
+    /// The live-first predicate: the newest ring sample succeeded and no purge
+    /// verdict. It selects the representative.
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        !self.purged && self.latest_ok == Some(true)
+    }
+
+    /// The `State::Alive` predicate the band stores: live AND no failure
+    /// marker. A positive-evidence failure (the origin answered with an error
+    /// status) is persisted but never samples the ring, so the ring alone keeps
+    /// reporting the earlier success — a fully failing endpoint would stay in
+    /// the Alive band and sort between working servers while its Real cell says
+    /// `[real]`.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.is_live() && self.error_kind.is_none()
+    }
+
     /// Build a link view. The weight is REQUIRED, not defaulted: it comes from
     /// the link's protocol, which this row does not carry.
     #[must_use]
@@ -268,7 +285,8 @@ impl RankLink {
 /// Every stored `rank_bin` must re-derive.
 ///
 /// v4 (2026-11-06): `band` now has three values — 0 `Alive` (fresh and the
-/// newest real probe succeeded), 1 `Active` (fresh, not alive), 2
+/// representative is live: newest real probe succeeded and no failure marker,
+/// the `State::Alive` predicate), 1 `Active` (fresh, not alive), 2
 /// `Purgatory` (stale). The stored `rank_alive` column is written by the same
 /// recompute, so every existing rank row must be refreshed once.
 /// v5 (2026-12-07): the claim is the D10 maximum over group membership,
@@ -289,12 +307,14 @@ pub const STAB_VERSION: u32 = 5;
 // `as` (not `From`) because a `const` cannot call a `From` impl on this
 // toolchain; both casts are lossless by construction (`u32` -> `i64`).
 //
-// The `+ 2` is the RANK-LAW version: it moved from 1 to 2 when `rank_addr`
+// The `+ N` is the RANK-LAW version: it moved from 1 to 2 when `rank_addr`
 // became ONE derivation (DNS host → empty, IP host → `min(ip_key)`, issue 124),
-// so every existing database re-heals its stored keys on the next open.
+// and to 3 when `rank_alive` began requiring no failure marker (it now matches
+// `State::Alive`), so every existing database re-heals its stored keys and
+// bands on the next open.
 #[allow(clippy::cast_lossless)]
 const KEY_INPUTS_VERSION: i64 =
-    (crate::weight::WEIGHT_VERSION as i64) * 100 + (STAB_VERSION as i64) + 2;
+    (crate::weight::WEIGHT_VERSION as i64) * 100 + (STAB_VERSION as i64) + 3;
 
 /// Version of the derived `link_state` law. Independent of the rank-key
 /// inputs; a mismatch rebuilds states only (through the same refresh).
@@ -504,13 +524,10 @@ pub(crate) fn compute_rank_with(
     // stored key cannot describe different links.
     let (representative, (bin, stab, neg_weight, _, _)) =
         representative_index(links, dns_unresolved)?;
-    // `alive` is the representative's newest ring sample: the representative
-    // rule already prefers a live link, so "any live link's latest real probe
-    // succeeded" is the same question for the endpoint. Purged links never
-    // qualify — a verdict retired them.
-    let alive = links
-        .get(representative)
-        .is_some_and(|l| !l.purged && l.latest_ok == Some(true));
+    // `alive` is the representative's `State::Alive` predicate: a live ring
+    // sample AND no failure marker. Without the marker term a fully failing
+    // endpoint kept band 0 and sorted between working servers.
+    let alive = links.get(representative).is_some_and(RankLink::is_alive);
     // `proven` is ENDPOINT-level and NOT the representative's: a link that has
     // worked in its window keeps the endpoint in `Successful` even when a
     // sibling is the representative (an untested sibling outranks a failed
@@ -2322,6 +2339,24 @@ mod tests {
         .expect("rank");
         assert!(!row.alive, "a failed newest sample is not Alive");
 
+        // A positive-evidence failure never samples the ring, so the ring can
+        // still report the earlier success while the row's Real cell says
+        // `[real]`. The marker must win the band, or a fully failing endpoint
+        // sorts between working servers.
+        let mut errored = link(1, Some(true), 40, 10);
+        errored.latest_ok = Some(true);
+        errored.error_kind = Some(ProfileErr::Real);
+        let row = compute_rank(
+            EndpointId::new(7),
+            "example.com",
+            "",
+            Vec::new(),
+            false,
+            &[errored],
+        )
+        .expect("rank");
+        assert!(!row.alive, "a failure marker is not Alive");
+
         let mut purged = link(1, Some(true), 40, 10);
         purged.latest_ok = Some(true);
         purged.purged = true;
@@ -2969,6 +3004,33 @@ mod tests {
             row.rank.stab, 0,
             "the stored stab describes the live sibling"
         );
+    }
+
+    #[test]
+    fn an_errored_link_is_not_alive_even_with_a_success_ring() {
+        // The reported shape: every probe failed with a positive-evidence
+        // error (the origin answered 5xx), so no failure sampled the ring and
+        // the last good sample survives. The link still represents (the
+        // live-first rule reads the ring), but the endpoint must not claim
+        // Alive and so must not keep band 0.
+        let mut errored = link(1, Some(true), 40, 20);
+        errored.error_kind = Some(ProfileErr::Real);
+        errored.stab = 0;
+        errored.proven = true;
+        errored.latest_ok = Some(true);
+        let row = compute_rank(
+            EndpointId::new(7),
+            "h.example",
+            "",
+            Vec::new(),
+            false,
+            &[errored],
+        )
+        .expect("rank");
+        assert!(!row.alive, "a failure marker is not Alive");
+        assert_eq!(row.rank.bin, 0, "the bin law still keeps its delay band");
+        let band = leas_linkstate::rank::band(row.rank.newest_seen, 0, 0, row.alive);
+        assert_eq!(band, 1, "the row sorts in the Active band, not Alive");
     }
 
     #[test]

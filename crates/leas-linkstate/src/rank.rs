@@ -81,24 +81,34 @@ where
     live.or(any)
 }
 
+/// The live-first predicate: unpurged and the newest ring sample succeeded.
+/// It selects the representative.
+fn live(view: &LinkView<'_>) -> bool {
+    !view.purged() && view.link().ring().latest_ok() == Some(true)
+}
+
+/// The `State::Alive` predicate: live and no failure marker. A
+/// positive-evidence failure never samples the ring, so the ring keeps
+/// reporting the earlier success while the row is failing.
+fn alive(view: &LinkView<'_>) -> bool {
+    live(view) && view.link().failure().is_none()
+}
+
 /// The representative link over borrowed views.
 #[must_use]
 pub fn representative_index(links: &[LinkView<'_>]) -> Option<(usize, RankKey)> {
-    representative(links.iter().enumerate().map(|(index, view)| {
-        (
-            index,
-            !view.purged() && view.link().ring().latest_ok() == Some(true),
-            view.rank_key(),
-        )
-    }))
+    representative(
+        links
+            .iter()
+            .enumerate()
+            .map(|(index, view)| (index, live(view), view.rank_key())),
+    )
 }
 
-/// `rank_alive`: any unpurged link whose newest real sample succeeded.
+/// `rank_alive`: any link that is [`alive`].
 #[must_use]
 pub fn rank_alive(links: &[LinkView<'_>]) -> bool {
-    links
-        .iter()
-        .any(|view| !view.purged() && view.link().ring().latest_ok() == Some(true))
+    links.iter().any(alive)
 }
 
 /// `rank_proven`: any unpurged link in `Alive` or `Degraded`.
@@ -113,9 +123,7 @@ pub fn rank_proven(links: &[LinkView<'_>]) -> bool {
 #[must_use]
 pub fn endpoint_terms(links: &[LinkView<'_>]) -> Option<EndpointTerms> {
     let (representative, (bin, stab, neg_weight, _, _)) = representative_index(links)?;
-    let alive = links
-        .get(representative)
-        .is_some_and(|view| !view.purged() && view.link().ring().latest_ok() == Some(true));
+    let alive = links.get(representative).is_some_and(alive);
     let proven = rank_proven(links);
     Some(EndpointTerms::new(bin, stab, neg_weight, alive, proven))
 }
@@ -136,8 +144,8 @@ pub const fn band(newest_claim: i64, cutoff: i64, bin: u8, alive: bool) -> u8 {
 mod tests {
     use super::{band, endpoint_terms, rank_alive, rank_proven, representative_index};
     use crate::facts::{
-        EndpointFacts, LinkFacts, LinkKey, Measurement, MeasurementKind, ProtocolFacts, Ring,
-        Testability,
+        EndpointFacts, FailureFact, FailureKind, LinkFacts, LinkKey, Measurement, MeasurementKind,
+        ProtocolFacts, Ring, Testability,
     };
     use crate::projection::LinkView;
 
@@ -180,6 +188,34 @@ mod tests {
         assert_eq!(terms.bin(), 4);
         assert!(terms.alive());
         assert!(terms.proven());
+    }
+
+    /// A positive-evidence failure never samples the ring, so the ring can
+    /// still report an earlier success while the row is failing. The band's
+    /// alive term must match `State::Alive`: the marker term is required.
+    #[test]
+    fn an_errored_link_is_not_alive_even_with_a_success_ring() {
+        let errored = LinkFacts::new(
+            LinkKey::new(1, 2),
+            Ring::new(0b1, 1).expect("valid"),
+            Some(Measurement::new(MeasurementKind::Real, 40)),
+            Some(FailureFact::new(FailureKind::Real, None)),
+            false,
+            10,
+            false,
+        );
+        let clean = facts(900, 5, Ring::new(0b1, 1).expect("valid"));
+        // The representative is still the ring-live errored link (its key is
+        // better), so the ENDPOINT is not alive through it...
+        let terms = endpoint_terms(&[view(&PROTO, &errored), view(&PROTO, &clean)]).expect("links");
+        assert_eq!(terms.bin(), 0, "the errored link still represents");
+        assert!(!terms.alive(), "a failure marker is not Alive");
+        // ...while a genuinely clean link alone keeps the endpoint alive.
+        assert!(
+            endpoint_terms(&[view(&PROTO, &clean)])
+                .expect("links")
+                .alive()
+        );
     }
 
     #[test]
