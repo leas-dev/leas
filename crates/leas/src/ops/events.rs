@@ -2742,6 +2742,86 @@ mod tests {
         assert!(!*state.heartbeat.connected.borrow());
     }
 
+    /// Heartbeat's own switch must not bump the USER generation (or its round
+    /// would die after the first candidate); a session nobody claimed must.
+    #[tokio::test]
+    async fn connected_attribution_splits_switch_from_user_generation() {
+        let (mut state, tx) = event_state().await;
+        state.pending_link_alive = Some((77, 11)); // (protocol, endpoint)
+        *state
+            .heartbeat
+            .pending_switch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((11, 77));
+        let before = state
+            .heartbeat
+            .generation
+            .load(std::sync::atomic::Ordering::Relaxed);
+        tx.send(CoreEvent::Connected).await.unwrap();
+        poll_core_events(&mut state).await;
+        assert_eq!(
+            state
+                .heartbeat
+                .generation
+                .load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "a switch-owned connect keeps the round's generation"
+        );
+        assert!(
+            state
+                .heartbeat
+                .pending_switch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "the claim is consumed"
+        );
+
+        // A session nobody claimed is a user action: bump.
+        state.connected = false;
+        tx.send(CoreEvent::Connected).await.unwrap();
+        poll_core_events(&mut state).await;
+        assert!(
+            state
+                .heartbeat
+                .generation
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > before,
+            "an unclaimed session ends the round"
+        );
+    }
+
+    /// A user disconnect cancels a switch in flight and bumps the generation.
+    #[tokio::test]
+    async fn user_disconnect_cancels_a_pending_switch() {
+        let (mut state, _tx) = event_state().await;
+        *state
+            .heartbeat
+            .pending_switch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((1, 2));
+        let before = state
+            .heartbeat
+            .generation
+            .load(std::sync::atomic::Ordering::Relaxed);
+        state.disconnect();
+        assert!(
+            state
+                .heartbeat
+                .pending_switch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        );
+        assert!(
+            state
+                .heartbeat
+                .generation
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > before
+        );
+    }
+
     #[tokio::test]
     async fn native_trace_drain_stops_at_the_per_pass_budget() {
         let (mut state, _unused) = event_state().await;

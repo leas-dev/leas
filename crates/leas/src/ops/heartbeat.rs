@@ -1241,6 +1241,36 @@ mod transport_tests {
         assert!(!empty.all_failed());
     }
 
+    /// A user session change, a different live proxy, or a dead session each
+    /// abort the round; the untouched session does not.
+    #[tokio::test]
+    async fn round_changed_detects_generation_proxy_and_session() {
+        use super::round_changed;
+        use crate::state::{LiveProxy, ProxyEndpoint};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let live = LiveProxy::default();
+        let proxy = ProxyEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: 1080,
+        };
+        live.set(proxy.clone());
+        let generation = Arc::new(AtomicU64::new(3));
+        let (tx, connected) = tokio::sync::watch::channel(true);
+        assert!(!round_changed(&generation, &live, &proxy, 3, &connected));
+        generation.fetch_add(1, Ordering::Relaxed);
+        assert!(round_changed(&generation, &live, &proxy, 3, &connected));
+        generation.store(3, Ordering::Relaxed);
+        live.set(ProxyEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: 1081,
+        });
+        assert!(round_changed(&generation, &live, &proxy, 3, &connected));
+        live.set(proxy.clone());
+        let _ = tx.send_replace(false);
+        assert!(round_changed(&generation, &live, &proxy, 3, &connected));
+    }
+
     /// The switch wait must reject a user session change (generation) and a
     /// different active pair, even when Connected is true.
     #[tokio::test]
