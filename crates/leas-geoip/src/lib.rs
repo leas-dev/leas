@@ -46,19 +46,44 @@ pub struct GeoIp {
     /// Country-only cache for sync routing lookups. Separate from `cache`
     /// so a routing decode can never poison a cached `city_en`.
     country_cache: moka::sync::Cache<IpAddr, Option<Arc<str>>>,
+    /// Continent-code cache for the Heartbeat switch policy. Separate from the
+    /// others so a policy decode never pays for (or poisons) a city decode.
+    continent_cache: moka::sync::Cache<IpAddr, Option<Arc<str>>>,
     /// Cross-lookup latch for a persistently-unopenable artifact. Without it
     /// every cache-missing lookup deletes + re-downloads the database, since a
     /// failed heal latches nothing (finding f5).
     heal_latch: Mutex<HealLatch>,
 }
 
-/// Backoff state for the `GeoLite` heal path (see [`GeoIp::heal_latch`]).
+/// Backoff state for a `GeoLite` heal path. One implementation, shared by the
+/// city and ASN databases: a fix to the latch must not land in one copy only.
 #[derive(Debug, Default)]
 struct HealLatch {
     /// The next instant a heal attempt is permitted; `None` = not latched.
     retry_after: Option<Instant>,
     /// Consecutive heal failures, driving the backoff (`1 << min(failures, 6)` s).
     failures: u32,
+}
+
+impl HealLatch {
+    /// Remaining backoff before the next heal attempt, if one is latched.
+    fn backoff_remaining(&self) -> Option<Duration> {
+        self.retry_after
+            .and_then(|at| at.checked_duration_since(Instant::now()))
+    }
+
+    /// Latch a failed heal, growing the backoff (`1..=64` s).
+    fn record_failure(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        let secs = 1_u64 << self.failures.min(6);
+        self.retry_after = Some(Instant::now() + Duration::from_secs(secs));
+    }
+
+    /// Clear the latch after a successful open.
+    const fn clear(&mut self) {
+        self.failures = 0;
+        self.retry_after = None;
+    }
 }
 
 impl GeoIp {
@@ -82,6 +107,7 @@ impl GeoIp {
             fetch: Arc::new(fetcher),
             cache: moka::sync::Cache::builder().max_capacity(1024).build(),
             country_cache: moka::sync::Cache::builder().max_capacity(4096).build(),
+            continent_cache: moka::sync::Cache::builder().max_capacity(4096).build(),
             heal_latch: Mutex::new(HealLatch::default()),
         }
     }
@@ -180,6 +206,34 @@ impl GeoIp {
         country
     }
 
+    /// Cached `continent.code` for an IP (e.g. `EU`, `NA`), or `None` when
+    /// the database is not loaded or the address carries no continent.
+    ///
+    /// The value is the mmdb's own spelling: it is a COARSE level for the
+    /// Heartbeat switch policy, not a substitute for the country code.
+    ///
+    /// # Errors
+    /// The download or mmdb decode error.
+    pub async fn continent_by_ip(&self, ip: IpAddr) -> anyhow::Result<Option<Arc<str>>> {
+        if let Some(hit) = self.continent_cache.get(&ip) {
+            return Ok(hit);
+        }
+        self.ensure_loaded().await?;
+        let reader = Arc::clone(self.reader.get().expect("reader set above"));
+        let result = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<Option<Arc<str>>> {
+                let result = reader.lookup(ip)?;
+                let code = result
+                    .decode_path::<&str>(&maxminddb::path!["continent", "code"])?
+                    .map(Arc::<str>::from);
+                Ok(code)
+            },
+        )
+        .await??;
+        self.continent_cache.insert(ip, result.clone());
+        Ok(result)
+    }
+
     fn open_reader(path: &Path) -> anyhow::Result<Reader<Mmap>> {
         // `open_mmap` turns the 48 MB artifact into a file mapping instead of a
         // heap `Vec`: the pages stay file-backed (evictable, shareable) and the
@@ -215,36 +269,25 @@ impl GeoIp {
         }
     }
 
-    /// Remaining backoff before the next heal attempt, if one is latched.
     fn heal_backoff_remaining(&self) -> Option<Duration> {
-        let latch = self
-            .heal_latch
+        self.heal_latch
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        latch
-            .retry_after
-            .and_then(|at| at.checked_duration_since(Instant::now()))
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .backoff_remaining()
     }
 
-    /// Latch a failed heal, growing the backoff (`1..=64` s).
     fn record_heal_failure(&self) {
-        let mut latch = self
-            .heal_latch
+        self.heal_latch
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        latch.failures = latch.failures.saturating_add(1);
-        let secs = 1_u64 << latch.failures.min(6);
-        latch.retry_after = Some(Instant::now() + Duration::from_secs(secs));
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_failure();
     }
 
-    /// Clear the latch after a successful open.
     fn clear_heal_latch(&self) {
-        let mut latch = self
-            .heal_latch
+        self.heal_latch
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        latch.failures = 0;
-        latch.retry_after = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// The heal itself: ensure the file, open it, and on an open failure
@@ -292,6 +335,223 @@ impl GeoIp {
         (self.fetch)(&self.db_path).await?;
         Ok(())
     }
+}
+
+/// The ASN artifact, beside the city database in the same P3TERX mirror.
+pub const GEOLITE_ASN_DOWNLOAD: &str =
+    "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-ASN.mmdb";
+
+/// Upper bound on the ASN artifact (the real database is about 10 MB).
+const MAX_GEOLITE_ASN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// One address's autonomous system, as the ASN database stores it.
+///
+/// The number is the identity; the organization is display-only. Providers
+/// spell the pair differently (`12668` + `LLC …` vs `"AS12668 LLC …"`), so the
+/// only comparable value is the number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asn {
+    /// The identity: the AS number the policy compares.
+    pub number: u32,
+    /// Display-only organization name, as the artifact spells it.
+    pub organization: Option<Arc<str>>,
+}
+
+/// The `GeoLite2-ASN` database: a second mmdb beside the city one.
+///
+/// Same shape as [`GeoIp`] — atomic validated download, mmap reader, bounded
+/// cache, heal-with-backoff — but only one decode (`autonomous_system_number`
+/// plus its organization). It is loaded lazily and only when a restricted
+/// Heartbeat policy asks for an ASN.
+pub struct AsnDb {
+    db_path: PathBuf,
+    reader: tokio::sync::OnceCell<Arc<Reader<Mmap>>>,
+    init_lock: tokio::sync::Mutex<()>,
+    fetch: Arc<Fetcher>,
+    cache: moka::sync::Cache<IpAddr, Option<Arc<Asn>>>,
+    heal_latch: Mutex<HealLatch>,
+}
+
+impl AsnDb {
+    pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        Self::new_with_fetcher(db_path, |dest: &Path| {
+            let dest = dest.to_path_buf();
+            Box::pin(async move { fetch_geolite_asn_to(&dest).await })
+        })
+    }
+
+    /// Build an `AsnDb` backed by a custom fetcher (tests avoid the download).
+    pub fn new_with_fetcher<F>(db_path: impl Into<PathBuf>, fetcher: F) -> Self
+    where
+        F: Fn(&Path) -> FetchResult + Send + Sync + 'static,
+    {
+        Self {
+            db_path: db_path.into(),
+            reader: tokio::sync::OnceCell::new(),
+            init_lock: tokio::sync::Mutex::new(()),
+            fetch: Arc::new(fetcher),
+            cache: moka::sync::Cache::builder().max_capacity(1024).build(),
+            heal_latch: Mutex::new(HealLatch::default()),
+        }
+    }
+
+    /// Whether the database is open.
+    #[must_use]
+    pub fn is_loaded(&self) -> bool {
+        self.reader.get().is_some()
+    }
+
+    /// The local artifact path (diagnostics and the settings status line).
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Ensure the artifact is on disk and open. Serialized so concurrent
+    /// lookups cannot race the download.
+    ///
+    /// # Errors
+    /// The download, open, or heal-latch refusal error.
+    pub async fn ensure_loaded(&self) -> anyhow::Result<()> {
+        if self.reader.get().is_some() {
+            return Ok(());
+        }
+        let _guard = self.init_lock.lock().await;
+        if self.reader.get().is_none() {
+            let reader = self.open_reader_healing().await?;
+            let _ = self.reader.set(Arc::new(reader));
+        }
+        Ok(())
+    }
+
+    /// The ASN of one address; `None` when the database has no entry.
+    ///
+    /// # Errors
+    /// A download, open, or decode error (a persistently unopenable artifact
+    /// is latched with a backoff, so a caller cannot hammer the network).
+    pub async fn asn_by_ip(&self, ip: IpAddr) -> anyhow::Result<Option<Asn>> {
+        if let Some(hit) = self.cache.get(&ip) {
+            return Ok(hit.map(|asn| (*asn).clone()));
+        }
+        self.ensure_loaded().await?;
+        let reader = Arc::clone(self.reader.get().expect("reader set above"));
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Asn>> {
+            let entry = reader.lookup(ip)?;
+            let Some(number) =
+                entry.decode_path::<u32>(&maxminddb::path!["autonomous_system_number"])?
+            else {
+                return Ok(None);
+            };
+            let organization = entry
+                .decode_path::<&str>(
+                    &maxminddb::path!["autonomous_system_organization"],
+                )?
+                .map(Arc::<str>::from);
+            Ok(Some(Asn { number, organization }))
+        })
+        .await??;
+        self.cache
+            .insert(ip, result.clone().map(Arc::new));
+        Ok(result)
+    }
+
+    fn open_reader(path: &Path) -> anyhow::Result<Reader<Mmap>> {
+        // SAFETY: writers are the fetch path (temp file + rename) and the heal
+        // unlink, both of which leave a mapped inode valid; a custom fetcher
+        // must finish before `ensure_loaded` opens the artifact and must not
+        // write after the `OnceCell` is set. No writer runs concurrently with
+        // an open: `init_lock` serializes them.
+        unsafe { Reader::open_mmap(path) }
+            .map_err(|e| anyhow::anyhow!("Invalid ASN database: {} ({e})", path.display()))
+    }
+
+    /// Remaining backoff before the next heal attempt, if one is latched.
+    fn heal_backoff_remaining(&self) -> Option<Duration> {
+        self.heal_latch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .backoff_remaining()
+    }
+
+    fn record_heal_failure(&self) {
+        self.heal_latch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_failure();
+    }
+
+    fn clear_heal_latch(&self) {
+        self.heal_latch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    async fn open_reader_healing(&self) -> anyhow::Result<Reader<Mmap>> {
+        if let Some(wait) = self.heal_backoff_remaining() {
+            anyhow::bail!(
+                "ASN database {} unavailable; retrying in {}s",
+                self.db_path.display(),
+                wait.as_secs().max(1)
+            );
+        }
+        match self.try_open_healing().await {
+            Ok(reader) => {
+                self.clear_heal_latch();
+                Ok(reader)
+            }
+            Err(e) => {
+                self.record_heal_failure();
+                Err(e)
+            }
+        }
+    }
+
+    async fn try_open_healing(&self) -> anyhow::Result<Reader<Mmap>> {
+        self.ensure_db().await?;
+        let path = self.db_path.clone();
+        let opened = tokio::task::spawn_blocking(move || Self::open_reader(&path))
+            .await
+            .map_err(|e| anyhow::anyhow!("ASN database open thread panicked: {e}"))?;
+        match opened {
+            Ok(reader) => Ok(reader),
+            Err(first_err) => {
+                tracing::warn!(
+                    "ASN database {} is corrupt ({first_err}); removing and re-downloading",
+                    self.db_path.display()
+                );
+                let _ = tokio::fs::remove_file(&self.db_path).await;
+                self.ensure_db().await?;
+                let path = self.db_path.clone();
+                tokio::task::spawn_blocking(move || Self::open_reader(&path))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("ASN database open thread panicked: {e}"))?
+            }
+        }
+    }
+
+    async fn ensure_db(&self) -> anyhow::Result<()> {
+        if self.db_path.is_file() {
+            return Ok(());
+        }
+        tracing::info!(
+            "Downloading {GEOLITE_ASN_DOWNLOAD} to {}",
+            self.db_path.display()
+        );
+        if let Some(parent) = self.db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        (self.fetch)(&self.db_path).await?;
+        Ok(())
+    }
+}
+
+/// Streams the ASN database to `dest` atomically.
+async fn fetch_geolite_asn_to(dest: &Path) -> anyhow::Result<()> {
+    fetch_validated(GEOLITE_ASN_DOWNLOAD, dest, MAX_GEOLITE_ASN_BYTES, |_| Ok(()))
+        .await
 }
 
 /// Idempotent install of the process-level rustls `CryptoProvider` (ring).
@@ -445,6 +705,67 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    /// A download failure must be LATCHED: the second lookup for a
+    /// cache-missing address cannot re-download (the f5 trap the city
+    /// database's heal latch exists for).
+    #[tokio::test]
+    async fn asn_download_failure_is_latched_after_one_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fetcher_calls = Arc::clone(&calls);
+        let db = AsnDb::new_with_fetcher(
+            dir.path().join("GeoLite2-ASN.mmdb"),
+            move |_dest: &Path| {
+                let calls = Arc::clone(&fetcher_calls);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err(anyhow::anyhow!("simulated download failure"))
+                })
+            },
+        );
+
+        let ip = "1.1.1.1".parse().unwrap();
+        assert!(db.asn_by_ip(ip).await.is_err());
+        let second = db.asn_by_ip(ip).await.unwrap_err().to_string();
+        assert!(
+            second.contains("retrying in"),
+            "the latch must refuse the second attempt: {second}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A corrupt artifact is replaced once, and the replacement is attempted
+    /// exactly once per heal — a repeated lookup hits the latch instead.
+    #[tokio::test]
+    async fn corrupt_asn_db_is_healed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("GeoLite2-ASN.mmdb");
+        tokio::fs::write(&path, b"not a maxmind database")
+            .await
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fetcher_calls = Arc::clone(&calls);
+        let db = AsnDb::new_with_fetcher(&path, move |dest: &Path| {
+            let calls = Arc::clone(&fetcher_calls);
+            let dest = dest.to_path_buf();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::fs::write(&dest, b"still not a database").await?;
+                Ok(())
+            })
+        });
+
+        let ip = "1.1.1.1".parse().unwrap();
+        assert!(db.asn_by_ip(ip).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one heal, one download");
+        assert!(db.asn_by_ip(ip).await.is_err());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the failed heal must latch, not re-download per lookup"
+        );
     }
 
     #[tokio::test]
@@ -644,6 +965,31 @@ mod tests {
         let result = geo.location_by_ip("193.29.139.235".parse()?).await?;
         assert!(result.is_some());
         assert!(geo.country_sync("193.29.139.235".parse()?).is_some());
+        // The Continent decode backs the SameContinent switch policy; only a
+        // real artifact can prove the path and the key.
+        assert!(
+            geo.continent_by_ip("193.29.139.235".parse()?)
+                .await?
+                .is_some()
+        );
+        Ok(())
+    }
+
+    /// The ASN decode path (number + organization) has no hermetic fixture:
+    /// maxminddb ships no writer and the repository commits no mmdb, so the
+    /// artifact itself is the only proof. Ignored like its city twin.
+    #[tokio::test]
+    #[ignore = "downloads 10MB GeoLite2-ASN database over network"]
+    async fn test_asn_by_ip() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = AsnDb::new(dir.path().join("GeoLite2-ASN.mmdb"));
+        let asn = db
+            .asn_by_ip("8.8.8.8".parse()?)
+            .await?
+            .expect("a public address has an ASN");
+        assert_ne!(asn.number, 0);
+        assert!(asn.organization.is_some(), "{asn:?}");
+        assert!(db.is_loaded());
         Ok(())
     }
 
