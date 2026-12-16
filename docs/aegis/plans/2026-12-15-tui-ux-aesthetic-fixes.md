@@ -354,8 +354,8 @@ render :354-520), `crates/leas/src/ui/profiles.rs` (`GridHeaderCache` :1829,
 
 Files: `crates/leas/src/ui/profiles.rs` (cell writers, expanded panel around
 :750-1100 and :1214+), `crates/leas/src/ui/details.rs` (:229-250 fields and
-formatters), `crates/leas/src/ui/widgets/data_table.rs` (grouped header/zebra
-style if widget-level), tests in both UI files.
+formatters), `crates/leas/src/ui/widgets/data_table.rs` (grouped header style
+if widget-level), tests in both UI files.
 
 - **RED:** render tests assert: grouped/units header labels; a row exposes four
   scannable groups (status+flag, address:port, protocol+transport/security,
@@ -369,7 +369,7 @@ style if widget-level), tests in both UI files.
   rule header, no duplicate active marker), and omits/zero-fills absent
   columns deliberately.
 - **GREEN:** implement the four-group row and grouped header with units;
-  add subtle zebra row styling and non-colour verdict glyphs/badges; add one
+  add non-colour verdict glyphs/badges (zebra striping rejected by user); add one
   shared speed/stability formatter used by grid, expanded panel and Details;
   rebuild the expanded panel rows as a two-line variant card with consistent
   labels/units; derive host kind (domain vs IP literal) to show resolved IPs

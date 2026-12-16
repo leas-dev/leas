@@ -290,6 +290,7 @@ in the captured screens:
 2. **Grouped grid header + zebra rows.** Two-level/grouped header (`Identity`, `Route`, `Latency ms`,
    `Health`, `Exit`), right-aligned units, subtle zebra tint plus the existing full-width selection
    band, no `│` separators. Collapse to the four-group row described in finding 4.
+   *(Zebra striping was rejected after implementation; header grouping and selection band remain.)*
 
 3. **Unified modal surface.** One border per dialog with an accent title, popup footer keys inside the
    border only, backdrop that clears the shell behind it, and content-derived width/height (fixes Help,
