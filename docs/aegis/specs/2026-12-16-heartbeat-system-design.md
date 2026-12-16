@@ -303,10 +303,13 @@ existing single-link Real Test primitive. Outcomes:
    check, so they only consume the attempt cap. Such a row re-enters the pool
    only when a later user-driven Real Test writes a new `latency.ip`; Heartbeat
    itself never probes it.
-3. Persist the resume position as `heartbeat.cursor` (the last visited rank
-   tuple) and the visited set as `heartbeat.visited` (bounded, cleared when
-   it covers the eligible pool). Rank drift between rounds is accepted:
-   a re-probe is idempotent and the attempt cap bounds the work.
+3. Persist the resume position as `heartbeat.cursor` — the offset into the
+   law-ordered stream, read and written through `app_meta` (no DDL). Rank
+   drift between rounds is accepted: a probed row moves in the order, a
+   re-probe is idempotent, and the attempt cap bounds the work. A window that
+   reaches the end wraps to 0. The cursor stores no visited set; coverage is
+   positional, not membership-based, precisely because rank drift makes any
+   persisted membership set stale.
 4. One candidate at a time (D14).
 
 ### 4.4 Verification and switch
