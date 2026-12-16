@@ -8,6 +8,7 @@ pub mod enrich;
 pub mod events;
 pub mod export;
 pub mod geodata;
+pub mod heartbeat;
 pub mod job_scheduler;
 pub mod native_connect;
 pub mod ping;

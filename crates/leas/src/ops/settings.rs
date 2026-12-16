@@ -398,6 +398,63 @@ const ROUTE_PROBES_DEFS: &[FieldDef] = &[FieldDef {
     description: "Hostnames that must resolve for the routing probe",
 }];
 
+const HEARTBEAT_DEFS: &[FieldDef] = &[
+    FieldDef {
+        key: "enabled",
+        label: "Enabled",
+        ftype: "Boolean",
+        description: "Check the active link and switch when every target fails",
+    },
+    FieldDef {
+        key: "policy",
+        label: "Switch Policy",
+        ftype: leas_config::heartbeat::SELECT_CELL,
+        description: "Exit-identity restriction a switch must satisfy",
+    },
+    FieldDef {
+        key: "check_urls",
+        label: "Check Targets (comma-sep)",
+        ftype: "Text",
+        description: "HTTPS URLs polled through the live tunnel",
+    },
+    FieldDef {
+        key: "interval_secs",
+        label: "Interval (s)",
+        ftype: "Number",
+        description: "Seconds between check rounds",
+    },
+    FieldDef {
+        key: "check_timeout_secs",
+        label: "Check Timeout (s)",
+        ftype: "Number",
+        description: "Per-target request budget",
+    },
+    FieldDef {
+        key: "attempt_cap",
+        label: "Attempt Cap",
+        ftype: "Number",
+        description: "Candidates verified per switch attempt",
+    },
+    FieldDef {
+        key: "round_k",
+        label: "Round Size",
+        ftype: "Number",
+        description: "Candidates examined per backoff round",
+    },
+    FieldDef {
+        key: "backoff_cap_secs",
+        label: "Backoff Cap (s)",
+        ftype: "Number",
+        description: "Ceiling of the exponential backoff",
+    },
+    FieldDef {
+        key: "reserved_slots",
+        label: "Reserved Probes",
+        ftype: "Number",
+        description: "Probe slots reserved from the batch budget",
+    },
+];
+
 /// The field table a section's form shows, in row order. `Routing` is a list
 /// pane (no fields); `Subscriptions` rows belong to the group form.
 pub(crate) const fn field_defs(section: SettingsSection) -> &'static [FieldDef] {
@@ -411,6 +468,7 @@ pub(crate) const fn field_defs(section: SettingsSection) -> &'static [FieldDef] 
         SettingsSection::Logging => LOGGING_DEFS,
         SettingsSection::Dns => DNS_DEFS,
         SettingsSection::RouteProbes => ROUTE_PROBES_DEFS,
+        SettingsSection::Heartbeat => HEARTBEAT_DEFS,
         SettingsSection::Routing => &[],
     }
 }
@@ -597,6 +655,32 @@ fn config_value(config: &leas_config::AppConfig, section: SettingsSection, key: 
         .to_string(),
         (SpeedTest, "geo_auto_update") => config.geo.auto_update.to_string(),
         (SpeedTest, "geo_update_interval") => config.geo.update_interval_hours.to_string(),
+        (
+            crate::SettingsSection::Heartbeat,
+            "enabled",
+        ) => config.heartbeat.enabled.to_string(),
+        (crate::SettingsSection::Heartbeat, "policy") => config.heartbeat.policy.to_string(),
+        (crate::SettingsSection::Heartbeat, "check_urls") => {
+            config.heartbeat.check_urls.join(",")
+        }
+        (crate::SettingsSection::Heartbeat, "interval_secs") => {
+            config.heartbeat.interval_secs.to_string()
+        }
+        (crate::SettingsSection::Heartbeat, "check_timeout_secs") => {
+            config.heartbeat.check_timeout_secs.to_string()
+        }
+        (crate::SettingsSection::Heartbeat, "attempt_cap") => {
+            config.heartbeat.attempt_cap.to_string()
+        }
+        (crate::SettingsSection::Heartbeat, "round_k") => {
+            config.heartbeat.round_k.to_string()
+        }
+        (crate::SettingsSection::Heartbeat, "backoff_cap_secs") => {
+            config.heartbeat.backoff_cap_secs.to_string()
+        }
+        (crate::SettingsSection::Heartbeat, "reserved_slots") => {
+            config.heartbeat.reserved_slots.to_string()
+        }
         (Logging, "log_ttl_secs") => leas_config::format_duration(*config.logging.ttl_secs),
         (Logging, "log_to_file") => config.logging.log_to_file.to_string(),
         (Logging, "log_file_path") => config.logging.log_file_path.clone(),
@@ -624,7 +708,7 @@ fn apply_settings_fields(
     fields: &[(String, String)],
 ) {
     use crate::SettingsSection::{
-        Dns, Gui, Inbound, Logging, Mux, Routing, SpeedTest, SystemProxy, Tun,
+        Dns, Gui, Heartbeat, Inbound, Logging, Mux, Routing, SpeedTest, SystemProxy, Tun,
     };
     let get_str = |key: &str| -> &str {
         fields
@@ -779,6 +863,39 @@ fn apply_settings_fields(
         }
         // Dns, Routing and RouteProbes are handled separately (DB-backed)
         Dns | Routing | crate::SettingsSection::RouteProbes => {}
+        Heartbeat => {
+            let hb = &mut state.config.heartbeat;
+            hb.enabled = get_str("enabled") == "true";
+            if let Ok(p) = get_str("policy").parse::<leas_config::SwitchPolicy>() {
+                hb.policy = p;
+            }
+            if !get_str("check_urls").is_empty() {
+                hb.check_urls = get_str("check_urls")
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            if let Ok(v) = get_str("interval_secs").parse::<u64>() {
+                hb.interval_secs = v;
+            }
+            if let Ok(v) = get_str("check_timeout_secs").parse::<u64>() {
+                hb.check_timeout_secs = v;
+            }
+            if let Ok(v) = get_str("attempt_cap").parse::<u32>() {
+                hb.attempt_cap = v;
+            }
+            if let Ok(v) = get_str("round_k").parse::<usize>() {
+                hb.round_k = v;
+            }
+            if let Ok(v) = get_str("backoff_cap_secs").parse::<u64>() {
+                hb.backoff_cap_secs = v;
+            }
+            if let Ok(v) = get_str("reserved_slots").parse::<u32>() {
+                hb.reserved_slots = v;
+            }
+        }
         Logging => {
             if let Ok(d) = leas_config::parse_duration(get_str("log_ttl_secs")) {
                 *state.config.logging.ttl_secs = d;
@@ -850,6 +967,13 @@ pub fn save_settings_form(
     state
         .scheduler
         .set_limits(state.config.speed_test.task_queue_limit, dns_defer_secs);
+    if section == crate::SettingsSection::Heartbeat {
+        *state
+            .heartbeat
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = state.config.heartbeat.clamped();
+    }
     if let Err(e) = state.config.save() {
         state.log_trace(
             "error",
@@ -1252,6 +1376,73 @@ mod tests {
                 "{name} did not survive the round trip"
             );
         }
+    }
+
+    /// The Heartbeat form crosses three representations on one save — the
+    /// typed config, the form's strings, and the policy Select's option
+    /// names. A missing getter/setter arm leaves a field silently at its
+    /// default, which nothing else catches.
+    #[tokio::test]
+    async fn heartbeat_form_round_trips_every_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(
+            leas_db::Database::open(dir.path().join("t.db"))
+                .await
+                .unwrap(),
+        );
+        let mut state = AppState::new(db, leas_config::AppConfig::default()).await;
+        state.config.heartbeat = leas_config::HeartbeatConfig {
+            enabled: true,
+            check_urls: vec![
+                "https://one.example/".to_string(),
+                "https://two.example/".to_string(),
+            ],
+            interval_secs: 90,
+            check_timeout_secs: 3,
+            policy: leas_config::SwitchPolicy::SameContinent,
+            attempt_cap: 2,
+            round_k: 8,
+            backoff_cap_secs: 120,
+            reserved_slots: 1,
+        };
+
+        let fields = build_settings_fields(&state, SettingsSection::Heartbeat).await;
+        let keys: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "enabled",
+                "policy",
+                "check_urls",
+                "interval_secs",
+                "check_timeout_secs",
+                "attempt_cap",
+                "round_k",
+                "backoff_cap_secs",
+                "reserved_slots",
+            ]
+        );
+
+        // Clobber, then replay the save: every value must come back.
+        state.config.heartbeat = leas_config::HeartbeatConfig::default();
+        apply_settings_fields(&mut state, SettingsSection::Heartbeat, &fields);
+        assert_eq!(
+            state.config.heartbeat,
+            leas_config::HeartbeatConfig {
+                enabled: true,
+                check_urls: vec![
+                    "https://one.example/".to_string(),
+                    "https://two.example/".to_string(),
+                ],
+                interval_secs: 90,
+                check_timeout_secs: 3,
+                policy: leas_config::SwitchPolicy::SameContinent,
+                attempt_cap: 2,
+                round_k: 8,
+                backoff_cap_secs: 120,
+                reserved_slots: 1,
+            }
+        );
     }
 
     /// The active ruleset is exclusive and country-scoped: the shipped table

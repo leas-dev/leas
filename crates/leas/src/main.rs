@@ -528,6 +528,9 @@ async fn run_app() -> Result<()> {
     }
     state.heed_storage = Some(heed.clone());
     state.log_sender_tx = Some(log_sender_tx.clone());
+    // Heartbeat: the actor reads the live config snapshot and acts only when
+    // enabled AND connected; it never touches the job queue.
+    leas::ops::heartbeat::spawn(&mut state);
     // 4. Install tracing subscriber with TuiLogLayer (non-blocking channel send).
     //    Do not crash if global subscriber was already set (e.g., in tests)
     let log_file = if log_to_file {

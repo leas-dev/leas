@@ -23,9 +23,109 @@ const PREV_SESSION_TEARDOWN: Duration = Duration::from_secs(5);
 const DISCONNECT_TEARDOWN: Duration = Duration::from_secs(3);
 
 /// Connect to a profile by starting the appropriate core (xray-core or sing-box).
+/// Connect to a profile, enforcing the activation gate (spec D10).
 pub fn connect_to_profile(state: &mut AppState, endpoint_id: i64) {
+    connect_to_profile_with_gate(state, endpoint_id, true);
+}
+
+/// Connect the EXACT link a fresh probe just verified.
+///
+/// The probe's success plus exit IP is the gate evidence, so the gate is not
+/// re-run (spec D11) — a second test would be a second observation of the same
+/// claim. The link is addressed explicitly: resolving `active_protocol()` here
+/// could connect a DIFFERENT (unverified, possibly purged) link if the
+/// endpoint's selection changed while the probe ran.
+pub async fn connect_verified_link(state: &mut AppState, endpoint_id: i64, protocol_id: i64) {
+    let ids = [leas_db::models::EndpointId::new(endpoint_id)];
+    let Ok(rows) = state
+        .db
+        .load_page_projection(&ids, leas_linkstate::LinkDomain::All)
+        .await
+    else {
+        state.log_trace("error", "tui::ops::connect", "Verified link load failed");
+        return;
+    };
+    let Some(row) = rows.into_iter().next() else {
+        state.log_trace("error", "tui::ops::connect", "Verified endpoint row is gone");
+        return;
+    };
+    let pid = leas_db::models::ProtocolId::new(protocol_id);
+    let Some(protocol) = row.protocols.get(&pid) else {
+        state.log_trace("error", "tui::ops::connect", "Verified protocol row is gone");
+        return;
+    };
+    if row
+        .links
+        .iter()
+        .find(|l| l.protocol_id == pid)
+        .is_none_or(|link| crate::ops::heartbeat::activation_of(link) == crate::ops::heartbeat::Activation::Refuse)
+    {
+        state.log_trace(
+            "warn",
+            "tui::ops::connect",
+            "Verified link refused: it carries a purge verdict",
+        );
+        return;
+    }
+    let proto_kind = protocol.proto_kind;
+    let endpoint = row.endpoint;
+    let addresses = row.resolved_ips;
+    connect_selected(state, endpoint, addresses, pid, proto_kind);
+}
+
+fn connect_to_profile_with_gate(state: &mut AppState, endpoint_id: i64, enforce_gate: bool) {
     if state.connecting {
         return;
+    }
+    if enforce_gate
+        && let Some(row) = state
+            .endpoints
+            .iter()
+            .find(|r| r.endpoint.id.get() == endpoint_id)
+        && let Some((link, _)) = row.active_protocol()
+    {
+        match crate::ops::heartbeat::activation_of(link) {
+            crate::ops::heartbeat::Activation::Ready => {}
+            crate::ops::heartbeat::Activation::Refuse => {
+                state.log_trace(
+                    "warn",
+                    "tui::ops::connect",
+                    "Activation refused: this link carries a purge verdict",
+                );
+                return;
+            }
+            crate::ops::heartbeat::Activation::Verify => {
+                // Verify-then-connect: one Real Test through the link. Its
+                // result resumes the connect (the event handler owns that).
+                let protocol_id = link.protocol_id.get();
+                state.log_trace(
+                    "info",
+                    "tui::ops::connect",
+                    "Activation needs a successful Real Test first",
+                );
+                // Register only when a probe actually started, or when a
+                // RealPing already in flight will report for this pair. A
+                // stale entry would let an unrelated later success connect.
+                let started = crate::ops::ping::start_real_ping(state, endpoint_id, protocol_id);
+                let real_in_flight = state
+                    .testing_details
+                    .get(&(endpoint_id, protocol_id))
+                    .is_some_and(|kind| *kind == leas_core::speed_test::TestType::RealPing);
+                if started || real_in_flight {
+                    state
+                        .heartbeat
+                        .pending_activation
+                        .insert((endpoint_id, protocol_id));
+                } else {
+                    state.log_trace(
+                        "warn",
+                        "tui::ops::connect",
+                        "Activation refused: a probe for this link is already running",
+                    );
+                }
+                return;
+            }
+        }
     }
 
     let (endpoint, addresses, protocol_id, proto_kind) = {
@@ -57,6 +157,30 @@ pub fn connect_to_profile(state: &mut AppState, endpoint_id: i64) {
             protocol.proto_kind,
         )
     };
+    if state.core_event_tx.is_none() {
+        state.log_trace(
+            "error",
+            "tui::ops::connect",
+            "Core event channel not initialized",
+        );
+        return;
+    }
+    connect_selected(state, endpoint, addresses, protocol_id, proto_kind);
+}
+
+/// Start the session for an EXPLICIT link, bypassing the page lookup.
+///
+/// Two callers need this: the normal connect path (after the gate and the
+/// active-link resolution) and Heartbeat's switch, whose candidate may live
+/// outside the loaded page — the page is a ≤200-row window, not the feed.
+pub(crate) fn connect_selected(
+    state: &mut AppState,
+    endpoint: leas_db::models::Endpoint,
+    addresses: Vec<std::net::IpAddr>,
+    protocol_id: leas_db::models::ProtocolId,
+    proto_kind: leas_proto::proto_spec::ProtocolKind,
+) {
+    let endpoint_id = endpoint.id.get();
 
     // If already connected/disconnecting, send stop signal first
     if let Some(tx) = state.disconnect_tx.take() {
@@ -267,6 +391,25 @@ pub fn disconnect(state: &mut AppState) {
     }
     state.connected = false;
     state.live_proxy.clear();
+    state.heartbeat.pending_activation.clear();
+    // A user stop disarms Heartbeat even if the session task swallows its own
+    // Disconnected: publish, clear the active pair and the baseline, and bump
+    // the generation so a stale switch request is ignored.
+    let _ = state.heartbeat.connected.send_replace(false);
+    *state
+        .heartbeat
+        .active
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *state
+        .heartbeat
+        .baseline
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    state
+        .heartbeat
+        .generation
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     state.connected_protocol_id = None;
     state.connected_link = None;
     state.pending_link_alive = None;
@@ -349,6 +492,44 @@ mod tests {
         .unwrap()
     }
 
+    /// An untested link is NOT connected directly: the gate starts one Real
+    /// Test and records the pair, and the result handler resumes the connect
+    /// (spec D10). No session may start before that result.
+    #[tokio::test]
+    async fn an_untested_link_is_verified_before_it_connects() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            leas_db::Database::open(dir.path().join("t.db"))
+                .await
+                .unwrap(),
+        );
+        let mut row = fake_row(100, "h100.example", 1);
+        let pid = row.links[0].protocol_id;
+        row.protocols.insert(pid, placeholder_protocol(pid.get()));
+        db.upsert_endpoint(&row.endpoint).await.unwrap();
+        db.upsert_protocol(row.protocols.get(&pid).unwrap())
+            .await
+            .unwrap();
+        db.upsert_link(&row.links[0]).await.unwrap();
+
+        let mut state = crate::AppState::new(db, AppConfig::default()).await;
+        state.endpoints = vec![row];
+        state.selected_index = 0;
+
+        state.connect_to_profile(100);
+        let key = (100, pid.get());
+        assert!(
+            state.heartbeat.pending_activation.contains(&key),
+            "the gate must remember the pair until its probe reports"
+        );
+        assert!(
+            state.testing_profiles.contains(&key),
+            "the gate starts exactly one probe, through the normal path"
+        );
+        assert!(!state.connecting, "no session starts before verification");
+        assert!(state.connected_protocol_id.is_none());
+    }
+
     #[tokio::test]
     async fn connect_failure_placeholder_errors_without_touching_markers() {
         let dir = tempfile::tempdir().unwrap();
@@ -362,10 +543,14 @@ mod tests {
         let mut row = fake_row(100, "h100.example", 1);
         let pid = row.links[0].protocol_id;
         row.protocols.insert(pid, placeholder_protocol(pid.get()));
-        // Pre-existing latency + error markers must survive a connect
-        // failure (a failed connect is NOT a ping — no markers written).
+        // Pre-existing latency + error markers must survive a connect failure
+        // (a failed connect is NOT a ping — no markers written). The link is
+        // activatable (a real probe succeeded and an exit was observed, spec
+        // D10) so the test still reaches the build failure it is about.
         let link = &mut row.links[0];
-        link.latency = Latency::fast(42);
+        link.latency = Latency::real_with_ip(42, Some("203.0.113.9".to_string()));
+        link.stab_mask = 1;
+        link.stab_len = 1;
         link.error = Some(ErrorInfo {
             kind: ProfileErr::Fast,
             text: "previous failure".to_string(),

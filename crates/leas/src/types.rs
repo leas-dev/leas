@@ -440,6 +440,7 @@ pub enum SettingsSection {
     SpeedTest,
     Logging,
     RouteProbes,
+    Heartbeat,
 }
 
 impl std::fmt::Display for SettingsSection {
@@ -455,6 +456,7 @@ impl std::fmt::Display for SettingsSection {
             Self::SpeedTest => write!(f, "Speed Test"),
             Self::Logging => write!(f, "Logging"),
             Self::RouteProbes => write!(f, "Route Probes"),
+            Self::Heartbeat => write!(f, "Heartbeat"),
         }
     }
 }
@@ -623,6 +625,22 @@ pub enum CoreEvent {
     /// The DNS latency test finished (or was stopped): clear the meters and
     /// let the job scheduler advance.
     DnsTestDone,
+    /// Heartbeat asks the UI task for one Real Test on a link. The actor has
+    /// no `AppState`, so every mutation is a request the loop applies.
+    HeartbeatProbeRequest {
+        endpoint_id: i64,
+        protocol_id: i64,
+    },
+    /// Heartbeat asks the UI task to switch the active link to a candidate it
+    /// just verified. The loop owns the decision; the UI task owns the
+    /// mutation (disconnect, pin the protocol, connect).
+    HeartbeatSwitch {
+        endpoint_id: i64,
+        protocol_id: i64,
+        /// The session generation the decision was made in; the handler
+        /// ignores a request from an older generation.
+        generation: u64,
+    },
     /// One per-host accounting snapshot from the in-process native core
     /// (emitted once a second for the Sniffer pane). Boxed: the inline
     /// `SmallVec` would otherwise dominate every `CoreEvent`.

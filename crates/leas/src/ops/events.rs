@@ -498,6 +498,21 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                 state.connecting = false;
                 state.connection_error = None;
                 state.log_trace("info", "core::process", "Connected [native]");
+                // Heartbeat: arm, publish the active link, and refresh the
+                // exit baseline through the live session (D8/D9).
+                let _ = state.heartbeat.connected.send_replace(true);
+                // `connected_link` is (protocol, endpoint) by construction;
+                // the actor works in (endpoint, protocol) order, so the pair
+                // is normalized HERE — a swap makes the active-link probe
+                // address a nonexistent link and every check round look
+                // tunnel-dead.
+                *state
+                    .heartbeat
+                    .active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    state.connected_link.map(|(protocol, endpoint)| (endpoint, protocol));
+                crate::ops::heartbeat::spawn_baseline_refresh(state);
             }
             CoreEvent::Disconnected => {
                 // Ignore stale Disconnected if already reconnecting
@@ -516,6 +531,21 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                     // keep showing the last session's deltas.
                     state.current_traffic_up = 0;
                     state.current_traffic_down = 0;
+                    let _ = state.heartbeat.connected.send_replace(false);
+                    *state
+                        .heartbeat
+                        .active
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    *state
+                        .heartbeat
+                        .baseline
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    state
+                        .heartbeat
+                        .generation
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     state.log_trace("info", "core::process", "Core process stopped");
                 }
             }
@@ -526,6 +556,23 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                 state.pending_link_alive = None;
                 state.connected_link = None;
                 state.live_proxy.clear();
+                // A failed session must disarm Heartbeat too: a wedged
+                // session can swallow its own Disconnected.
+                let _ = state.heartbeat.connected.send_replace(false);
+                *state
+                    .heartbeat
+                    .active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *state
+                    .heartbeat
+                    .baseline
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                state
+                    .heartbeat
+                    .generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 state.log_trace(
                     "error",
                     "core::process",
@@ -836,6 +883,21 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                 let writer = Arc::clone(&state.link_stage);
 
                 let mut on_page = true;
+                // Heartbeat owns this probe: its candidate may be outside the
+                // loaded page, so the result must still reach the write-behind
+                // (RESULT + STAB). The ticket is the ownership mark.
+                let heartbeat_owned = state
+                    .heartbeat
+                    .pending_probes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains_key(&(endpoint_id, protocol_id))
+                    || state
+                        .heartbeat
+                        .owned_probes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .contains(&(endpoint_id, protocol_id));
                 let name = {
                     let row = state
                         .endpoints
@@ -853,7 +915,7 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                             // PURGE only when the verdict moved.
                             let is_real = test_type == TestType::RealPing;
                             let sample = is_real
-                                && state.batch_progress.is_none()
+                                && (state.batch_progress.is_none() || heartbeat_owned)
                                 && !error.as_deref().is_some_and(|e| {
                                     e.starts_with(crate::ops::ping::UNTESTABLE_PREFIX)
                                 });
@@ -921,6 +983,125 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                     fmt_profile_id(protocol_id)
                 };
 
+                if !on_page
+                    && heartbeat_owned
+                    && test_type == TestType::RealPing
+                    && !error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with(crate::ops::ping::UNTESTABLE_PREFIX))
+                {
+                    // Off-page candidate: the row is not in `state.endpoints`,
+                    // so the block above staged nothing. Load the link, apply
+                    // the same result and ring sample, and stage it — the ring
+                    // and the exit IP are the evidence the next policy check
+                    // and the connect gate read (D5/D11).
+                    let ids = [leas_db::models::EndpointId::new(endpoint_id)];
+                    match state
+                        .db
+                        .load_page_projection(&ids, leas_linkstate::LinkDomain::All)
+                        .await
+                    {
+                        Ok(rows) => {
+                            if let Some(row) = rows.into_iter().next()
+                                && let Some(link) = row
+                                    .links
+                                    .into_iter()
+                                    .find(|l| l.protocol_id.get() == protocol_id)
+                            {
+                                let mut link = link;
+                                if let Some(groups) = apply_test_result(
+                                    &mut link,
+                                    test_type,
+                                    latency_ms,
+                                    transport_ms,
+                                    speed_bps,
+                                    ip_info.as_deref(),
+                                    error.as_deref(),
+                                    purge,
+                                    marker_kind,
+                                    auth_ack,
+                                    failure,
+                                ) {
+                                    let ok = error.is_none();
+                                    let (mask, len) = leas_db::endpoint_rank::append_sample(
+                                        link.stab_mask.cast_unsigned(),
+                                        u8::try_from(link.stab_len.clamp(
+                                            0,
+                                            i64::from(leas_db::endpoint_rank::STAB_WINDOW),
+                                        ))
+                                        .unwrap_or(0),
+                                        ok,
+                                    );
+                                    link.stab_mask = mask.cast_signed();
+                                    link.stab_len = i64::from(len);
+                                    state
+                                        .link_stage
+                                        .stage(&link, groups.union(LinkGroups::STAB));
+                                }
+                            }
+                        }
+                        Err(e) => tracing::warn!(
+                            target: "tui::ops::events",
+                            %e,
+                            "heartbeat result for an off-page link could not load the row"
+                        ),
+                    }
+                    state
+                        .heartbeat
+                        .owned_probes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&(endpoint_id, protocol_id));
+                }
+                // Heartbeat probe ticket: the actor waits on this report.
+                let ticket = state
+                    .heartbeat
+                    .pending_probes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&(endpoint_id, protocol_id));
+                if let Some(tx) = ticket {
+                    let _ = tx.send(crate::ops::heartbeat::ProbeReport {
+                        ok: error.is_none(),
+                        exit: exit_ip(ip_info.as_deref())
+                            .and_then(|ip| ip.parse().ok()),
+                        error: error.clone(),
+                    });
+                }
+                // Activation gate: the connect path started this probe and is
+                // waiting for its result (spec D10/D11). The row above was
+                // already updated (ring, exit IP, marker), so the resumed
+                // connect passes the status predicate by construction.
+                if test_type == TestType::RealPing
+                    && state
+                        .heartbeat
+                        .pending_activation
+                        .remove(&(endpoint_id, protocol_id))
+                {
+                    match (error.as_deref(), exit_ip(ip_info.as_deref())) {
+                        (None, Some(ip)) => {
+                            state.log_trace(
+                                "info",
+                                "tui::ops::heartbeat",
+                                &format!("Activation verified {name}: exit {ip}; connecting"),
+                            );
+                            crate::ops::connect::connect_verified_link(
+                                state, endpoint_id, protocol_id,
+                            )
+                            .await;
+                        }
+                        (None, None) => state.log_trace(
+                            "warn",
+                            "tui::ops::heartbeat",
+                            "Activation refused: the probe succeeded but no exit IP was observed",
+                        ),
+                        (Some(err), _) => state.log_trace(
+                            "info",
+                            "tui::ops::heartbeat",
+                            &format!("Activation refused for {name}: {err}"),
+                        ),
+                    }
+                }
                 if let Some(err) = &error {
                     // Per-result lines are data, not diagnostics: the failure
                     // TEXT is already persisted on the link (`profile_stats.
@@ -1106,6 +1287,152 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                     state,
                     crate::ops::job_scheduler::TerminalEvent::DnsTestDone,
                 );
+            }
+            CoreEvent::HeartbeatProbeRequest {
+                endpoint_id,
+                protocol_id,
+            } => {
+                // A probe already in flight for this link is reported as a
+                // refusal instead of silently starting nothing (the actor
+                // would otherwise wait out its whole budget).
+                let refuse = |state: &mut crate::AppState, why: String| {
+                    let ticket = state
+                        .heartbeat
+                        .pending_probes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&(endpoint_id, protocol_id));
+                    if let Some(tx) = ticket {
+                        let _ = tx.send(crate::ops::heartbeat::ProbeReport {
+                            ok: false,
+                            exit: None,
+                            error: Some(why),
+                        });
+                    }
+                };
+                // The candidate need not be on the loaded page: load its row
+                // from the DB (a page-scoped lookup would report "Profile not
+                // found" and strand the actor's ticket).
+                let ids = [leas_db::models::EndpointId::new(endpoint_id)];
+                match state
+                    .db
+                    .load_page_projection(&ids, leas_linkstate::LinkDomain::All)
+                    .await
+                {
+                    Ok(rows) => match rows.into_iter().next() {
+                        Some(row) => {
+                            let pid = leas_db::models::ProtocolId::new(protocol_id);
+                            if row.protocols.contains_key(&pid) {
+                                let endpoint = row.endpoint;
+                                let addresses = row.resolved_ips;
+                                if crate::ops::ping::start_real_ping_selected(
+                                    state, endpoint, addresses, pid,
+                                ) {
+                                    state
+                                        .heartbeat
+                                        .owned_probes
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .insert((endpoint_id, protocol_id));
+                                } else {
+                                    // A RealPing already in flight reports for
+                                    // this pair (piggyback); anything else
+                                    // (fast probe, refused start) is a refusal.
+                                    let real_in_flight = state
+                                        .testing_details
+                                        .get(&(endpoint_id, protocol_id))
+                                        .is_some_and(|kind| {
+                                            *kind == leas_core::speed_test::TestType::RealPing
+                                        });
+                                    if !real_in_flight {
+                                        refuse(state, "probe could not start".to_string());
+                                    }
+                                }
+                            } else {
+                                refuse(state, "protocol row is gone".to_string());
+                            }
+                        }
+                        None => refuse(state, "endpoint row is gone".to_string()),
+                    },
+                    Err(e) => refuse(state, format!("candidate load failed: {e}")),
+                }
+            }
+            CoreEvent::HeartbeatSwitch {
+                endpoint_id,
+                protocol_id,
+                generation,
+            } => {
+                if state
+                    .heartbeat
+                    .generation
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    != generation
+                {
+                    state.log_trace(
+                        "info",
+                        "tui::ops::heartbeat",
+                        "switch ignored: the session changed while the round ran",
+                    );
+                    continue;
+                }
+                state.log_trace(
+                    "info",
+                    "tui::ops::heartbeat",
+                    &format!("switching to endpoint {endpoint_id} protocol {protocol_id}"),
+                );
+                // The candidate need not be on the loaded page (the page is a
+                // ≤200-row window): load the row from the DB and connect the
+                // EXPLICIT link.
+                let ids = [leas_db::models::EndpointId::new(endpoint_id)];
+                match state
+                    .db
+                    .load_page_projection(&ids, leas_linkstate::LinkDomain::All)
+                    .await
+                {
+                    Ok(rows) => {
+                        if let Some(row) = rows.into_iter().next() {
+                            let pid = leas_db::models::ProtocolId::new(protocol_id);
+                            if let Some(protocol) = row.protocols.get(&pid) {
+                                let proto_kind = protocol.proto_kind;
+                                let endpoint = row.endpoint.clone();
+                                let addresses = row.resolved_ips.clone();
+                                // Spec §4.4 order: disconnect, pin, connect.
+                                state.disconnect();
+                                let pinned = crate::ops::profiles::set_protocol_default(
+                                    state, endpoint_id, protocol_id,
+                                )
+                                .await;
+                                if !pinned {
+                                    state.log_trace(
+                                        "warn",
+                                        "tui::ops::heartbeat",
+                                        "switch continues without a persisted protocol pin",
+                                    );
+                                }
+                                crate::ops::connect::connect_selected(
+                                    state, endpoint, addresses, pid, proto_kind,
+                                );
+                            } else {
+                                state.log_trace(
+                                    "error",
+                                    "tui::ops::heartbeat",
+                                    "switch aborted: the protocol row is gone",
+                                );
+                            }
+                        } else {
+                            state.log_trace(
+                                "error",
+                                "tui::ops::heartbeat",
+                                "switch aborted: the endpoint row is gone",
+                            );
+                        }
+                    }
+                    Err(e) => state.log_trace(
+                        "error",
+                        "tui::ops::heartbeat",
+                        &format!("switch aborted: candidate load failed: {e}"),
+                    ),
+                }
             }
             CoreEvent::HostFeaturesLoaded(checker) => {
                 state.host_features = Some(checker);
@@ -1481,7 +1808,11 @@ pub(crate) fn drain_pending_stats_updates(state: &mut AppState) -> Vec<ProfileSt
                 }
             }
             // Session-scoped: dropped at the disconnect boundary.
-            CoreEvent::Connected | CoreEvent::Disconnected | CoreEvent::Error(_) => {}
+            CoreEvent::Connected
+            | CoreEvent::Disconnected
+            | CoreEvent::Error(_)
+            | CoreEvent::HeartbeatProbeRequest { .. }
+            | CoreEvent::HeartbeatSwitch { .. } => {}
             other => non_stats.push(other),
         }
     }
@@ -2240,6 +2571,41 @@ mod tests {
 
         // Every native session starts empty — there is no subprocess arm
         // that could leave the ring alone.
+    }
+
+    /// The actor and the event handler must agree on the pair order: the
+    /// session stores (protocol, endpoint), the loop probes (endpoint,
+    /// protocol). A swap turns every active-link confirm into "Profile not
+    /// found" and a false switch.
+    #[tokio::test]
+    async fn connected_publishes_the_active_pair_in_endpoint_protocol_order() {
+        let (mut state, tx) = event_state().await;
+        state.pending_link_alive = Some((77, 11)); // (protocol, endpoint)
+        tx.send(CoreEvent::Connected).await.unwrap();
+        poll_core_events(&mut state).await;
+        assert_eq!(
+            *state
+                .heartbeat
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some((11, 77)),
+            "the actor reads (endpoint, protocol)"
+        );
+        assert!(*state.heartbeat.connected.borrow());
+
+        state.connected = false;
+        tx.send(CoreEvent::Disconnected).await.unwrap();
+        poll_core_events(&mut state).await;
+        assert_eq!(
+            *state
+                .heartbeat
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            None
+        );
+        assert!(!*state.heartbeat.connected.borrow());
     }
 
     #[tokio::test]

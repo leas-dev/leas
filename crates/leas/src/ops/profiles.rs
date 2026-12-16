@@ -1123,7 +1123,7 @@ pub async fn set_active(state: &mut AppState, id: &str) {
 /// Pin a specific protocol as the endpoint's default (manual override).
 /// Writes the override to DB and updates the in-memory row so the UI
 /// switches immediately — same rationale as `set_active`: no reload.
-pub async fn set_protocol_default(state: &mut AppState, endpoint_id: i64, protocol_id: i64) {
+pub async fn set_protocol_default(state: &mut AppState, endpoint_id: i64, protocol_id: i64) -> bool {
     let pid = leas_db::models::ProtocolId::new(protocol_id);
     if let Err(e) = state
         .db
@@ -1135,7 +1135,7 @@ pub async fn set_protocol_default(state: &mut AppState, endpoint_id: i64, protoc
             "tui::ops::profiles",
             &format!("Failed to set protocol override: {e}"),
         );
-        return;
+        return false;
     }
     if let Some(row) = state
         .endpoints
@@ -1146,6 +1146,7 @@ pub async fn set_protocol_default(state: &mut AppState, endpoint_id: i64, protoc
     }
     state.endpoints_gen = state.endpoints_gen.wrapping_add(1);
     state.filter_cache_valid.set(false);
+    true
 }
 
 /// Cycle purgatory view: Active → Stale → All → Active
@@ -1910,6 +1911,10 @@ mod page_nav_tests {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::large_futures,
+    reason = "each test holds an AppState (a fixture value, not a service handle) across its awaits; the size is the fixture, not a spawn target"
+)]
 mod view_window_tests {
     use std::sync::Arc;
 

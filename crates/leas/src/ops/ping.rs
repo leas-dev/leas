@@ -272,33 +272,58 @@ pub fn start_tcp_ping(state: &mut AppState, endpoint_id: i64, protocol_id: i64) 
 /// spawned task (the probe consumes the typed [`ProtocolConfig`]), then the
 /// native capability gate decides between a probe and the persisted
 /// "not testable" marker.
-pub fn start_real_ping(state: &mut AppState, endpoint_id: i64, protocol_id: i64) {
+/// Start one Real Test for the active link of `endpoint_id`.
+///
+/// Returns whether a probe was actually started; `false` means another probe
+/// holds the link (the caller decides whether to piggyback on it).
+pub fn start_real_ping(state: &mut AppState, endpoint_id: i64, protocol_id: i64) -> bool {
     if state.testing_profiles.contains(&(endpoint_id, protocol_id)) {
-        return;
+        return false;
     }
 
     // Resolve by the (endpoint, protocol) pair — see `start_tcp_ping` for why
     // protocol-only lookup is wrong for shared `Protocol` rows.
-    let endpoint;
-    let addresses;
-    let protocol_id_typed;
-    if let Some(r) = state
+    let Some(row) = state
         .endpoints
         .iter()
         .find(|r| r.endpoint.id.get() == endpoint_id)
-        && let Some(l) = r.links.iter().find(|l| l.protocol_id.get() == protocol_id)
-    {
-        endpoint = r.endpoint.clone();
-        addresses = r.resolved_ips.clone();
-        protocol_id_typed = l.protocol_id;
-    } else {
+    else {
         state.log_trace("error", "tui::ops::ping", "Profile not found for real ping");
-        return;
+        return false;
+    };
+    let Some(link) = row
+        .links
+        .iter()
+        .find(|l| l.protocol_id.get() == protocol_id)
+    else {
+        state.log_trace("error", "tui::ops::ping", "Profile not found for real ping");
+        return false;
+    };
+    let endpoint = row.endpoint.clone();
+    let addresses = row.resolved_ips.clone();
+    start_real_ping_selected(state, endpoint, addresses, link.protocol_id)
+}
+
+/// Start one Real Test for an EXPLICIT link.
+///
+/// The page is a ≤200-row window, not the feed: Heartbeat's candidates live
+/// off-page, so the probe must not resolve its row from `state.endpoints`.
+/// The protocol row is still loaded (with config) from the DB in the task.
+pub(crate) fn start_real_ping_selected(
+    state: &mut AppState,
+    endpoint: leas_db::models::Endpoint,
+    addresses: Vec<std::net::IpAddr>,
+    protocol_id_typed: leas_db::models::ProtocolId,
+) -> bool {
+    let endpoint_id = endpoint.id.get();
+    let protocol_id = protocol_id_typed.get();
+    if state.testing_profiles.contains(&(endpoint_id, protocol_id)) {
+        return false;
     }
 
     let tx = match &state.core_event_tx {
         Some(tx) => tx.clone(),
-        None => return,
+        None => return false,
     };
     state
         .testing_details
@@ -498,6 +523,7 @@ pub fn start_real_ping(state: &mut AppState, endpoint_id: i64, protocol_id: i64)
             "real_ping_result",
         );
     });
+    true
 }
 
 /// Start speed test (download through proxy) on the given profile.
@@ -4088,7 +4114,13 @@ fn start_batch(state: &mut AppState, plan: PlanSource, real_phase: bool, dedup_e
     let ping_url = state.config.speed_test.ping_url.clone();
     let fallback_url = state.config.speed_test.probe_fallback_url.clone();
     let ip_provider = state.config.speed_test.ip_provider;
-    let real_concurrency = state.config.speed_test.real_ping_concurrency.max(1);
+    // Heartbeat's reserved slice comes out of this budget while it is armed
+    // (spec D12): the actor's own probe path is separate, so subtracting here
+    // keeps total network fan-out unchanged.
+    let real_concurrency = crate::ops::heartbeat::effective_batch_concurrency(
+        state.config.speed_test.real_ping_concurrency,
+        &state.config.heartbeat,
+    );
     let error_ttl_hours = state.config.speed_test.error_ttl_hours;
     let dns_cache_ttl_secs = state.dns_cache_ttl_secs;
     // Sleep the full deferral window once, then re-schedule (the window is
@@ -6837,5 +6869,92 @@ mod tests {
             vec!["10.0.0.1".to_string()],
             "a soft failure keeps its class and dials once"
         );
+    }
+}
+
+#[cfg(test)]
+mod offpage_probe_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use leas_config::AppConfig;
+    use leas_db::models::{EndpointId, ProfileStats, ProtocolId};
+
+    use crate::ops::profiles::test_support::fake_row;
+
+    /// Heartbeat's candidate lives outside the loaded page (the page is a
+    /// ≤200-row window). The explicit-link probe must run and report anyway;
+    /// a page-scoped lookup would log "Profile not found" and strand the
+    /// actor's ticket.
+    #[tokio::test]
+    async fn selected_real_ping_probes_a_row_outside_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            leas_db::Database::open(dir.path().join("t.db"))
+                .await
+                .unwrap(),
+        );
+        let mut state = crate::AppState::new(db, AppConfig::default()).await;
+        state.endpoints.clear(); // nothing on the page
+        state.config.speed_test.real_ping_timeout_secs =
+            leas_config::DurationOrSecs::from(Duration::from_millis(200));
+        state.config.speed_test.real_ping_retries = 0;
+
+        let row = fake_row(9, "10.0.0.1", 1);
+        let pid = row.links[0].protocol_id;
+        state.db.upsert_endpoint(&row.endpoint).await.unwrap();
+        state
+            .db
+            .upsert_protocol(row.protocols.get(&pid).unwrap())
+            .await
+            .unwrap();
+        state.db.upsert_link(&row.links[0]).await.unwrap();
+
+        // Register the ticket exactly as the Heartbeat actor does: ownership
+        // is what routes an off-page result into the write-behind.
+        let (ticket_tx, mut ticket_rx) = tokio::sync::mpsc::unbounded_channel();
+        state
+            .heartbeat
+            .pending_probes
+            .lock()
+            .unwrap()
+            .insert((9, pid.get()), ticket_tx);
+        super::start_real_ping_selected(
+            &mut state,
+            row.endpoint.clone(),
+            row.resolved_ips.clone(),
+            pid,
+        );
+
+        // The probe must settle (and write its failure marker) even though no
+        // page row exists for the endpoint.
+        let mut stored: Option<ProfileStats> = None;
+        for _ in 0..400 {
+            let _ = state.poll_core_events().await;
+            if state.testing_profiles.is_empty() {
+                let _ = state.link_stage.flush().await;
+                let mut conn = state.db.connection().await.unwrap();
+                stored = ProfileStats::filter_by_protocol_id_and_endpoint_id(
+                    ProtocolId::new(pid.get()),
+                    EndpointId::new(9),
+                )
+                .first()
+                .exec(&mut conn)
+                .await
+                .unwrap();
+                if stored.as_ref().is_some_and(|l| l.error.is_some()) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stored = stored.expect("link persisted");
+        assert!(
+            stored.error.is_some(),
+            "the off-page probe must report its result, not hang"
+        );
+        assert!(state.testing_profiles.is_empty(), "the probe settled");
+        let report = ticket_rx.recv().await.expect("the actor's ticket reports");
+        assert!(report.error.is_some(), "a failed probe reports its error");
     }
 }

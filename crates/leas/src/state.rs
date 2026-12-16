@@ -95,6 +95,57 @@ impl ProxyEndpoint {
     }
 }
 
+/// Runtime state shared between the Heartbeat actor, the connect path and the
+/// event handler.
+///
+/// The loop itself lives in `ops::heartbeat`; nothing here is persisted except
+/// the rotation cursor (which lives in `app_meta`). Boxed in [`AppState`]
+/// because a 100-byte field trips `clippy::large_futures` on async fns that
+/// hold the state across an await.
+#[derive(Debug)]
+pub struct HeartbeatRuntime {
+    /// `(endpoint, protocol)` links whose connect is waiting on the gate's
+    /// verification probe. The result handler resumes the connect on success
+    /// and drops the entry on failure.
+    pub pending_activation: std::collections::HashSet<(i64, i64)>,
+    /// Probe tickets: the actor inserts a sender, the result handler removes
+    /// it and reports. Shared by `Arc` so the detached actor can reach it.
+    pub pending_probes: crate::ops::heartbeat::ProbeQueue,
+    /// The live session's exit identity (the policy baseline, spec D8/D9).
+    pub baseline: std::sync::Arc<std::sync::Mutex<Option<crate::ops::heartbeat::ObservedExit>>>,
+    /// The active `(endpoint, protocol)` the loop re-tests before a switch.
+    pub active: std::sync::Arc<std::sync::Mutex<Option<(i64, i64)>>>,
+    /// The clamped config the actor reads; settings saves rewrite it.
+    pub config: std::sync::Arc<std::sync::RwLock<leas_config::HeartbeatConfig>>,
+    /// Publish of the session's connected state, so the actor arms and
+    /// disarms without polling.
+    pub connected: tokio::sync::watch::Sender<bool>,
+    /// Monotonic session generation: bumped on every Connected/Disconnected/
+    /// Error and on a user disconnect. The actor snapshots it before a switch
+    /// so a user action mid-round aborts the stale decision, and the switch
+    /// handler ignores a request from an older generation.
+    pub generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Links whose probe the actor OWNS even after its ticket times out: the
+    /// late result still stages RESULT+STAB off-page (ownership is a set, not
+    /// the ticket's presence).
+    pub owned_probes: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(i64, i64)>>>,
+}
+
+impl Default for HeartbeatRuntime {
+    fn default() -> Self {
+        Self {
+            pending_activation: std::collections::HashSet::new(),
+            pending_probes: std::sync::Arc::default(),
+            baseline: std::sync::Arc::default(),
+            active: std::sync::Arc::default(),
+            config: std::sync::Arc::default(),
+            connected: tokio::sync::watch::channel(false).0,
+            generation: std::sync::Arc::default(),
+            owned_probes: std::sync::Arc::default(),
+        }
+    }
+}
+
 /// The endpoint of the currently live tunnel; `None` while disconnected.
 #[derive(Debug, Default)]
 pub struct LiveProxy {
@@ -131,6 +182,8 @@ pub struct AppState {
     /// Wrapped in `Arc` so the T19 batch pipeline can clone it into its
     /// spawned task.
     pub scheduler: Arc<scheduler::TaskScheduler>,
+    /// Heartbeat gate scratch (see [`HeartbeatRuntime`]).
+    pub heartbeat: Box<HeartbeatRuntime>,
     /// Write-behind persistence for `profile_stats` mutations. Result writes
     /// and scheduler transitions `stage()` here instead of committing on the
     /// UI task; the flush task turns a window of staged rows into one
@@ -395,6 +448,9 @@ pub struct AppState {
 
     /// Geo IP mmdb lookup (None until constructed; construction is cheap, no I/O).
     pub geo_ip: Option<Arc<leas_geoip::GeoIp>>,
+    /// The `GeoLite2-ASN` database (Heartbeat switch policy). Lazy like the
+    /// city database: nothing downloads until a restricted policy asks.
+    pub asn_db: Option<Arc<leas_geoip::AsnDb>>,
     /// Cached DNS resolver (construction is cheap, no I/O).
     pub dns_resolver: Option<Arc<leas_dns::DnsResolver>>,
     /// Whitelist checker (loaded in background; None until `HostFeaturesLoaded`).
@@ -927,6 +983,7 @@ impl AppState {
             log_seek_home: false,
             connected: false,
             live_proxy: Arc::new(LiveProxy::default()),
+            heartbeat: Box::default(),
             connecting: false,
             connection_error: None,
             core_event_rx: Some(core_rx),
@@ -989,6 +1046,7 @@ impl AppState {
             log_sender_tx: None,
             logs_loaded: false,
             geo_ip: None,
+            asn_db: None,
             dns_resolver: None,
             host_features: None,
             endpoint_info: HashMap::new(),
@@ -1013,6 +1071,9 @@ impl AppState {
             .join("leas");
         state.geo_ip = Some(Arc::new(leas_geoip::GeoIp::new(
             config_dir.join("GeoLite2-City.mmdb"),
+        )));
+        state.asn_db = Some(Arc::new(leas_geoip::AsnDb::new(
+            config_dir.join("GeoLite2-ASN.mmdb"),
         )));
         // The pool is installed by `ops::dns` once the DB is read; until then
         // lookups fall back to the OS resolver configuration.

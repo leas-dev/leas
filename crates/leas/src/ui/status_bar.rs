@@ -405,6 +405,7 @@ const fn status_bar_section_label(section: SettingsSection) -> &'static str {
         SettingsSection::Logging => " Settings > Logging",
         SettingsSection::Routing => " Settings > Routing",
         SettingsSection::RouteProbes => " Settings > Route Probes",
+        SettingsSection::Heartbeat => " Settings > Heartbeat",
     }
 }
 

@@ -80,6 +80,10 @@ const SETTINGS_TREE: &[SettingsTreeGroup] = &[
                 name: "Logging",
                 section: Some(SettingsSection::Logging),
             },
+            SettingsTreeNode {
+                name: "Heartbeat",
+                section: Some(SettingsSection::Heartbeat),
+            },
         ],
     },
 ];
@@ -398,6 +402,7 @@ const fn section_name(section: SettingsSection) -> &'static str {
         SettingsSection::SpeedTest => "Speed Test",
         SettingsSection::Logging => "Logging",
         SettingsSection::RouteProbes => "Probe Hosts",
+        SettingsSection::Heartbeat => "Heartbeat",
     }
 }
 
@@ -2480,12 +2485,12 @@ mod section_list_tests {
 
     #[test]
     fn collapsed_group_hides_its_leaves_but_a_filter_reveals_them() {
-        // 10 leaves, all visible with no filter.
+        // 11 leaves, all visible with no filter.
         let list = SectionList::default();
-        assert_eq!(visible_leaves("", &list).len(), 10);
+        assert_eq!(visible_leaves("", &list).len(), 11);
         let mut collapsed = SectionList::default();
         collapsed.toggle_expanded(0);
-        assert_eq!(visible_leaves("", &collapsed).len(), 6);
+        assert_eq!(visible_leaves("", &collapsed).len(), 7);
         // A filter always shows what it matched, collapse or not.
         assert_eq!(visible_leaves("dns", &collapsed).len(), 1);
     }
@@ -2625,7 +2630,7 @@ mod navigation_tests {
         for _ in 0..40 {
             step_selection(&mut app, true);
         }
-        assert_eq!(app.settings_sections.selected, 9, "clamps at the last row");
+        assert_eq!(app.settings_sections.selected, 10, "clamps at the last row");
     }
 
     #[tokio::test]
