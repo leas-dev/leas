@@ -655,14 +655,9 @@ fn config_value(config: &leas_config::AppConfig, section: SettingsSection, key: 
         .to_string(),
         (SpeedTest, "geo_auto_update") => config.geo.auto_update.to_string(),
         (SpeedTest, "geo_update_interval") => config.geo.update_interval_hours.to_string(),
-        (
-            crate::SettingsSection::Heartbeat,
-            "enabled",
-        ) => config.heartbeat.enabled.to_string(),
+        (crate::SettingsSection::Heartbeat, "enabled") => config.heartbeat.enabled.to_string(),
         (crate::SettingsSection::Heartbeat, "policy") => config.heartbeat.policy.to_string(),
-        (crate::SettingsSection::Heartbeat, "check_urls") => {
-            config.heartbeat.check_urls.join(",")
-        }
+        (crate::SettingsSection::Heartbeat, "check_urls") => config.heartbeat.check_urls.join(","),
         (crate::SettingsSection::Heartbeat, "interval_secs") => {
             config.heartbeat.interval_secs.to_string()
         }
@@ -672,9 +667,7 @@ fn config_value(config: &leas_config::AppConfig, section: SettingsSection, key: 
         (crate::SettingsSection::Heartbeat, "attempt_cap") => {
             config.heartbeat.attempt_cap.to_string()
         }
-        (crate::SettingsSection::Heartbeat, "round_k") => {
-            config.heartbeat.round_k.to_string()
-        }
+        (crate::SettingsSection::Heartbeat, "round_k") => config.heartbeat.round_k.to_string(),
         (crate::SettingsSection::Heartbeat, "backoff_cap_secs") => {
             config.heartbeat.backoff_cap_secs.to_string()
         }

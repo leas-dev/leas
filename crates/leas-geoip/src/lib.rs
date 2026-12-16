@@ -220,15 +220,13 @@ impl GeoIp {
         }
         self.ensure_loaded().await?;
         let reader = Arc::clone(self.reader.get().expect("reader set above"));
-        let result = tokio::task::spawn_blocking(
-            move || -> anyhow::Result<Option<Arc<str>>> {
-                let result = reader.lookup(ip)?;
-                let code = result
-                    .decode_path::<&str>(&maxminddb::path!["continent", "code"])?
-                    .map(Arc::<str>::from);
-                Ok(code)
-            },
-        )
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Arc<str>>> {
+            let result = reader.lookup(ip)?;
+            let code = result
+                .decode_path::<&str>(&maxminddb::path!["continent", "code"])?
+                .map(Arc::<str>::from);
+            Ok(code)
+        })
         .await??;
         self.continent_cache.insert(ip, result.clone());
         Ok(result)
@@ -443,15 +441,15 @@ impl AsnDb {
                 return Ok(None);
             };
             let organization = entry
-                .decode_path::<&str>(
-                    &maxminddb::path!["autonomous_system_organization"],
-                )?
+                .decode_path::<&str>(&maxminddb::path!["autonomous_system_organization"])?
                 .map(Arc::<str>::from);
-            Ok(Some(Asn { number, organization }))
+            Ok(Some(Asn {
+                number,
+                organization,
+            }))
         })
         .await??;
-        self.cache
-            .insert(ip, result.clone().map(Arc::new));
+        self.cache.insert(ip, result.clone().map(Arc::new));
         Ok(result)
     }
 
@@ -550,8 +548,13 @@ impl AsnDb {
 
 /// Streams the ASN database to `dest` atomically.
 async fn fetch_geolite_asn_to(dest: &Path) -> anyhow::Result<()> {
-    fetch_validated(GEOLITE_ASN_DOWNLOAD, dest, MAX_GEOLITE_ASN_BYTES, |_| Ok(()))
-        .await
+    fetch_validated(
+        GEOLITE_ASN_DOWNLOAD,
+        dest,
+        MAX_GEOLITE_ASN_BYTES,
+        |_| Ok(()),
+    )
+    .await
 }
 
 /// Idempotent install of the process-level rustls `CryptoProvider` (ring).
@@ -715,16 +718,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let fetcher_calls = Arc::clone(&calls);
-        let db = AsnDb::new_with_fetcher(
-            dir.path().join("GeoLite2-ASN.mmdb"),
-            move |_dest: &Path| {
+        let db =
+            AsnDb::new_with_fetcher(dir.path().join("GeoLite2-ASN.mmdb"), move |_dest: &Path| {
                 let calls = Arc::clone(&fetcher_calls);
                 Box::pin(async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     Err(anyhow::anyhow!("simulated download failure"))
                 })
-            },
-        );
+            });
 
         let ip = "1.1.1.1".parse().unwrap();
         assert!(db.asn_by_ip(ip).await.is_err());

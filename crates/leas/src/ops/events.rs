@@ -1115,8 +1115,7 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                 if let Some(tx) = ticket {
                     let _ = tx.send(crate::ops::heartbeat::ProbeReport {
                         ok: error.is_none(),
-                        exit: exit_ip(ip_info.as_deref())
-                            .and_then(|ip| ip.parse().ok()),
+                        exit: exit_ip(ip_info.as_deref()).and_then(|ip| ip.parse().ok()),
                         error: error.clone(),
                     });
                 }
@@ -1138,7 +1137,9 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                                 &format!("Activation verified {name}: exit {ip}; connecting"),
                             );
                             crate::ops::connect::connect_verified_link(
-                                state, endpoint_id, protocol_id,
+                                state,
+                                endpoint_id,
+                                protocol_id,
                             )
                             .await;
                         }
@@ -1477,7 +1478,9 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                                 // Spec §4.4 order: disconnect, pin, connect.
                                 crate::ops::connect::disconnect_for_switch(state);
                                 let pinned = crate::ops::profiles::set_protocol_default(
-                                    state, endpoint_id, protocol_id,
+                                    state,
+                                    endpoint_id,
+                                    protocol_id,
                                 )
                                 .await;
                                 if !pinned {

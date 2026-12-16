@@ -32,7 +32,9 @@ impl Identity {
     /// One-line rendering for a decision line: `AS13335/US/NA`, `-/RU/-`.
     #[must_use]
     pub(crate) fn describe(&self) -> String {
-        let asn = self.asn.map_or_else(|| "-".to_string(), |n| format!("AS{n}"));
+        let asn = self
+            .asn
+            .map_or_else(|| "-".to_string(), |n| format!("AS{n}"));
         let country = self.country.as_deref().unwrap_or("-");
         let continent = self.continent.as_deref().unwrap_or("-");
         format!("{asn}/{country}/{continent}")
@@ -59,12 +61,10 @@ pub(crate) fn policy_permits(
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
             _ => false,
         },
-        SwitchPolicy::SameContinent => {
-            match (&baseline.continent, &candidate.continent) {
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                _ => false,
-            }
-        }
+        SwitchPolicy::SameContinent => match (&baseline.continent, &candidate.continent) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        },
     }
 }
 
@@ -124,9 +124,7 @@ pub(crate) fn exit_ip(link: &ProfileStats) -> Option<IpAddr> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Activation, Identity, activation_state, policy_permits,
-    };
+    use super::{Activation, Identity, activation_state, policy_permits};
     use leas_config::SwitchPolicy;
     use rstest::rstest;
 
@@ -184,7 +182,10 @@ mod tests {
     /// so a refusal can be read without a second lookup.
     #[test]
     fn identity_describe_names_every_field() {
-        assert_eq!(identity(Some(13335), "US", "NA").describe(), "AS13335/US/NA");
+        assert_eq!(
+            identity(Some(13335), "US", "NA").describe(),
+            "AS13335/US/NA"
+        );
         assert_eq!(identity(None, "-", "-").describe(), "-/-/-");
         assert_eq!(identity(None, "RU", "-").describe(), "-/RU/-");
     }
@@ -213,17 +214,8 @@ impl CheckRound {
 
 /// One target through the live tunnel: ANY complete HTTP response is
 /// reachable; a connect/TLS/timeout/SOCKS failure is not (spec D2).
-pub(crate) async fn check_target(
-    client: &reqwest::Client,
-    url: &str,
-    timeout: Duration,
-) -> bool {
-    client
-        .get(url)
-        .timeout(timeout)
-        .send()
-        .await
-        .is_ok()
+pub(crate) async fn check_target(client: &reqwest::Client, url: &str, timeout: Duration) -> bool {
+    client.get(url).timeout(timeout).send().await.is_ok()
 }
 
 /// One round: every target concurrently. The client is built once per round so
@@ -351,8 +343,11 @@ pub struct ProbeReport {
 /// Probe tickets by link: the actor inserts the sender, the event handler
 /// removes it and reports. A `None` send means the row was not on the loaded
 /// page (the handler still reports).
-pub type ProbeQueue =
-    Arc<std::sync::Mutex<std::collections::HashMap<(i64, i64), tokio::sync::mpsc::UnboundedSender<ProbeReport>>>>;
+pub type ProbeQueue = Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<(i64, i64), tokio::sync::mpsc::UnboundedSender<ProbeReport>>,
+    >,
+>;
 
 /// A probe budget: one real ping (timeout × attempts) plus the exit phase and
 /// scheduling slack.
@@ -668,30 +663,30 @@ async fn candidates(
             break;
         };
         for row in rows {
-        let Some((link, _)) = row.active_protocol() else {
-            continue;
-        };
-        if link.purge_reason.is_some() {
-            continue;
-        }
-        // The link we are already on is not a switch target.
-        if active.is_some_and(|(endpoint, _)| endpoint == row.endpoint.id.get()) {
-            continue;
-        }
-        let candidate = Candidate {
-            endpoint_id: row.endpoint.id.get(),
-            protocol_id: link.protocol_id.get(),
-            exit: exit_ip(link),
-        };
-        match candidate.exit {
-            Some(ip) => {
-                let identity = identity_for(policy, ip, geo, asn).await;
-                match classify_exit(policy, baseline, Some(ip), &identity) {
-                    ExitClass::Satisfies => satisfying.push(candidate),
-                    ExitClass::Violates => {}
-                    ExitClass::Unknown => unknown.push(candidate),
-                }
+            let Some((link, _)) = row.active_protocol() else {
+                continue;
+            };
+            if link.purge_reason.is_some() {
+                continue;
             }
+            // The link we are already on is not a switch target.
+            if active.is_some_and(|(endpoint, _)| endpoint == row.endpoint.id.get()) {
+                continue;
+            }
+            let candidate = Candidate {
+                endpoint_id: row.endpoint.id.get(),
+                protocol_id: link.protocol_id.get(),
+                exit: exit_ip(link),
+            };
+            match candidate.exit {
+                Some(ip) => {
+                    let identity = identity_for(policy, ip, geo, asn).await;
+                    match classify_exit(policy, baseline, Some(ip), &identity) {
+                        ExitClass::Satisfies => satisfying.push(candidate),
+                        ExitClass::Violates => {}
+                        ExitClass::Unknown => unknown.push(candidate),
+                    }
+                }
                 None => unknown.push(candidate),
             }
         }
@@ -892,8 +887,7 @@ async fn actor_loop(
                         identity_for(conf.policy, exit, geo.as_deref(), asn.as_deref()).await;
                     *baseline
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(ObservedExit {
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ObservedExit {
                         ip: exit,
                         identity,
                         stale: false,
@@ -937,9 +931,10 @@ async fn actor_loop(
                     .as_ref()
                     .is_none_or(|base| base.identity.asn.is_none())
             {
-                let path = asn
-                    .as_ref()
-                    .map_or_else(|| "GeoLite2-ASN.mmdb".to_string(), |db| db.path().display().to_string());
+                let path = asn.as_ref().map_or_else(
+                    || "GeoLite2-ASN.mmdb".to_string(),
+                    |db| db.path().display().to_string(),
+                );
                 log(
                     &events,
                     "warn",
@@ -972,8 +967,7 @@ async fn actor_loop(
         for candidate in found.into_iter().take(conf.attempt_cap as usize) {
             // A user action (disconnect/reconnect) mid-round aborts the
             // decision: never fight the user's network choice.
-            if !*connected.borrow()
-                || generation.load(std::sync::atomic::Ordering::Relaxed) != gen0
+            if !*connected.borrow() || generation.load(std::sync::atomic::Ordering::Relaxed) != gen0
             {
                 log(
                     &events,
@@ -998,7 +992,9 @@ async fn actor_loop(
                         "heartbeat: candidate {}:{} rejected: {}",
                         candidate.endpoint_id,
                         candidate.protocol_id,
-                        report.error.unwrap_or_else(|| "no exit IP observed".to_string())
+                        report
+                            .error
+                            .unwrap_or_else(|| "no exit IP observed".to_string())
                     ),
                 );
                 continue;
@@ -1033,8 +1029,7 @@ async fn actor_loop(
                     continue;
                 }
             }
-            if !*connected.borrow()
-                || generation.load(std::sync::atomic::Ordering::Relaxed) != gen0
+            if !*connected.borrow() || generation.load(std::sync::atomic::Ordering::Relaxed) != gen0
             {
                 log(
                     &events,
@@ -1060,11 +1055,9 @@ async fn actor_loop(
                 // An unhealthy new link is not a success: try the next one
                 // now rather than after a whole interval.
                 let healthy = match live.get() {
-                    Some(new_proxy) => {
-                        !run_check_round(&urls, timeout, Some(&new_proxy))
-                            .await
-                            .all_failed()
-                    }
+                    Some(new_proxy) => !run_check_round(&urls, timeout, Some(&new_proxy))
+                        .await
+                        .all_failed(),
                     None => true,
                 };
                 if !healthy {
@@ -1078,12 +1071,11 @@ async fn actor_loop(
                 }
                 *baseline
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(ObservedExit {
-                        ip: exit,
-                        identity: identity.clone(),
-                        stale: false,
-                    });
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ObservedExit {
+                    ip: exit,
+                    identity: identity.clone(),
+                    stale: false,
+                });
                 let decision = base.as_ref().map_or_else(
                     || format!("heartbeat: switched -> {exit}"),
                     |base| {
@@ -1125,7 +1117,10 @@ async fn actor_loop(
 
 #[cfg(test)]
 mod transport_tests {
-    use super::{CheckRound, CONFIRM_DELAY, ExitClass, Identity, ObservedExit, classify_exit, run_check_round};
+    use super::{
+        CONFIRM_DELAY, CheckRound, ExitClass, Identity, ObservedExit, classify_exit,
+        run_check_round,
+    };
     use leas_config::SwitchPolicy;
     use std::net::SocketAddr;
     use std::time::Duration;
@@ -1167,7 +1162,13 @@ mod transport_tests {
             None,
         )
         .await;
-        assert_eq!(round, CheckRound { targets: 2, failed: 1 });
+        assert_eq!(
+            round,
+            CheckRound {
+                targets: 2,
+                failed: 1
+            }
+        );
         assert!(!round.all_failed());
     }
 
@@ -1178,7 +1179,13 @@ mod transport_tests {
         let addr = serve_http_status(500).await;
         let url = format!("http://{addr}/boom");
         let round = run_check_round(&[url.as_str()], Duration::from_secs(2), None).await;
-        assert_eq!(round, CheckRound { targets: 1, failed: 0 });
+        assert_eq!(
+            round,
+            CheckRound {
+                targets: 1,
+                failed: 0
+            }
+        );
         assert!(!round.all_failed());
     }
 
@@ -1192,11 +1199,23 @@ mod transport_tests {
             None,
         )
         .await;
-        assert_eq!(round, CheckRound { targets: 2, failed: 2 });
+        assert_eq!(
+            round,
+            CheckRound {
+                targets: 2,
+                failed: 2
+            }
+        );
         assert!(round.all_failed());
 
         let empty = run_check_round(&[], CONFIRM_DELAY, None).await;
-        assert_eq!(empty, CheckRound { targets: 0, failed: 0 });
+        assert_eq!(
+            empty,
+            CheckRound {
+                targets: 0,
+                failed: 0
+            }
+        );
         assert!(!empty.all_failed());
     }
 
@@ -1314,8 +1333,17 @@ mod candidate_tests {
         purged.links[0] = purged_link;
         persist(&db, &purged, pid3).await;
 
-        let (found, next) =
-            candidates(&db, 0, 10, SwitchPolicy::Unrestricted, None, None, None, None).await;
+        let (found, next) = candidates(
+            &db,
+            0,
+            10,
+            SwitchPolicy::Unrestricted,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
         let ids: Vec<i64> = found.iter().map(|c| c.endpoint_id).collect();
         assert_eq!(
             ids,
@@ -1336,8 +1364,7 @@ mod candidate_tests {
             .unwrap();
         let mut row = fresh_row(1, "1.1.1.1");
         let pid = row.links[0].protocol_id;
-        row.links[0].latency =
-            Latency::real_with_ip(10, Some("9.9.9.9".to_string()));
+        row.links[0].latency = Latency::real_with_ip(10, Some("9.9.9.9".to_string()));
         persist(&db, &row, pid).await;
 
         let baseline = super::ObservedExit {

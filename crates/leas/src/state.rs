@@ -128,8 +128,7 @@ pub struct HeartbeatRuntime {
     /// The `(endpoint, protocol)` Heartbeat is switching to during the current
     /// teardown/connect, if any. Session events consult it to attribute
     /// themselves to the switch instead of the user.
-    pub pending_switch:
-        std::sync::Arc<std::sync::Mutex<Option<(i64, i64)>>>,
+    pub pending_switch: std::sync::Arc<std::sync::Mutex<Option<(i64, i64)>>>,
     /// Links whose probe the actor OWNS even after its ticket times out: the
     /// late result still stages RESULT+STAB off-page (ownership is a set, not
     /// the ticket's presence).

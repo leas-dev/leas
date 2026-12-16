@@ -46,19 +46,29 @@ pub async fn connect_verified_link(state: &mut AppState, endpoint_id: i64, proto
         return;
     };
     let Some(row) = rows.into_iter().next() else {
-        state.log_trace("error", "tui::ops::connect", "Verified endpoint row is gone");
+        state.log_trace(
+            "error",
+            "tui::ops::connect",
+            "Verified endpoint row is gone",
+        );
         return;
     };
     let pid = leas_db::models::ProtocolId::new(protocol_id);
     let Some(protocol) = row.protocols.get(&pid) else {
-        state.log_trace("error", "tui::ops::connect", "Verified protocol row is gone");
+        state.log_trace(
+            "error",
+            "tui::ops::connect",
+            "Verified protocol row is gone",
+        );
         return;
     };
     if row
         .links
         .iter()
         .find(|l| l.protocol_id == pid)
-        .is_none_or(|link| crate::ops::heartbeat::activation_of(link) == crate::ops::heartbeat::Activation::Refuse)
+        .is_none_or(|link| {
+            crate::ops::heartbeat::activation_of(link) == crate::ops::heartbeat::Activation::Refuse
+        })
     {
         state.log_trace(
             "warn",

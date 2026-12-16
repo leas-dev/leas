@@ -1123,7 +1123,11 @@ pub async fn set_active(state: &mut AppState, id: &str) {
 /// Pin a specific protocol as the endpoint's default (manual override).
 /// Writes the override to DB and updates the in-memory row so the UI
 /// switches immediately — same rationale as `set_active`: no reload.
-pub async fn set_protocol_default(state: &mut AppState, endpoint_id: i64, protocol_id: i64) -> bool {
+pub async fn set_protocol_default(
+    state: &mut AppState,
+    endpoint_id: i64,
+    protocol_id: i64,
+) -> bool {
     let pid = leas_db::models::ProtocolId::new(protocol_id);
     if let Err(e) = state
         .db

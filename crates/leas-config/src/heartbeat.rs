@@ -150,9 +150,8 @@ impl Default for HeartbeatConfig {
 /// `https://` parses but can never be requested, so it is refused too.
 #[must_use]
 pub fn is_usable_check_url(url: &str) -> bool {
-    url::Url::parse(url.trim()).is_ok_and(|parsed| {
-        parsed.scheme() == "https" && parsed.host_str().is_some()
-    })
+    url::Url::parse(url.trim())
+        .is_ok_and(|parsed| parsed.scheme() == "https" && parsed.host_str().is_some())
 }
 
 impl HeartbeatConfig {
@@ -253,9 +252,7 @@ mod tests {
     #[test]
     fn an_unknown_policy_is_rejected() {
         assert!("same-something".parse::<SwitchPolicy>().is_err());
-        assert!(
-            serde_json::from_value::<SwitchPolicy>(serde_json::json!("whatever")).is_err()
-        );
+        assert!(serde_json::from_value::<SwitchPolicy>(serde_json::json!("whatever")).is_err());
     }
 
     /// A config with no `heartbeat` key must load inert, with the defaults.
@@ -270,7 +267,10 @@ mod tests {
         let cfg: crate::AppConfig =
             serde_json::from_str(r#"{"heartbeat":{"enabled":true}}"#).expect("partial section");
         assert!(cfg.heartbeat.enabled);
-        assert_eq!(cfg.heartbeat.check_urls, HeartbeatConfig::default().check_urls);
+        assert_eq!(
+            cfg.heartbeat.check_urls,
+            HeartbeatConfig::default().check_urls
+        );
         assert_eq!(cfg.heartbeat.interval_secs, 60);
         assert_eq!(cfg.heartbeat.policy, SwitchPolicy::SameCountry);
         assert_eq!(cfg.heartbeat.reserved_slots, 4);
