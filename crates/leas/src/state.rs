@@ -297,6 +297,9 @@ pub struct AppState {
     pub native_activity: NativeActivityLog,
     /// Session-only per-host traffic for the Sniffer tab.
     pub sniffer: SnifferState,
+    /// Whether the Sniffer pane is currently visible; the native telemetry
+    /// loop skips its per-second snapshot while false.
+    pub sniffer_visible: Arc<AtomicBool>,
     /// Cached log entries for the Logs tab, newest at end.
     pub log_cache: VecDeque<LogLine>,
     /// Whether there may be older entries in the DB to load.
@@ -1010,6 +1013,7 @@ impl AppState {
             updating_groups: HashSet::new(),
             native_activity: NativeActivityLog::new(2000),
             sniffer: SnifferState::default(),
+            sniffer_visible: Arc::new(AtomicBool::new(false)),
             system_stats: None,
             testing_profiles: HashSet::new(),
             testing_details: HashMap::new(),

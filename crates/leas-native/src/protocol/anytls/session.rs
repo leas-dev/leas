@@ -527,25 +527,29 @@ impl AnyTlsStream {
         loop {
             match &mut self.write_state {
                 WriteState::Idle => {
-                    let Some(item) = self.write_queue.front() else {
+                    if self.write_queue.is_empty() {
                         return Poll::Ready(Ok(0));
-                    };
-                    let accepted = item.len().saturating_sub(HEADER_LEN);
+                    }
                     let Some(writer) = self.writer() else {
                         return Poll::Ready(Err(closed()));
                     };
-                    match writer.try_send(item.clone()) {
-                        Ok(()) => {
-                            self.write_queue.pop_front();
+                    let full = match writer.try_reserve() {
+                        Ok(permit) => {
+                            let item = self
+                                .write_queue
+                                .pop_front()
+                                .expect("the front item was just observed");
+                            let accepted = item.len().saturating_sub(HEADER_LEN);
+                            permit.send(item);
                             return Poll::Ready(Ok(accepted));
                         }
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            self.write_state =
-                                WriteState::Waiting(Box::pin(writer.reserve_owned()));
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                        Err(mpsc::error::TrySendError::Full(())) => true,
+                        Err(mpsc::error::TrySendError::Closed(())) => {
                             return Poll::Ready(Err(closed()));
                         }
+                    };
+                    if full {
+                        self.write_state = WriteState::Waiting(Box::pin(writer.reserve_owned()));
                     }
                 }
                 WriteState::Waiting(future) => match future.as_mut().poll(cx) {

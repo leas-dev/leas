@@ -55,7 +55,8 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::wire::{
-    Command, DATA_SEGMENT_OVERHEAD, Segment, SegmentOption, encode_segment, parse_datagram,
+    Command, DATA_SEGMENT_OVERHEAD, Datagram, Segment, SegmentOption, encode_segment_datagram,
+    parse_datagram,
 };
 
 /// mKCP connection state (Go `State`, connection.go).
@@ -815,7 +816,7 @@ impl ReceivingWorker {
 /// The UDP send path: one owned datagram per call (injected by the dialer,
 /// T4). Handing the buffer over instead of borrowing it removes the
 /// per-datagram clone the channel used to make (issue 088).
-type OutputSender = Box<dyn FnMut(Vec<u8>) -> io::Result<()> + Send>;
+type OutputSender = Box<dyn FnMut(Datagram) -> io::Result<()> + Send>;
 
 /// The mKCP session state machine (Go `Connection`, minus the updater
 /// goroutines — those collapse into one async driver, spec §8 deviation 2).
@@ -1029,8 +1030,8 @@ impl SessionCore {
     /// sender task retries and aborts the session when the socket is gone
     /// (issue 087).
     fn write_seg(&mut self, seg: &Segment) -> io::Result<()> {
-        let mut buf = Vec::with_capacity(1400);
-        encode_segment(seg, &mut buf);
+        let mut buf = Datagram::new();
+        encode_segment_datagram(seg, &mut buf);
         (self.output)(buf)
     }
 
@@ -1346,7 +1347,7 @@ impl KcpSession {
     pub fn new(
         conv: u16,
         settings: KcpSettings,
-        output: impl FnMut(Vec<u8>) -> io::Result<()> + Send + 'static,
+        output: impl FnMut(Datagram) -> io::Result<()> + Send + 'static,
     ) -> Self {
         let core = Arc::new(Mutex::new(SessionCore::new(
             conv,
@@ -1515,6 +1516,7 @@ impl Drop for KcpSession {
 
 #[cfg(test)]
 mod tests {
+    use super::super::wire::encode_segment;
     use super::*;
 
     fn settings() -> KcpSettings {
@@ -1568,11 +1570,11 @@ mod tests {
         assert_eq!(tiny.mss, 1);
     }
 
-    fn sent_collector() -> (Sent, impl FnMut(Vec<u8>) -> io::Result<()>) {
+    fn sent_collector() -> (Sent, impl FnMut(Datagram) -> io::Result<()>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let s = Arc::clone(&sent);
-        (sent, move |buf: Vec<u8>| {
-            s.lock().push(buf);
+        (sent, move |buf: Datagram| {
+            s.lock().push(buf.to_vec());
             Ok(())
         })
     }

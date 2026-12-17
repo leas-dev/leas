@@ -105,6 +105,41 @@ fn strip_reverse(raw: &str) -> (bool, &str) {
     (reverse, rest)
 }
 
+/// Category codes the current rows reference, split by dataset. The scan
+/// still collects every code for `GeoInventory`, but only these payloads stay
+/// in memory.
+fn wanted_geo_codes(
+    rules: &[RoutingRule],
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
+    let mut geosite = std::collections::HashSet::new();
+    let mut geoip = std::collections::HashSet::new();
+    for row in rules {
+        for domain in &row.domains {
+            let (_, rest) = strip_reverse(domain.trim());
+            if let Some(code) = rest.strip_prefix("geosite:") {
+                let code = code.trim_start_matches('!');
+                let code = code.split('@').next().unwrap_or(code).trim();
+                if !code.is_empty() {
+                    geosite.insert(code.to_ascii_lowercase());
+                }
+            }
+        }
+        for ip in &row.ips {
+            let (_, rest) = strip_reverse(ip.trim());
+            if let Some(code) = rest.strip_prefix("geoip:") {
+                let code = code.trim_start_matches('!').trim();
+                if !code.is_empty() {
+                    geoip.insert(code.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    (geosite, geoip)
+}
+
 /// Everything one engine build needs. Cloned into the spawned rebuild tasks.
 #[derive(Clone)]
 pub struct RouteInputs {
@@ -445,16 +480,17 @@ async fn compile_routing_engine(
     // gates, and the engine build all belong off the async worker, and one
     // scan per dataset serves both the inventory and the build (issue 093).
     let rows = inputs.rules.clone();
+    let (wanted_geosite, wanted_geoip) = wanted_geo_codes(&rows);
     let (engine, inventory) = tokio::task::spawn_blocking(move || {
         let geosite_scan = geo_source
             .geosite
             .as_ref()
-            .map(|path| leas_geoip::geodata::scan_all(path))
+            .map(|path| leas_geoip::geodata::scan_wanted(path, &wanted_geosite))
             .transpose()?;
         let geoip_scan = geo_source
             .geoip
             .as_ref()
-            .map(|path| leas_geoip::geodata::scan_all(path))
+            .map(|path| leas_geoip::geodata::scan_wanted(path, &wanted_geoip))
             .transpose()?;
         let inventory = GeoInventory {
             geosite: geosite_scan
@@ -593,6 +629,28 @@ mod tests {
             rule_set_url: None,
             sort_order: None,
         }
+    }
+
+    #[test]
+    fn wanted_geo_codes_match_referenced_categories() {
+        let mut r = row();
+        r.domains = vec![
+            "geosite:Category-RU@ads".into(),
+            "geosite:!cn".into(),
+            "example.com".into(),
+        ];
+        r.ips = vec![
+            "geoip:Private".into(),
+            "!geoip:CN".into(),
+            "10.0.0.0/8".into(),
+        ];
+        let (site, ip) = wanted_geo_codes(&[r]);
+        let mut site: Vec<_> = site.into_iter().collect();
+        site.sort();
+        assert_eq!(site, vec!["category-ru", "cn"]);
+        let mut ip: Vec<_> = ip.into_iter().collect();
+        ip.sort();
+        assert_eq!(ip, vec!["cn", "private"]);
     }
 
     /// The pane's disabled state and the build's skip use one predicate: a

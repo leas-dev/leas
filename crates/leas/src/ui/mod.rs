@@ -1849,6 +1849,10 @@ fn render(frame: &mut Frame, state: &AppState) {
     let area = frame.area();
     let theme = state.theme();
     let pane1_focused = matches!(state.focused_pane, crate::FocusedPane::Pane1);
+    state.sniffer_visible.store(
+        !is_screen_mode(&state.mode) && matches!(state.pane1_tab, crate::Pane1Tab::Sniffer),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let pane2_focused = matches!(state.focused_pane, crate::FocusedPane::Pane2);
 
     // Screen-modes (Add/Edit/Import/Batch/Settings) still own the whole area

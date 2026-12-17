@@ -24,6 +24,10 @@ leas-route = { version = "0.1", path = "../leas-route" }
 # async runtime
 tokio = { workspace = true, features = ["net", "io-util", "time", "sync"] }
 
+# Fixed-capacity stack storage for bounded KCP datagrams (already in the
+# graph via smoltcp; naming it removes per-segment heap allocations).
+heapless = "0.9"
+
 # TLS (workspace standard: ring backend). The client path is the engine
 # (leas-tls), but the xhttp h3 arm builds quinn's QUIC TLS config from
 # rustls directly (spec §5.2 — quinn/rustls is internal to QUIC, the engine

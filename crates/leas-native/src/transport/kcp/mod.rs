@@ -20,7 +20,9 @@ pub mod wire;
 
 pub use session::{KcpSession, KcpSettings, State};
 pub use stream::KcpStream;
-pub use wire::{Command, Segment, SegmentOption, encode_segment, parse_datagram};
+pub use wire::{
+    Command, DATAGRAM_CAP, Datagram, Segment, SegmentOption, encode_segment, parse_datagram,
+};
 
 /// Per-process conversation-id counter (spec §4.2): Go's
 /// `globalConv = dice.RollUint16(); conv = ++globalConv`. Seeded once from
@@ -163,11 +165,11 @@ async fn dial(
     // `retry.Timed(5, 100)`) and, once the retries are exhausted, aborts the
     // session so the stream reports EOF/BrokenPipe instead of silently
     // black-holing the upload (issue 087).
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Datagram>();
     let session = Arc::new(KcpSession::new(
         next_conv(),
         settings,
-        move |buf: Vec<u8>| {
+        move |buf: Datagram| {
             let _ = tx.send(buf);
             Ok(())
         },
@@ -181,9 +183,20 @@ async fn dial(
     // dial). `upgrade` at the failure site is the only use.
     let send_session = Arc::downgrade(&session);
     tokio::spawn(async move {
+        let mut masked_buf: Vec<u8> = Vec::with_capacity(DATAGRAM_CAP);
         while let Some(buf) = rx.recv().await {
             let wire = match &mut send_mask {
-                Some(mask) => mask.seal_into(buf),
+                Some(mask) => {
+                    masked_buf.clear();
+                    masked_buf.extend_from_slice(&buf);
+                    masked_buf = mask.seal_into(std::mem::take(&mut masked_buf));
+                    if let Ok(bounded) = Datagram::from_slice(&masked_buf) {
+                        bounded
+                    } else {
+                        tracing::warn!("mKCP: masked datagram exceeds datagram buffer");
+                        continue;
+                    }
+                }
                 None => buf,
             };
             if let Err(e) = send_with_retry(&*send_sock, &wire).await {

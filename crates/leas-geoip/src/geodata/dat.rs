@@ -139,21 +139,25 @@ pub type EntryMap = HashMap<String, Vec<Vec<u8>>>;
 /// # Errors
 /// I/O and malformed-protobuf errors.
 pub fn scan_all(path: &Path) -> anyhow::Result<(Vec<String>, EntryMap)> {
-    scan_dataset(path, None)
+    scan_dataset(path, None::<&std::collections::HashSet<String>>)
 }
 
-/// Scans one dataset once, keeping payloads only for `wanted` codes.
-fn scan_wanted(
+/// Scans one dataset once, keeping payloads only for `wanted` codes while
+/// still returning every top-level code for the inventory.
+///
+/// # Errors
+/// I/O and malformed-protobuf errors.
+pub fn scan_wanted<S: std::hash::BuildHasher>(
     path: &Path,
-    wanted: &std::collections::HashSet<String>,
+    wanted: &std::collections::HashSet<String, S>,
 ) -> anyhow::Result<(Vec<String>, EntryMap)> {
     scan_dataset(path, Some(wanted))
 }
 
 /// One scan; `wanted = None` keeps every payload.
-fn scan_dataset(
+fn scan_dataset<S: std::hash::BuildHasher>(
     path: &Path,
-    wanted: Option<&std::collections::HashSet<String>>,
+    wanted: Option<&std::collections::HashSet<String, S>>,
 ) -> anyhow::Result<(Vec<String>, EntryMap)> {
     let mut codes = Vec::new();
     let mut entries = EntryMap::new();

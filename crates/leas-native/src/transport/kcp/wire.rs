@@ -29,6 +29,50 @@
 
 use bytes::Bytes;
 
+/// Bounded UDP datagram buffer for KCP wire output.
+///
+/// MTU clamps at 1460 and the largest ACK segment is ~529 bytes; 2048 leaves
+/// room for a mask prefix while keeping the buffer inline instead of one heap
+/// allocation per send.
+pub const DATAGRAM_CAP: usize = 2048;
+/// One encoded KCP datagram held inline.
+pub type Datagram = heapless::Vec<u8, DATAGRAM_CAP>;
+
+trait EncodeBuf {
+    fn clear(&mut self);
+    fn reserve(&mut self, n: usize);
+    fn push_byte(&mut self, b: u8);
+    fn extend(&mut self, s: &[u8]);
+}
+
+impl EncodeBuf for Vec<u8> {
+    fn clear(&mut self) {
+        Self::clear(self);
+    }
+    fn reserve(&mut self, n: usize) {
+        Self::reserve(self, n);
+    }
+    fn push_byte(&mut self, b: u8) {
+        self.push(b);
+    }
+    fn extend(&mut self, s: &[u8]) {
+        self.extend_from_slice(s);
+    }
+}
+
+impl EncodeBuf for Datagram {
+    fn clear(&mut self) {
+        Self::clear(self);
+    }
+    fn reserve(&mut self, _n: usize) {}
+    fn push_byte(&mut self, b: u8) {
+        let _ = self.push(b);
+    }
+    fn extend(&mut self, s: &[u8]) {
+        let _ = self.extend_from_slice(s);
+    }
+}
+
 /// Fixed overhead of a Data segment, `mtu - mss` (spec §4.1).
 pub const DATA_SEGMENT_OVERHEAD: usize = 18;
 
@@ -136,6 +180,16 @@ pub enum Segment {
 /// `ackNumberLimit`) and `payload.len() <= u16::MAX` (session caps at mss).
 /// Oversized inputs are clamped, mirroring Go's byte-truncating writes.
 pub fn encode_segment(seg: &Segment, out: &mut Vec<u8>) {
+    encode_segment_buf(seg, out);
+}
+
+/// Encode into the inline datagram buffer (no heap allocation on the send
+/// path). Capacity covers every segment the session can emit.
+pub(crate) fn encode_segment_datagram(seg: &Segment, out: &mut Datagram) {
+    encode_segment_buf(seg, out);
+}
+
+fn encode_segment_buf(seg: &Segment, out: &mut impl EncodeBuf) {
     out.clear();
     match seg {
         Segment::Data {
@@ -147,18 +201,18 @@ pub fn encode_segment(seg: &Segment, out: &mut Vec<u8>) {
             payload,
         } => {
             out.reserve(DATA_SEGMENT_OVERHEAD + payload.len());
-            out.extend_from_slice(&conv.to_be_bytes());
-            out.push(Command::Data.to_u8());
-            out.push(opt.to_u8());
-            out.extend_from_slice(&ts.to_be_bytes());
-            out.extend_from_slice(&sn.to_be_bytes());
-            out.extend_from_slice(&una.to_be_bytes());
-            out.extend_from_slice(
+            out.extend(&conv.to_be_bytes());
+            out.push_byte(Command::Data.to_u8());
+            out.push_byte(opt.to_u8());
+            out.extend(&ts.to_be_bytes());
+            out.extend(&sn.to_be_bytes());
+            out.extend(&una.to_be_bytes());
+            out.extend(
                 &u16::try_from(payload.len())
                     .unwrap_or(u16::MAX)
                     .to_be_bytes(),
             );
-            out.extend_from_slice(payload);
+            out.extend(payload);
         }
         Segment::Ack {
             conv,
@@ -169,15 +223,15 @@ pub fn encode_segment(seg: &Segment, out: &mut Vec<u8>) {
             numbers,
         } => {
             out.reserve(17 + numbers.len() * 4);
-            out.extend_from_slice(&conv.to_be_bytes());
-            out.push(Command::Ack.to_u8());
-            out.push(opt.to_u8());
-            out.extend_from_slice(&rcv_wnd.to_be_bytes());
-            out.extend_from_slice(&rcv_nxt.to_be_bytes());
-            out.extend_from_slice(&ts.to_be_bytes());
-            out.push(u8::try_from(numbers.len()).unwrap_or(u8::MAX));
+            out.extend(&conv.to_be_bytes());
+            out.push_byte(Command::Ack.to_u8());
+            out.push_byte(opt.to_u8());
+            out.extend(&rcv_wnd.to_be_bytes());
+            out.extend(&rcv_nxt.to_be_bytes());
+            out.extend(&ts.to_be_bytes());
+            out.push_byte(u8::try_from(numbers.len()).unwrap_or(u8::MAX));
             for n in numbers {
-                out.extend_from_slice(&n.to_be_bytes());
+                out.extend(&n.to_be_bytes());
             }
         }
         Segment::CmdOnly {
@@ -188,12 +242,12 @@ pub fn encode_segment(seg: &Segment, out: &mut Vec<u8>) {
             rcv_nxt,
             peer_rto,
         } => {
-            out.extend_from_slice(&conv.to_be_bytes());
-            out.push(cmd.to_u8());
-            out.push(opt.to_u8());
-            out.extend_from_slice(&snd_nxt.to_be_bytes());
-            out.extend_from_slice(&rcv_nxt.to_be_bytes());
-            out.extend_from_slice(&peer_rto.to_be_bytes());
+            out.extend(&conv.to_be_bytes());
+            out.push_byte(cmd.to_u8());
+            out.push_byte(opt.to_u8());
+            out.extend(&snd_nxt.to_be_bytes());
+            out.extend(&rcv_nxt.to_be_bytes());
+            out.extend(&peer_rto.to_be_bytes());
         }
     }
 }

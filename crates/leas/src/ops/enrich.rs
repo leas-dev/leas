@@ -1050,7 +1050,7 @@ pub fn spawn_outbound_countries(state: &mut AppState) {
         for row in &state.endpoints {
             for link in &row.links {
                 if let Some(ip) = link.latency.ip.as_ref()
-                    && !cache.contains(ip)
+                    && !matches!(cache.peek(ip), Some(Some(_)))
                 {
                     ips.insert(ip.clone());
                 }

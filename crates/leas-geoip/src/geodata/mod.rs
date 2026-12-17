@@ -15,5 +15,5 @@ pub mod srs;
 
 pub use dat::{
     EntryMap, GeoDomains, GeoIpLoad, GeoNet, geoip_from_entries, geosite_from_entries, load_geoip,
-    load_geoip_lenient, load_geosite, scan_all, validate,
+    load_geoip_lenient, load_geosite, scan_all, scan_wanted, validate,
 };

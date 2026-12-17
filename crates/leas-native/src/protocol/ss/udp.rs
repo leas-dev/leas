@@ -238,7 +238,18 @@ fn open_datagram(
     let Some((dest, payload)) = decode_addr_port_last(&body) else {
         return Err(datagram_error("undecodable address in datagram"));
     };
-    Ok((dest, payload.to_vec()))
+    let offset = payload.as_ptr().cast::<u8>() as usize - body.as_ptr().cast::<u8>() as usize;
+    Ok((dest, strip_prefix_offset(body, offset)))
+}
+
+/// Reuse the decrypted body allocation as the payload: move the payload slice
+/// to the front and truncate, instead of allocating a second Vec.
+fn strip_prefix_offset(mut body: Vec<u8>, offset: usize) -> Vec<u8> {
+    if offset > 0 && offset <= body.len() {
+        body.copy_within(offset.., 0);
+        body.truncate(body.len() - offset);
+    }
+    body
 }
 
 /// One legacy (stream-cipher) datagram INTO `buf`: `[IV] cipher(addr ‖ payload)`.
@@ -290,10 +301,14 @@ fn open_stream_datagram(
     {
         state.decrypt(&mut body);
     }
-    decode_addr_port_last(&body).map_or_else(
-        || Err(datagram_error("undecodable address in datagram")),
-        |(dest, payload)| Ok((dest, payload.to_vec())),
-    )
+    match decode_addr_port_last(&body) {
+        Some((dest, payload)) => {
+            let offset =
+                payload.as_ptr().cast::<u8>() as usize - body.as_ptr().cast::<u8>() as usize;
+            Ok((dest, strip_prefix_offset(body, offset)))
+        }
+        None => Err(datagram_error("undecodable address in datagram")),
+    }
 }
 
 /// The PLAINTEXT separate header: `session_id BE8 ‖ packet_id BE8`.
@@ -396,7 +411,11 @@ fn client_body(buf: &mut SendBuf, dest: &TargetAddr, payload: &[u8]) -> Result<(
 /// `None` for every semantic failure: a wrong direction byte, a timestamp
 /// outside the ±30 s window (spec §3.2.3), a body echoed for a different
 /// client session, or a truncated padding/address run.
-fn parse_server_body(body: &[u8], expected_client: u64, now: u64) -> Option<(TargetAddr, Vec<u8>)> {
+fn parse_server_body(
+    mut body: Vec<u8>,
+    expected_client: u64,
+    now: u64,
+) -> Option<(TargetAddr, Vec<u8>)> {
     let (&kind, rest) = body.split_first()?;
     if kind != HEADER_TYPE_SERVER_PACKET {
         return None;
@@ -411,7 +430,12 @@ fn parse_server_body(body: &[u8], expected_client: u64, now: u64) -> Option<(Tar
     }
     let (pad_len, rest) = read_u16(rest)?;
     let (origin, payload) = decode_addr_port_last(rest.get(usize::from(pad_len)..)?)?;
-    Some((origin, payload.to_vec()))
+    let offset = payload.as_ptr().cast::<u8>() as usize - body.as_ptr().cast::<u8>() as usize;
+    if offset > 0 && offset <= body.len() {
+        body.copy_within(offset.., 0);
+        body.truncate(body.len() - offset);
+    }
+    Some((origin, body))
 }
 
 /// A packet-id replay window anchored at the highest committed id (spec
@@ -858,7 +882,7 @@ impl Ss2022ReaderState {
             };
             body
         };
-        Ok(self.finish(server_id, packet_id, known.is_some(), &body, now))
+        Ok(self.finish(server_id, packet_id, known.is_some(), body, now))
     }
 
     fn open_chacha(
@@ -888,7 +912,9 @@ impl Ss2022ReaderState {
             // A known session whose id is out of window: a replay.
             return Ok(None);
         }
-        Ok(self.finish(server_id, packet_id, known.is_some(), body, now))
+        let offset = body.as_ptr().cast::<u8>() as usize - plain.as_ptr().cast::<u8>() as usize;
+        let plain = strip_prefix_offset(plain, offset);
+        Ok(self.finish(server_id, packet_id, known.is_some(), plain, now))
     }
 
     /// Validate an authenticated body and land the packet id.
@@ -903,7 +929,7 @@ impl Ss2022ReaderState {
         server_id: u64,
         packet_id: u64,
         known: bool,
-        body: &[u8],
+        body: Vec<u8>,
         now: Instant,
     ) -> Option<(TargetAddr, Vec<u8>)> {
         let timestamp_now = now_unix_secs().ok()?;

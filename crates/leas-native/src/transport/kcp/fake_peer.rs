@@ -406,11 +406,11 @@ async fn spawn_client(peer_addr: SocketAddr) -> ClientHarness {
     // datagrams cross an mpsc channel to a task that awaits `send_to`.
     // (`try_send_to` cannot be used here: `try_io` returns WouldBlock until
     // the reactor observes the fresh registration as writable.)
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<super::wire::Datagram>();
     let session = Arc::new(KcpSession::new(
         CONV,
         KcpSettings::new(1350, 50),
-        move |buf: Vec<u8>| {
+        move |buf: super::wire::Datagram| {
             // The channel is unbounded and the sender task drains promptly,
             // so the driver never blocks; a dropped channel surfaces as a
             // send error the sender ignores.

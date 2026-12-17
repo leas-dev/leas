@@ -279,6 +279,7 @@ pub(crate) fn connect_selected(
 
     // Session log sink (native telemetry writes the heed store).
     let state_log_sender = state.log_sender_tx.clone();
+    let sniffer_visible = std::sync::Arc::clone(&state.sniffer_visible);
 
     // One core at a time: hand the previous session's task to the new one so it
     // can wait out that teardown before binding its own listeners.
@@ -373,6 +374,7 @@ pub(crate) fn connect_selected(
             &mux_config,
             allow_non_loopback,
             state_max_connections,
+            sniffer_visible,
         )
         .await;
     });

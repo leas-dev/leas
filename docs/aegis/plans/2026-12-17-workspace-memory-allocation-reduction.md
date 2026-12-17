@@ -588,10 +588,34 @@ Run after the last implementation task:
   `domain::split` 4 / 44 B → `split_parts`/`derive_identity` 3 / 29 B;
   `WebPkiVerifier::webpki_roots` 1 / 8,064 B → 0 / 0;
   mux meta-only `read_frame` 0 allocs / 0 B.
-- **Deferred with basis:** Task 10 residual pooling (mux/KCP/WS/XHTTP payload
-  ownership needs a shared pool design); Task 14 telemetry/geo/backfill gates
-  lack a measured materiality fixture in this session. No speculative refactor
-  was added.
+- **Second pass (2026-12-17):** Task 10 finished where bounded: KCP output
+  channel/datagrams now use inline `heapless::Vec<u8, 2048>` (direct
+  `heapless` dependency in `leas-native`, already in graph via smoltcp);
+  AnyTLS `poll_send_front` uses `try_reserve` + move instead of cloning the
+  queued frame; SS UDP reuses the decrypted body allocation for payload
+  (`open_*` and `parse_server_body`) and legacy IV is stack-sized. Task 14:
+  native telemetry snapshots are gated on Sniffer visibility via
+  `AppState.sniffer_visible`, and route rebuild scans only referenced
+  geosite/geoip categories (`scan_wanted`) while keeping full inventory codes.
+  Backfill remains deferred: `backfill_all` only runs on wholesale resets /
+  upgrade key mismatch; no measured material fixture was produced, so the
+  speculative keyset refactor is not landed.
+- **Heapless decision:** KCP was the one bounded, measured-churn path where
+  inline storage removes an allocation (`encode_segment_datagram` writes
+  directly into `heapless::Vec<u8, 2048>`, the channel carries that inline
+  type). Prior audit's rejected sites (`FmtBuf`, `SmallVec` spill sites,
+  Vision pieces, relay pool, mux writer batch, queues) remain rejected for
+  unbounded/overflow/size reasons. No second heapless owner added.
+- **Reviewer pass:** fixed Sniffer visibility to mirror rendered pane state
+  (screen-mode aware, not focus-based), retained `geoip:private` in the wanted
+  category scan, retried failed outbound-country lookups instead of treating
+  cached `None` as authoritative, and reused the masked KCP send scratch.
+  Reviewer re-check found no remaining defects.
+- **Deferred with basis:** mux/WS/XHTTP payload pooling (ownership crosses
+  channel boundaries; needs a shared recycle protocol); Task 14 telemetry
+  snapshot reuse beyond visibility gating and endpoint_rank backfill (no
+  measured material fixture in this session). No speculative refactor was
+  added.
 - **Verification:** `mbx fmt --check`, workspace clippy
   (`--exclude leas-oracles --all-targets --all-features -D warnings`), default
   `mbx nextest run` (3,582 passed, 14 skipped), targeted protocol/db/native/app

@@ -50,6 +50,7 @@ pub async fn run_native_session(
     mux: &leas_config::MuxConfig,
     allow_non_loopback: bool,
     max_connections: usize,
+    sniffer_visible: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     if protocol.config.is_unloaded() {
         try_send_or_warn(
@@ -139,11 +140,13 @@ pub async fn run_native_session(
                 }
             }
             _ = sniffer_ticker.tick() => {
-                try_send_or_warn(
-                    tx,
-                    CoreEvent::SnifferSample(Box::new(telemetry.snapshot())),
-                    "sniffer_sample",
-                );
+                if sniffer_visible.load(std::sync::atomic::Ordering::Relaxed) {
+                    try_send_or_warn(
+                        tx,
+                        CoreEvent::SnifferSample(Box::new(telemetry.snapshot())),
+                        "sniffer_sample",
+                    );
+                }
             }
             _ = ticker.tick() => {
                 let (up, down) = telemetry.drain_traffic();
