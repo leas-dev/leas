@@ -1891,7 +1891,7 @@ mod actor_tests {
         script: Script,
         policy: SwitchPolicy,
         baseline: Option<ObservedExit>,
-    ) -> Arc<Mutex<Script>> {
+    ) -> (Arc<Mutex<Script>>, Arc<Mutex<Option<ObservedExit>>>) {
         let (ports, state, _shutdown) = FakePorts::new(script);
         let config = Arc::new(std::sync::RwLock::new(HeartbeatConfig {
             enabled: true,
@@ -1901,12 +1901,18 @@ mod actor_tests {
         let baseline = Arc::new(Mutex::new(baseline));
         let active = Arc::new(Mutex::new(Some((10, 11))));
         let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let handle = tokio::spawn(actor_loop(ports, config, baseline, active, generation));
+        let handle = tokio::spawn(actor_loop(
+            ports,
+            config,
+            Arc::clone(&baseline),
+            active,
+            generation,
+        ));
         tokio::time::timeout(Duration::from_secs(10), handle)
             .await
             .expect("the actor terminates")
             .expect("the actor task does not panic");
-        state
+        (state, baseline)
     }
 
     #[tokio::test]
@@ -1914,7 +1920,14 @@ mod actor_tests {
         let mut script = Script::new();
         script.checks.extend([true, true]);
         script.reports.push_back(ok_report(7));
-        let state = run(script, SwitchPolicy::Unrestricted, None).await;
+        let (state, baseline) = run(script, SwitchPolicy::Unrestricted, None).await;
+        let observed = baseline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("the healthy probe's exit becomes the baseline");
+        assert_eq!(observed.ip, exit(7), "the exit refreshes the baseline");
+        assert!(!observed.stale);
         let script = lock(&state);
         assert!(
             script.switch_calls.is_empty(),
@@ -1952,7 +1965,8 @@ mod actor_tests {
             identity: identity("RU"),
             stale: false,
         };
-        let state = run(script, SwitchPolicy::SameCountry, Some(baseline)).await;
+        let (state, baseline) = run(script, SwitchPolicy::SameCountry, Some(baseline)).await;
+        let _ = baseline;
         let script = lock(&state);
         assert_eq!(
             script.switch_calls,
@@ -1977,22 +1991,29 @@ mod actor_tests {
     #[tokio::test]
     async fn an_unhealthy_new_link_falls_through_to_the_next_candidate() {
         let mut script = Script::new();
-        script.checks.extend([true, true]);
+        // Round checks, then the post-switch health rounds: the first `Up`
+        // still fails its check, the second passes.
+        script.checks.extend([true, true, true, false]);
         script
             .reports
-            .extend([failed_report(), ok_report(20), ok_report(30)]);
-        script
-            .windows
-            .push_back((vec![candidate(20, 21, None), candidate(30, 31, None)], 2));
+            .extend([failed_report(), ok_report(20), ok_report(30), ok_report(40)]);
+        script.windows.push_back((
+            vec![
+                candidate(20, 21, None),
+                candidate(30, 31, None),
+                candidate(40, 41, None),
+            ],
+            3,
+        ));
         script
             .switches
-            .extend([SwitchOutcome::Down, SwitchOutcome::Up]);
-        let state = run(script, SwitchPolicy::Unrestricted, None).await;
+            .extend([SwitchOutcome::Down, SwitchOutcome::Up, SwitchOutcome::Up]);
+        let (state, _baseline) = run(script, SwitchPolicy::Unrestricted, None).await;
         let script = lock(&state);
         assert_eq!(
             script.switch_calls,
-            vec![(20, 21, 0), (30, 31, 0)],
-            "a switch that does not come up is retried with the next candidate"
+            vec![(20, 21, 0), (30, 31, 0), (40, 41, 0)],
+            "a switch that comes up on an unhealthy link is retried with the next candidate"
         );
     }
 
@@ -2001,7 +2022,7 @@ mod actor_tests {
         let mut script = Script::new();
         script.checks.push_back(true);
         script.changed.push_back(true);
-        let state = run(script, SwitchPolicy::Unrestricted, None).await;
+        let (state, _baseline) = run(script, SwitchPolicy::Unrestricted, None).await;
         let script = lock(&state);
         assert!(script.probe_calls.is_empty(), "no candidate was probed");
         assert_eq!(script.switch_calls.len(), 0, "no switch was requested");
@@ -2018,7 +2039,7 @@ mod actor_tests {
             error: None,
         });
         script.windows.push_back((vec![candidate(20, 21, None)], 1));
-        let state = run(script, SwitchPolicy::Unrestricted, None).await;
+        let (state, _baseline) = run(script, SwitchPolicy::Unrestricted, None).await;
         let script = lock(&state);
         assert_eq!(script.switch_calls.len(), 0);
         assert!(
