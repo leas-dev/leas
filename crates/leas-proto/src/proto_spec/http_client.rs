@@ -104,13 +104,13 @@ impl HttpClientConfig {
         let mut endpoint = EndpointEssentials::new(parsed_host.to_str().into_owned(), parsed_port);
         endpoint.host_type = host_kind_for(&parsed_host);
 
-        let query = utils::parse_query(raw.query);
-        utils::reject_foreign_encryption(&query)?;
+        let query = utils::parse_query_ref(raw.query);
+        utils::reject_foreign_encryption_ref(&query)?;
 
         // Security mode: tls (HTTPS) or none (default plain HTTP)
-        let security = match utils::query_get(&query, "security") {
+        let security = match utils::query_get_ref(&query, "security") {
             Some("tls") => {
-                let insecure = utils::query_get_multi(
+                let insecure = utils::query_get_multi_ref(
                     &query,
                     &[
                         "allowInsecure",
@@ -127,9 +127,9 @@ impl HttpClientConfig {
                 SecurityConfig {
                     tls: Some(TlsConfig::Tls(TlsOpts {
                         pin_sha256: None,
-                        sni: utils::query_get(&query, "sni").map(TinyText::from),
-                        alpn: utils::query_get(&query, "alpn").map(TinyText::from),
-                        fp: utils::query_get(&query, "fp").map(TinyText::from),
+                        sni: utils::query_get_ref(&query, "sni").map(TinyText::from),
+                        alpn: utils::query_get_ref(&query, "alpn").map(TinyText::from),
+                        fp: utils::query_get_ref(&query, "fp").map(TinyText::from),
                         insecure,
                         ..Default::default()
                     })),

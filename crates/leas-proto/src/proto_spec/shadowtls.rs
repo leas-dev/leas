@@ -85,16 +85,16 @@ impl ShadowTlsConfig {
             endpoint.ports = parsed_port_spec.iter().collect();
         }
 
-        let query = utils::parse_query(raw.query);
-        utils::reject_foreign_encryption(&query)?;
+        let query = utils::parse_query_ref(raw.query);
+        utils::reject_foreign_encryption_ref(&query)?;
         let remarks = utils::decode_fragment(raw)?;
 
-        let password = utils::query_get(&query, "password").map(str::to_string);
-        let version = utils::query_get(&query, "version").map(TinyText::from);
+        let password = utils::query_get_ref(&query, "password").map(str::to_string);
+        let version = utils::query_get_ref(&query, "version").map(TinyText::from);
 
         // Build security config with SNI if present
         let security =
-            utils::query_get(&query, "sni").map_or_else(SecurityConfig::default, |sni| {
+            utils::query_get_ref(&query, "sni").map_or_else(SecurityConfig::default, |sni| {
                 SecurityConfig {
                     tls: Some(TlsConfig::Tls(TlsOpts {
                         pin_sha256: None,

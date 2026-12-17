@@ -132,30 +132,36 @@ pub async fn dial_transport(
     link: &NativeConnectParams,
     target: TargetAddr,
 ) -> Result<BoxStream, NativeError> {
+    let ctx = LinkContext::new(link.clone(), target);
+    dial_transport_ctx(&ctx).await
+}
+
+/// The dial half over an already-built context: probes reuse one context for
+/// the transport and protocol stages instead of cloning the config twice.
+pub(crate) async fn dial_transport_ctx(ctx: &LinkContext) -> Result<BoxStream, NativeError> {
     // A WireGuard row's "transport" is the device handshake plus the flow to
     // the target the stack dials — there is no TCP dial to the server's UDP
     // port. This is also the probe's transport span for such a row.
     if matches!(
-        link.protocol,
+        ctx.params.protocol,
         leas_proto::proto_spec::ProtocolConfig::Wireguard(_)
     ) {
         let proxy = crate::inbound::outbound::ProxyOutbound {
-            protocol: link.protocol.clone(),
+            protocol: ctx.params.protocol.clone(),
             kind: leas_proto::proto_spec::ProtocolKind::WireGuard,
-            server: link.server.clone(),
-            resolved_ip: link.resolved_ip,
+            server: ctx.params.server.clone(),
+            resolved_ip: ctx.params.resolved_ip,
         };
-        return crate::protocol::wireguard::pool::open(&proxy, &target).await;
+        return crate::protocol::wireguard::pool::open(&proxy, &ctx.target).await;
     }
-    let ctx = LinkContext::new(link.clone(), target);
-    if protocol::is_quic_link(&ctx) {
+    if protocol::is_quic_link(ctx) {
         // A QUIC-family protocol replaces dial + security + upgrade with one
         // QUIC handshake (spec §5.2), so the "transport" IS that handshake.
         // The span then includes the QUIC + TLS handshakes — the caveat
         // recorded in spec D2.
-        return protocol::connect_quic(&ctx).await;
+        return protocol::connect_quic(ctx).await;
     }
-    transport::connect(&ctx, None).await
+    transport::connect(ctx, None).await
 }
 
 /// Continue a chain from an already-dialed stream: the security handshake,

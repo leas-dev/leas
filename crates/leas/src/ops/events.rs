@@ -713,9 +713,14 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                     state.last_seen_log_ns =
                         state.last_seen_log_ns.max(timestamp_nanos.max(0) as u64);
                 }
+                let level = if level.chars().any(char::is_uppercase) {
+                    level.to_lowercase()
+                } else {
+                    level
+                };
                 state.log_cache.push_back(crate::LogLine {
-                    level: level.to_lowercase(),
-                    target,
+                    level: level.into(),
+                    target: target.into(),
                     message,
                     // The live line keeps its structured fields; the heed copy
                     // deliberately does not.
@@ -1630,7 +1635,7 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                             // `endpoint_ip` stores the packed address, so
                             // nothing renders text on the write path.
                             persist = Some((
-                                entry.resolved_ips.clone(),
+                                entry.resolved_ips.to_vec(),
                                 entry.resolved_at_secs.unwrap_or(0),
                             ));
                         }
@@ -1655,6 +1660,17 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                     // task per event — an enrichment flood must not create
                     // thousands of concurrent DB write tasks.
                     persist_batch.push((EndpointId::new(endpoint_id), resolved_ips, resolved_at));
+                }
+
+                if state.endpoint_info.len() > 100_000 {
+                    let loaded: std::collections::HashSet<i64> = state
+                        .endpoints
+                        .iter()
+                        .map(|r| r.endpoint.id.get())
+                        .collect();
+                    state
+                        .endpoint_info
+                        .retain(|id, _| loaded.contains(id) || *id == endpoint_id);
                 }
 
                 // DNS flip (unresolved -> resolved): lift the endpoint's
@@ -4152,7 +4168,7 @@ mod tests {
         tx.send(CoreEvent::EndpointInfoUpdated {
             endpoint_id: 100,
             info: EndpointInfo {
-                resolved_ips: vec!["1.2.3.4".parse().unwrap()],
+                resolved_ips: vec!["1.2.3.4".parse().unwrap()].into(),
                 ..EndpointInfo::default()
             },
         })

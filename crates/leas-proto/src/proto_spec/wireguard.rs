@@ -109,37 +109,37 @@ impl WireguardConfig {
             endpoint.ports = parsed_port_spec.iter().collect();
         }
 
-        let query = utils::parse_query(raw.query);
-        utils::reject_foreign_encryption(&query)?;
+        let query = utils::parse_query_ref(raw.query);
+        utils::reject_foreign_encryption_ref(&query)?;
 
         // address: interface address in CIDR notation (required)
-        let address = utils::query_get(&query, "address")
+        let address = utils::query_get_ref(&query, "address")
             .ok_or_else(|| ParseError::MissingConf("address".into()))
             .map(TinyText::from)?;
 
         // publickey/public_key: peer's base64-encoded public key (required)
-        let public_key = utils::query_get_multi(&query, &["publickey", "public_key"])
+        let public_key = utils::query_get_multi_ref(&query, &["publickey", "public_key"])
             .ok_or_else(|| ParseError::MissingConf("publickey".into()))
             .map(str::to_string)?;
 
         // presharedkey/psk: optional pre-shared key
-        let preshared_key = utils::query_get_multi(&query, &["presharedkey", "psk"])
+        let preshared_key = utils::query_get_multi_ref(&query, &["presharedkey", "psk"])
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
         // reserved: 3 bytes, comma-separated decimal or base64
-        let reserved = utils::query_get(&query, "reserved").map(TinyText::from);
+        let reserved = utils::query_get_ref(&query, "reserved").map(TinyText::from);
 
         // mtu: interface MTU (defaults vary: 1420 Xray, 1280 WireGuard-go)
-        let mtu = utils::query_get(&query, "mtu").map(TinyText::from);
+        let mtu = utils::query_get_ref(&query, "mtu").map(TinyText::from);
 
         // persistent_keepalive/keepalive: optional keepalive interval
         let persistent_keepalive =
-            utils::query_get_multi(&query, &["persistent_keepalive", "keepalive"])
+            utils::query_get_multi_ref(&query, &["persistent_keepalive", "keepalive"])
                 .and_then(|s| s.parse::<u32>().ok());
 
         // dns: comma-separated DNS servers
-        let dns = utils::query_get(&query, "dns")
+        let dns = utils::query_get_ref(&query, "dns")
             .map(|s| {
                 s.split(',')
                     .map(|part| part.trim().to_string())
@@ -150,13 +150,13 @@ impl WireguardConfig {
 
         // remote_dns_resolve/remote_dns: force remote DNS resolution
         let remote_dns_resolve =
-            utils::query_get_multi(&query, &["remote_dns_resolve", "remote_dns"]).and_then(|s| {
-                match s.to_lowercase().as_str() {
+            utils::query_get_multi_ref(&query, &["remote_dns_resolve", "remote_dns"]).and_then(
+                |s| match s.to_lowercase().as_str() {
                     "true" | "1" | "yes" => Some(true),
                     "false" | "0" | "no" => Some(false),
                     _ => None,
-                }
-            });
+                },
+            );
 
         let remarks = utils::decode_fragment(raw)?;
 

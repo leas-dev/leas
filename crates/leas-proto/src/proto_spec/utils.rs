@@ -113,15 +113,26 @@ pub fn decode_base64(data: &str) -> Result<Vec<u8>, base64::DecodeError> {
 /// Parse query string into key-value pairs (linear-scan friendly Vec, no `HashMap` overhead).
 #[must_use]
 pub fn parse_query(query: Option<&str>) -> Vec<(String, String)> {
-    let mut result = Vec::with_capacity(8);
+    parse_query_ref(query)
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.into_owned()))
+        .collect()
+}
+
+pub(crate) type QueryRef<'a> = Vec<(&'a str, Cow<'a, str>)>;
+
+/// Borrowing query parser used by internal protocol parsers: keys stay borrowed
+/// from `raw.query`, and values borrow unless percent-decoding is required.
+pub(crate) fn parse_query_ref(query: Option<&str>) -> QueryRef<'_> {
     let query_str = query.unwrap_or("");
     if query_str.is_empty() {
-        return result;
+        return Vec::new();
     }
+    let mut result = Vec::with_capacity(8);
     for pair in query_str.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             let decoded = urlencoding::decode(v).unwrap_or(Cow::Borrowed(v));
-            result.push((k.to_string(), decoded.into_owned()));
+            result.push((k, decoded));
         }
     }
     result
@@ -136,10 +147,27 @@ pub fn query_get<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a st
         .map(|(_, v)| v.as_str())
 }
 
+pub(crate) fn query_get_ref<'p, 'q>(
+    params: &'p [(&'q str, Cow<'q, str>)],
+    key: &str,
+) -> Option<&'p str> {
+    params
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.as_ref())
+}
+
 /// Look up the first matching value from a list of candidate keys.
 #[must_use]
 pub fn query_get_multi<'a>(params: &'a [(String, String)], keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| query_get(params, key))
+}
+
+pub(crate) fn query_get_multi_ref<'p, 'q>(
+    params: &'p [(&'q str, Cow<'q, str>)],
+    keys: &[&str],
+) -> Option<&'p str> {
+    keys.iter().find_map(|key| query_get_ref(params, key))
 }
 
 /// Refuse a protocol parser that does not own the `encryption` parameter.
@@ -157,6 +185,18 @@ pub fn reject_foreign_encryption(params: &[(String, String)]) -> Result<(), Pars
         return Err(ParseError::InvalidConf(
             "encryption".into(),
             value.clone().into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn reject_foreign_encryption_ref(
+    params: &[(&str, Cow<'_, str>)],
+) -> Result<(), ParseError> {
+    if let Some((_, value)) = params.iter().find(|(key, _)| *key == "encryption") {
+        return Err(ParseError::InvalidConf(
+            "encryption".into(),
+            value.as_ref().to_owned().into(),
         ));
     }
     Ok(())

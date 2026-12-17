@@ -37,13 +37,31 @@ const SEPARATOR: u8 = 0xFF;
 /// Exotic config  → `stable_hash("undefined", port)`
 #[must_use]
 pub fn stable_hash(name: &str, port: u16) -> i64 {
+    fnv_parts(&[name.as_bytes()], port)
+}
+
+/// The same identity over `sub_domain`/`domain` without allocating the
+/// reconstructed `sub_domain.domain` name. Must stay byte-identical to
+/// `stable_hash` over that name (pinned below).
+#[must_use]
+pub fn stable_hash_dns(domain: &str, sub_domain: &str, port: u16) -> i64 {
+    if sub_domain.is_empty() {
+        stable_hash(domain, port)
+    } else {
+        fnv_parts(&[sub_domain.as_bytes(), b".", domain.as_bytes()], port)
+    }
+}
+
+fn fnv_parts(parts: &[&[u8]], port: u16) -> i64 {
     let mut hash = FNV_OFFSET_BASIS;
     let mut feed = |byte: u8| {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(FNV_PRIME);
     };
-    for &byte in name.as_bytes() {
-        feed(byte);
+    for part in parts {
+        for &byte in *part {
+            feed(byte);
+        }
     }
     feed(SEPARATOR);
     for byte in port.to_le_bytes() {
@@ -69,6 +87,18 @@ mod tests {
             stable_hash("198.51.100.9", 443),
             8_849_384_011_069_637_932,
             "endpoint id derivation changed — this is a re-key decision"
+        );
+    }
+
+    #[test]
+    fn dns_parts_identity_matches_name_identity() {
+        assert_eq!(
+            stable_hash_dns("example.com", "", 443),
+            stable_hash("example.com", 443)
+        );
+        assert_eq!(
+            stable_hash_dns("example.com", "www", 443),
+            stable_hash("www.example.com", 443)
         );
     }
 

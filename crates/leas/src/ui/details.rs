@@ -274,21 +274,19 @@ fn render_link(frame: &mut Frame, area: Rect, state: &AppState, theme: &opaline:
             link.stab_len
         ))
     };
-    // The timestamp formatter owns the format (jiff), so its `String` is kept
-    // whole: copying it into a stack buffer would be a second allocation.
-    let seen_text = (link.last_seen_at > 0).then(|| format_epoch(link.last_seen_at));
-    let used_text = link.last_used_at.map(format_epoch);
+    let mut seen_buf = FmtBuf::<24>::default();
+    let seen_text = if link.last_seen_at > 0 {
+        write_epoch(link.last_seen_at, &mut seen_buf)
+    } else {
+        EMPTY
+    };
+    let mut used_buf = FmtBuf::<24>::default();
+    let used_text = link
+        .last_used_at
+        .map_or(EMPTY, |secs| write_epoch(secs, &mut used_buf));
 
-    lines.push(field(
-        "Last Seen",
-        seen_text.as_deref().unwrap_or(EMPTY),
-        theme,
-    ));
-    lines.push(field(
-        "Last Used",
-        used_text.as_deref().unwrap_or(EMPTY),
-        theme,
-    ));
+    lines.push(field("Last Seen", seen_text, theme));
+    lines.push(field("Last Used", used_text, theme));
     lines.push(field("Real Delay", real, theme));
     lines.push(field("Fast Delay", fast, theme));
     lines.push(field("Auth", auth_label(link.latency.auth), theme));
@@ -420,12 +418,17 @@ const fn error_label(kind: leas_db::models::ProfileErr) -> &'static str {
 }
 
 /// The stored epoch seconds as `YYYY-MM-DD HH:MM:SS` (the crate's single
-/// timestamp law), or `—` when the value is absent.
-fn format_epoch(secs: i64) -> String {
+/// timestamp law), written into a stack buffer; empty when absent.
+fn write_epoch(secs: i64, buf: &mut FmtBuf<24>) -> &str {
     if secs <= 0 {
-        return EMPTY.to_string();
+        return buf.put(format_args!("{EMPTY}"));
     }
-    crate::format_ts(secs)
+    buf.put(format_args!(
+        "{}",
+        leas_db::models::from_epoch(secs)
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M:%S")
+    ))
 }
 
 /// The right column: the database's own status.
@@ -694,6 +697,15 @@ mod tests {
             "SNI+CIDR"
         );
         assert_eq!(white_tokens(None), "—");
+    }
+
+    #[test]
+    fn epoch_zero_keeps_the_empty_marker() {
+        let mut buf = FmtBuf::<24>::default();
+        assert_eq!(write_epoch(0, &mut buf), EMPTY);
+        assert_eq!(write_epoch(-5, &mut buf), EMPTY);
+        let mut buf = FmtBuf::<24>::default();
+        assert_eq!(write_epoch(1_752_595_200, &mut buf).len(), 19);
     }
 
     /// The Leas URL carries both identities the Real Test logs name.

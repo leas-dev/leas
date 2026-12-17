@@ -4,6 +4,7 @@ use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 
 use crate::AppState;
@@ -18,14 +19,14 @@ use tui_popup::{KnownSizeWrapper, Popup};
 /// String per row per frame; only the formatted `ts` is owned (one per
 /// *visible* row, see [`build_rows_viewport`]).
 struct LogRow<'a> {
-    ts: String,
+    ts_nanos: i64,
     target: &'a str,
     target_style: Style,
     level: &'a str,
     level_style: Style,
     /// The message split into display lines, each fitting the Message column.
     /// Index 0 is the first line; the rest are wrapped continuations.
-    msg_lines: Vec<String>,
+    msg_lines: Vec<Cow<'a, str>>,
 }
 
 impl LogRow<'_> {
@@ -58,13 +59,9 @@ impl DataTableRow for LogRow<'_> {
         if y >= clip_bottom {
             return;
         }
-        buf.set_stringn(
-            col_xs[0],
-            y,
-            &self.ts,
-            col_widths[0] as usize,
-            self.target_style,
-        );
+        let mut ts_buf = crate::ui::FmtBuf::<40>::default();
+        let ts = write_ts(self.ts_nanos, &mut ts_buf);
+        buf.set_stringn(col_xs[0], y, ts, col_widths[0] as usize, self.target_style);
         buf.set_stringn(
             col_xs[1],
             y,
@@ -87,7 +84,7 @@ impl DataTableRow for LogRow<'_> {
             if row_y >= clip_bottom {
                 break;
             }
-            buf.set_stringn(col_xs[3], row_y, line, msg_col, Style::default());
+            buf.set_stringn(col_xs[3], row_y, line.as_ref(), msg_col, Style::default());
         }
     }
 
@@ -109,46 +106,42 @@ const MAX_LOG_LINES: usize = 3;
 /// At most [`MAX_LOG_LINES`] lines are produced. When the text overflows, the
 /// final line is truncated to fit and ends with `...` so the elision is
 /// visible rather than looking like the message simply ended.
-fn wrap_text(text: &str, width: usize) -> Vec<String> {
+fn wrap_text(text: &str, width: usize) -> Vec<Cow<'_, str>> {
     let width = width.max(1);
-    let mut lines = Vec::new();
-    let mut cur = String::new();
+    let mut lines: Vec<Cow<'_, str>> = Vec::new();
+    let mut start = 0usize;
     let mut cur_w = 0usize;
-    let mut truncated = false;
-    for ch in text.chars() {
+    for (idx, ch) in text.char_indices() {
         let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if cur_w + w > width && !cur.is_empty() {
+        if cur_w + w > width && idx > start {
             // Starting a 4th line means the message does not fit the cap.
             if lines.len() + 1 == MAX_LOG_LINES {
-                truncated = true;
-                break;
+                // Reserve room for the marker so the line still fits the column.
+                let keep = width.saturating_sub(3);
+                let mut end = start;
+                let mut w = 0usize;
+                for (j, c) in text[start..].char_indices() {
+                    let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                    if w + cw > keep {
+                        break;
+                    }
+                    w += cw;
+                    end = start + j + c.len_utf8();
+                }
+                let mut clipped = String::with_capacity(end - start + 3);
+                clipped.push_str(&text[start..end]);
+                clipped.push_str("...");
+                lines.push(Cow::Owned(clipped));
+                return lines;
             }
-            lines.push(std::mem::take(&mut cur));
+            lines.push(Cow::Borrowed(&text[start..idx]));
+            start = idx;
             cur_w = 0;
         }
-        cur.push(ch);
         cur_w += w;
     }
-    if truncated {
-        // Reserve room for the marker so the line still fits the column.
-        let marker = "...";
-        let keep = width.saturating_sub(marker.len());
-        let mut clipped = String::new();
-        let mut w = 0usize;
-        for ch in cur.chars() {
-            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            if w + cw > keep {
-                break;
-            }
-            clipped.push(ch);
-            w += cw;
-        }
-        clipped.push_str(marker);
-        lines.push(clipped);
-        return lines;
-    }
-    if !cur.is_empty() || lines.is_empty() {
-        lines.push(cur);
+    if start < text.len() || lines.is_empty() {
+        lines.push(Cow::Borrowed(&text[start..]));
     }
     lines
 }
@@ -175,7 +168,7 @@ fn log_row_from<'a>(
     };
     let msg_width = LogRow::msg_col_width(content_width) as usize;
     LogRow {
-        ts: fmt_ts(log.timestamp_nanos),
+        ts_nanos: log.timestamp_nanos,
         target: &log.target,
         target_style,
         level: &log.level,
@@ -197,7 +190,7 @@ fn build_window<'a>(
     selected_targets: &std::collections::HashSet<String>,
 ) -> (Vec<LogRow<'a>>, usize) {
     let no_filter = selected_targets.is_empty();
-    let matches = |l: &crate::LogLine| no_filter || selected_targets.contains(&l.target);
+    let matches = |l: &crate::LogLine| no_filter || selected_targets.contains(l.target.as_str());
     let filtered = cache.iter().filter(|l| matches(l)).count();
     if filtered == 0 || line_budget == 0 {
         return (Vec::new(), 0);
@@ -345,7 +338,7 @@ pub fn render_inner(frame: &mut Frame, area: Rect, state: &AppState) {
         state
             .log_cache
             .iter()
-            .filter(|l| state.selected_targets.contains(&l.target))
+            .filter(|l| state.selected_targets.contains(l.target.as_str()))
             .count()
     };
     if filtered_count == 0 {
@@ -597,8 +590,8 @@ pub(super) async fn try_load_older(state: &mut AppState) {
                 .into_iter()
                 .rev()
                 .map(|e| crate::LogLine {
-                    level: e.level,
-                    target: e.target,
+                    level: e.level.into(),
+                    target: e.target.into(),
                     message: e.message,
                     // Recovered from heed, so there is no `detail`: it is
                     // session-only and was never persisted.
@@ -699,8 +692,8 @@ pub(super) async fn poll_new_logs(state: &mut AppState) {
     let new_count = drained.len();
     for entry in drained.into_iter().rev() {
         state.log_cache.push_back(crate::LogLine {
-            level: entry.level,
-            target: entry.target,
+            level: entry.level.into(),
+            target: entry.target.into(),
             message: entry.message,
             // Poll-recovered from heed: no `detail`.
             detail: None,
@@ -738,7 +731,7 @@ pub(super) fn count_filtered(state: &AppState) -> usize {
         state
             .log_cache
             .iter()
-            .filter(|l| state.selected_targets.contains(&l.target))
+            .filter(|l| state.selected_targets.contains(l.target.as_str()))
             .count()
     }
 }
@@ -896,7 +889,9 @@ fn copy_selection(state: &mut AppState) {
         .iter()
         .enumerate()
         .filter_map(|(i, l)| {
-            if state.selected_targets.is_empty() || state.selected_targets.contains(&l.target) {
+            if state.selected_targets.is_empty()
+                || state.selected_targets.contains(l.target.as_str())
+            {
                 Some(i)
             } else {
                 None
@@ -938,7 +933,9 @@ fn copy_cursor_line(state: &mut AppState) {
         .iter()
         .enumerate()
         .filter_map(|(i, l)| {
-            if state.selected_targets.is_empty() || state.selected_targets.contains(&l.target) {
+            if state.selected_targets.is_empty()
+                || state.selected_targets.contains(l.target.as_str())
+            {
                 Some(i)
             } else {
                 None
@@ -1023,13 +1020,17 @@ fn copy_to_clipboard(state: &mut AppState, text: String) {
     }
 }
 
+fn write_ts(ts_nanos: i64, buf: &mut crate::ui::FmtBuf<40>) -> &str {
+    if let Ok(ts) = jiff::Timestamp::from_nanosecond(i128::from(ts_nanos)) {
+        buf.put(format_args!("{}", ts.strftime("%Y-%m-%dT%H:%M:%S%.3fZ")))
+    } else {
+        buf.put(format_args!("{}s", ts_nanos / 1_000_000_000))
+    }
+}
+
 fn fmt_ts(ts_nanos: i64) -> String {
-    jiff::Timestamp::from_nanosecond(i128::from(ts_nanos))
-        .ok()
-        .map_or_else(
-            || format!("{}s", ts_nanos / 1_000_000_000),
-            |ts| ts.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
-        )
+    let mut buf = crate::ui::FmtBuf::<40>::default();
+    write_ts(ts_nanos, &mut buf).to_owned()
 }
 
 #[cfg(test)]
@@ -1051,8 +1052,8 @@ mod tests {
 
     fn make_line(s: &str) -> crate::LogLine {
         crate::LogLine {
-            level: "info".to_string(),
-            target: "tui".to_string(),
+            level: "info".into(),
+            target: "tui".into(),
             message: s.to_string(),
             detail: None,
             timestamp_nanos: 0,
@@ -1131,7 +1132,7 @@ mod tests {
         let mut state = scroll_state().await;
         filled(&mut state, 20);
         for (i, line) in state.log_cache.iter_mut().enumerate() {
-            line.target = if i % 2 == 0 { "xray" } else { "other" }.to_string();
+            line.target = if i % 2 == 0 { "xray" } else { "other" }.into();
         }
         state.log_viewport_rows.set(5);
         state.log_scroll = 19;
@@ -1204,8 +1205,8 @@ mod tests {
         // 200 chars in a 69-column Message column → 3 lines.
         let long = "x".repeat(200);
         let log_line = crate::LogLine {
-            level: "info".to_string(),
-            target: "tui".to_string(),
+            level: "info".into(),
+            target: "tui".into(),
             message: long,
             detail: None,
             timestamp_nanos: 1_700_000_000_000_000_000,
@@ -1256,7 +1257,7 @@ mod tests {
         // No line may exceed the column, marker included.
         for l in &out {
             assert!(
-                unicode_width::UnicodeWidthStr::width(l.as_str()) <= width,
+                unicode_width::UnicodeWidthStr::width(l.as_ref()) <= width,
                 "line fits the column: {l:?}"
             );
         }
@@ -1272,8 +1273,8 @@ mod tests {
         // column); the viewport holds 10 lines.
         let cache: Vec<_> = (0..10)
             .map(|i| crate::LogLine {
-                level: "info".to_string(),
-                target: "tui".to_string(),
+                level: "info".into(),
+                target: "tui".into(),
                 message: format!("{} {}", "y".repeat(120), i),
                 detail: None,
                 timestamp_nanos: 1_700_000_000_000_000_000 + i64::from(i),

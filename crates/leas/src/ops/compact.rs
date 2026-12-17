@@ -29,9 +29,10 @@ use std::sync::atomic::Ordering;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
-/// How many rows one scan page loads. The scan walks the WHOLE table, so a
-/// reference-size feed (74k) takes ~15 pages.
-const SCAN_PAGE_SIZE: usize = 5_000;
+/// How many rows one scan page loads. The scan walks the WHOLE table; a
+/// smaller page bounds the transient full-row page while the distilled rows
+/// stay compact.
+const SCAN_PAGE_SIZE: usize = 1_000;
 
 /// Merge passes over the table: one pass collapses whole connected
 /// components, so a chain of aliases (A≈B, B≈C) converges in one run; the
@@ -97,17 +98,59 @@ where
     Ok(())
 }
 
-/// Walk the whole table once, collecting rows with their addresses. Only the
-/// merge planner needs this; the DNS retry uses `walk_all_rows` directly.
-async fn load_all_rows(
+/// The merge planner's distilled row: only the fields the pair/component
+/// criteria and wire-identity derivation need, never the full DB models.
+struct CompactRow {
+    id: EndpointId,
+    is_dns: bool,
+    port: u16,
+    host: String,
+    resolved_ips: Vec<std::net::IpAddr>,
+    protocol_ids: Vec<i64>,
+    /// Loaded configs already present in a scan row (normally none; the page
+    /// projection defers protocol configs). Kept so the planner never drops a
+    /// config the scan already paid to decode.
+    loaded_protocols: Option<Vec<(i64, Protocol)>>,
+}
+
+fn compact_row_from_endpoint_row(row: EndpointRow) -> CompactRow {
+    let EndpointRow {
+        endpoint,
+        links,
+        protocols,
+        resolved_ips,
+        ..
+    } = row;
+    let loaded_protocols: Vec<(i64, Protocol)> = protocols
+        .into_iter()
+        .filter(|(_, p)| !p.config.is_unloaded())
+        .map(|(id, p)| (id.get(), p))
+        .collect();
+    CompactRow {
+        id: endpoint.id,
+        is_dns: endpoint.is_dns(),
+        port: endpoint.port,
+        host: endpoint.display_host(&resolved_ips),
+        resolved_ips,
+        protocol_ids: links.iter().map(|l| l.protocol_id.get()).collect(),
+        loaded_protocols: (!loaded_protocols.is_empty()).then_some(loaded_protocols),
+    }
+}
+
+async fn load_compact_rows(
     db: &Arc<leas_db::Database>,
     purgatory_ttl_secs: i64,
     error_ttl_hours: Option<i64>,
     scan: Option<&crate::types::PhaseMeters>,
-) -> Result<Vec<EndpointRow>, leas_db::DatabaseError> {
+) -> Result<Vec<CompactRow>, leas_db::DatabaseError> {
     let mut rows = Vec::new();
     walk_all_rows(db, purgatory_ttl_secs, error_ttl_hours, scan, |page| {
-        rows.extend(page);
+        for row in page {
+            if row.resolved_ips.is_empty() {
+                continue;
+            }
+            rows.push(compact_row_from_endpoint_row(row));
+        }
     })
     .await?;
     Ok(rows)
@@ -213,32 +256,39 @@ fn transport_wire_host(config: &ProtocolConfig, endpoint_host: &str) -> Option<S
 /// candidate members the planner is actually comparing.
 async fn wire_identity(
     db: &Arc<leas_db::Database>,
-    row: &EndpointRow,
+    row: &CompactRow,
     pid: i64,
-    configs: &mut HashMap<i64, Option<Protocol>>,
+    configs: &mut HashMap<i64, Option<Arc<Protocol>>>,
 ) -> Option<WireId> {
     let protocol_id = ProtocolId::new(pid);
     let loaded = match configs.entry(pid) {
         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut().clone(),
         std::collections::hash_map::Entry::Vacant(entry) => {
-            // The scan projection comes back with the config deferred. Load it
-            // HERE, not for the whole table: only a candidate pair reaches this.
-            let loaded = match row.protocols.get(&protocol_id) {
-                Some(protocol) if !protocol.config.is_unloaded() => Some(protocol.clone()),
-                _ => crate::state::load_protocol_with_config(db, protocol_id)
+            let in_row = row.loaded_protocols.as_ref().and_then(|loaded| {
+                loaded
+                    .iter()
+                    .find(|(id, _)| *id == pid)
+                    .map(|(_, p)| Arc::new(p.clone()))
+            });
+            // Load only for candidate pairs actually compared.
+            let loaded = if in_row.is_some() {
+                in_row
+            } else {
+                crate::state::load_protocol_with_config(db, protocol_id)
                     .await
                     .ok()
-                    .flatten(),
+                    .flatten()
+                    .map(Arc::new)
             };
             entry.insert(loaded).clone()
         }
     };
-    let protocol = loaded.as_ref()?;
+    let protocol = loaded.as_deref()?;
     if protocol.config.is_unloaded() {
         return None;
     }
     let config = &protocol.config.get().0;
-    let endpoint_host = row.endpoint.display_host(&row.resolved_ips);
+    let endpoint_host = &row.host;
     // TLS: the stated SNI, else a DNS endpoint's own name (an IP literal sends
     // no SNI extension). A plugin owns its own rule through the same
     // `extract_sni` owner, and returns nothing when it has no TLS session.
@@ -250,17 +300,17 @@ async fn wire_identity(
         // the `security` embed cannot be the gate here (issue 126).
         || matches!(config, ProtocolConfig::AnyTls(_));
     let sni = if tls {
-        crate::ops::enrich::extract_sni(protocol, &endpoint_host)
+        crate::ops::enrich::extract_sni(protocol, endpoint_host)
             .filter(|s| !s.trim().is_empty())
             // Drop only the FALLBACK-to-own-host value: a DNS row presents its
             // own name, an IP literal presents none (no SNI extension). A
             // STATED SNI survives on both, so an IP row with `sni=edge.example`
             // keeps the same wire identity as the DNS row stating it.
-            .filter(|s| row.endpoint.is_dns() || s != &endpoint_host)
+            .filter(|s| row.is_dns || s != endpoint_host)
     } else {
         None
     };
-    let host = transport_wire_host(config, &endpoint_host).filter(|h| !h.trim().is_empty());
+    let host = transport_wire_host(config, endpoint_host).filter(|h| !h.trim().is_empty());
     if sni.is_none() && host.is_none() {
         Some(WireId::Nameless)
     } else {
@@ -275,7 +325,7 @@ async fn wire_identity(
 /// absorbed.
 async fn plan_components(
     db: &Arc<leas_db::Database>,
-    rows: &[EndpointRow],
+    rows: &[CompactRow],
     live_endpoint: Option<i64>,
 ) -> Plan {
     // Union-find over row indexes; edges are address overlaps.
@@ -287,21 +337,15 @@ async fn plan_components(
     }
     let mut groups: HashMap<(i64, u16), Vec<usize>> = HashMap::new();
     for (idx, row) in rows.iter().enumerate() {
-        if row.resolved_ips.is_empty() {
-            continue;
-        }
-        for pid in row.links.iter().map(|l| l.protocol_id.get()) {
-            groups
-                .entry((pid, row.endpoint.port))
-                .or_default()
-                .push(idx);
+        for pid in row.protocol_ids.iter().copied() {
+            groups.entry((pid, row.port)).or_default().push(idx);
         }
     }
 
     let mut parent: Vec<usize> = (0..rows.len()).collect();
     // Config/identity cache for the candidate pairs only: a group of one row
     // costs nothing, and an identity is computed once per (row, protocol).
-    let mut configs: HashMap<i64, Option<Protocol>> = HashMap::new();
+    let mut configs: HashMap<i64, Option<Arc<Protocol>>> = HashMap::new();
     let mut identities: HashMap<(usize, i64), Option<WireId>> = HashMap::new();
     for (&(pid, _port), members) in &groups {
         for (a_pos, &i) in members.iter().enumerate() {
@@ -342,10 +386,7 @@ async fn plan_components(
 
     // Assemble components: per root, pick the survivor and collect absorbed.
     let mut by_root: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (idx, row) in rows.iter().enumerate() {
-        if row.resolved_ips.is_empty() {
-            continue;
-        }
+    for idx in 0..rows.len() {
         by_root.entry(find(&parent, idx)).or_default().push(idx);
     }
 
@@ -362,10 +403,10 @@ async fn plan_components(
         let mut survivor = members[0];
         for &m in &members[1..] {
             let picked = leas_db::merge::pick_survivor(
-                rows[survivor].endpoint.id,
-                rows[survivor].endpoint.is_dns(),
-                rows[m].endpoint.id,
-                rows[m].endpoint.is_dns(),
+                rows[survivor].id,
+                rows[survivor].is_dns,
+                rows[m].id,
+                rows[m].is_dns,
             );
             if picked == leas_db::merge::Survivor::Right {
                 survivor = m;
@@ -373,7 +414,7 @@ async fn plan_components(
         }
         let mut absorbed = Vec::new();
         for m in members.iter().copied().filter(|&m| m != survivor) {
-            let id = rows[m].endpoint.id;
+            let id = rows[m].id;
             // The endpoint the user is CONNECTED through must never be
             // absorbed: its row is live traffic.
             if Some(id.get()) == live_endpoint {
@@ -384,7 +425,7 @@ async fn plan_components(
         }
         if !absorbed.is_empty() {
             plan.components.push(Component {
-                survivor: rows[survivor].endpoint.id,
+                survivor: rows[survivor].id,
                 absorbed,
             });
         }
@@ -487,7 +528,7 @@ pub fn spawn_compact(state: &mut AppState) {
         let mut skipped_live: Vec<EndpointId> = Vec::new();
         let mut pass_merges;
         for _ in 0..MAX_PASSES {
-            let rows = match load_all_rows(
+            let rows = match load_compact_rows(
                 &db,
                 purgatory_ttl_secs,
                 error_ttl_hours,
@@ -870,7 +911,11 @@ mod tests {
             wire_row(1, 1001, "a.example", None, tls_vless(None), true),
             wire_row(2, 1001, "b.example", None, tls_vless(None), true),
         ];
-        let plan = plan_components(&state.db, &rows, None).await;
+        let compact_rows: Vec<CompactRow> = rows
+            .into_iter()
+            .map(compact_row_from_endpoint_row)
+            .collect();
+        let plan = plan_components(&state.db, &compact_rows, None).await;
         assert!(
             plan.components.is_empty(),
             "distinct SNI must not merge: {:?}",
@@ -901,7 +946,11 @@ mod tests {
                 true,
             ),
         ];
-        let plan = plan_components(&state.db, &rows, None).await;
+        let compact_rows: Vec<CompactRow> = rows
+            .into_iter()
+            .map(compact_row_from_endpoint_row)
+            .collect();
+        let plan = plan_components(&state.db, &compact_rows, None).await;
         assert_eq!(
             plan.components.len(),
             1,
@@ -933,7 +982,11 @@ mod tests {
             wire_row(1, 1001, "a.example", None, nameless.clone(), true),
             wire_row(2, 1001, "b.example", None, nameless, true),
         ];
-        let plan = plan_components(&state.db, &rows, None).await;
+        let compact_rows: Vec<CompactRow> = rows
+            .into_iter()
+            .map(compact_row_from_endpoint_row)
+            .collect();
+        let plan = plan_components(&state.db, &compact_rows, None).await;
         assert_eq!(plan.components.len(), 1, "a nameless dial is one identity");
     }
 
@@ -949,7 +1002,11 @@ mod tests {
             wire_row(1, 4242, "a.example", None, tls_vless(None), false),
             wire_row(2, 4242, "b.example", None, tls_vless(None), false),
         ];
-        let plan = plan_components(&state.db, &rows, None).await;
+        let compact_rows: Vec<CompactRow> = rows
+            .into_iter()
+            .map(compact_row_from_endpoint_row)
+            .collect();
+        let plan = plan_components(&state.db, &compact_rows, None).await;
         assert!(
             plan.components.is_empty(),
             "an unloadable config must fail safe"
@@ -972,7 +1029,11 @@ mod tests {
             wire_row(1, 1001, "a.example", None, config.clone(), true),
             wire_row(2, 1001, "b.example", None, config, true),
         ];
-        let plan = plan_components(&state.db, &rows, None).await;
+        let compact_rows: Vec<CompactRow> = rows
+            .into_iter()
+            .map(compact_row_from_endpoint_row)
+            .collect();
+        let plan = plan_components(&state.db, &compact_rows, None).await;
         assert!(
             plan.components.is_empty(),
             "AnyTLS server_name is the endpoint host"
@@ -1008,7 +1069,11 @@ mod tests {
             wire_row(1, 1001, "a.example", None, config.clone(), true),
             wire_row(2, 1001, "b.example", None, config, true),
         ];
-        let plan = plan_components(&state.db, &rows, None).await;
+        let compact_rows: Vec<CompactRow> = rows
+            .into_iter()
+            .map(compact_row_from_endpoint_row)
+            .collect();
+        let plan = plan_components(&state.db, &compact_rows, None).await;
         assert!(
             plan.components.is_empty(),
             "the plugin Host falls back to the endpoint name"
@@ -1041,7 +1106,11 @@ mod tests {
             ),
             ip_row,
         ];
-        let plan = plan_components(&state.db, &rows, None).await;
+        let compact_rows: Vec<CompactRow> = rows
+            .into_iter()
+            .map(compact_row_from_endpoint_row)
+            .collect();
+        let plan = plan_components(&state.db, &compact_rows, None).await;
         assert_eq!(
             plan.components.len(),
             1,
@@ -1265,7 +1334,11 @@ mod tests {
         walk_all_rows(&db, 0, Some(24), None, |_| pages += 1)
             .await
             .expect("walk");
-        assert_eq!(pages, 2, "5001 rows at a 5000-row page is two pages");
+        assert_eq!(
+            pages,
+            5001usize.div_ceil(SCAN_PAGE_SIZE),
+            "5001 rows at the configured scan page size"
+        );
         assert_eq!(
             crate::ops::profiles::ERROR_SWEEP_RUNS.load(Ordering::Relaxed),
             1,

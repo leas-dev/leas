@@ -187,12 +187,7 @@ pub(crate) fn spawn_geo_drain(
 /// inbound address). Treating it as "already resolved" is what made `[name]`
 /// terminal for a DNS host whose first real ping landed before its first
 /// resolution attempt.
-const fn should_resolve(
-    entry: Option<&EndpointInfo>,
-    force: bool,
-    ttl_secs: i64,
-    now_secs: i64,
-) -> bool {
+fn should_resolve(entry: Option<&EndpointInfo>, force: bool, ttl_secs: i64, now_secs: i64) -> bool {
     let Some(e) = entry else {
         return true;
     };
@@ -744,7 +739,7 @@ pub fn spawn_dns_resolve_host(
         }
 
         let mut info = EndpointInfo {
-            resolved_ips: ips,
+            resolved_ips: ips.into(),
             country: None,
             host_features: HostFeatures::default(),
             sni_whitelisted: None,
@@ -822,7 +817,7 @@ fn release_waiters(
 /// the persisted `resolved_at` (unix secs), and the SNI of its active protocol
 /// (None for linkless endpoints). An IP-literal endpoint's address is IN the
 /// set (db-rewamp D10) — `is_dns()` distinguishes a DNS host without one.
-type EnrichTarget = (i64, Vec<IpAddr>, Option<i64>, Option<String>);
+type EnrichTarget = (i64, std::sync::Arc<[IpAddr]>, Option<i64>, Option<String>);
 
 /// Startup/refresh pass: seed `endpoint_info` for every endpoint that has no
 ///
@@ -846,7 +841,7 @@ pub fn spawn_enrich_ip_hosts(state: &mut AppState) {
         .map(|r| {
             (
                 r.endpoint.id.get(),
-                r.resolved_ips.clone(),
+                std::sync::Arc::from(r.resolved_ips.as_slice()),
                 r.endpoint.resolved_at,
                 r.active_protocol()
                     .and_then(|(_, p)| extract_sni(p, &r.endpoint.dns_name())),
@@ -873,12 +868,10 @@ pub fn spawn_enrich_ip_hosts(state: &mut AppState) {
             // unspecified address is a placeholder, never dialed) rather than
             // silently empty.
             EndpointInfo {
-                resolved_ips: vec![
-                    cached_as
-                        .first()
-                        .copied()
-                        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
-                ],
+                resolved_ips: std::sync::Arc::from([cached_as
+                    .first()
+                    .copied()
+                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))]),
                 country: None,
                 host_features: HostFeatures::default(),
                 sni_whitelisted: None,
@@ -1052,10 +1045,15 @@ pub fn spawn_whitelist_pass(state: &mut AppState) {
 /// IPs are persisted and this re-runs at every load.
 pub fn spawn_outbound_countries(state: &mut AppState) {
     let mut ips = std::collections::HashSet::new();
-    for row in &state.endpoints {
-        for link in &row.links {
-            if let Some(ip) = link.latency.ip.as_ref() {
-                ips.insert(ip.clone());
+    {
+        let cache = state.outbound_country_cache.lock();
+        for row in &state.endpoints {
+            for link in &row.links {
+                if let Some(ip) = link.latency.ip.as_ref()
+                    && !cache.contains(ip)
+                {
+                    ips.insert(ip.clone());
+                }
             }
         }
     }
@@ -1245,7 +1243,7 @@ mod tests {
         assert!(should_resolve(None, false, ttl, now));
         // Fresh DNS entry → skip
         let fresh = EndpointInfo {
-            resolved_ips: vec!["1.2.3.4".parse().unwrap()],
+            resolved_ips: vec!["1.2.3.4".parse().unwrap()].into(),
             resolved_at_secs: Some(now),
             ..Default::default()
         };

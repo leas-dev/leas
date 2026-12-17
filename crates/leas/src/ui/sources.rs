@@ -61,10 +61,10 @@ fn columns_for(width: u16) -> Vec<Column<'static>> {
 /// Rows of the sources table: the same facts the old group list rendered,
 /// plus the per-group endpoint count. Styles are precomputed where the theme
 /// is available (`render`); the [`DataTableRow`] impl only draws.
-struct SourceRow {
-    kind: String,
-    name: String,
-    enabled: String,
+struct SourceRow<'a> {
+    kind: &'static str,
+    name: std::borrow::Cow<'a, str>,
+    enabled: bool,
     status: String,
     updated: String,
     endpoints: usize,
@@ -77,7 +77,7 @@ struct SourceRow {
     url_style: Style,
 }
 
-impl DataTableRow for SourceRow {
+impl DataTableRow for SourceRow<'_> {
     fn render(
         &self,
         col_xs: &[u16],
@@ -92,8 +92,14 @@ impl DataTableRow for SourceRow {
         if y >= clip_bottom {
             return;
         }
-        let enabled = if self.enabled == "true" { "✓" } else { "✗" };
+        let enabled = if self.enabled { "✓" } else { "✗" };
         let enabled_suffix = if self.updating { " ⟳" } else { "" };
+        let enabled_text = if self.updating {
+            format!("{enabled}{enabled_suffix}")
+        } else {
+            enabled.to_owned()
+        };
+        let mut endpoints_buf = crate::ui::FmtBuf::<24>::default();
         for (i, &x) in col_xs.iter().enumerate() {
             // Match by LOGICAL column id: width-aware drops hide trailing
             // columns without shifting another column's meaning.
@@ -103,15 +109,32 @@ impl DataTableRow for SourceRow {
             if max_w == 0 {
                 continue;
             }
-            let (text, style) = match logical {
-                0 => (self.kind.clone(), self.url_style),
+            let (text, style): (std::borrow::Cow<'_, str>, Style) = match logical {
+                0 => (std::borrow::Cow::Borrowed(self.kind), self.url_style),
                 1 => (self.name.clone(), self.name_style),
-                2 => (format!("{enabled}{enabled_suffix}"), self.enabled_style),
-                3 => (self.status.clone(), self.status_style),
-                4 => (self.updated.clone(), self.updated_style),
-                5 => (self.endpoints.to_string(), self.name_style),
-                6 => (self.url.clone(), self.url_style),
-                _ => (String::new(), self.name_style),
+                2 => (
+                    std::borrow::Cow::Borrowed(enabled_text.as_str()),
+                    self.enabled_style,
+                ),
+                3 => (
+                    std::borrow::Cow::Borrowed(self.status.as_str()),
+                    self.status_style,
+                ),
+                4 => (
+                    std::borrow::Cow::Borrowed(self.updated.as_str()),
+                    self.updated_style,
+                ),
+                5 => (
+                    std::borrow::Cow::Borrowed(
+                        endpoints_buf.put(format_args!("{}", self.endpoints)),
+                    ),
+                    self.name_style,
+                ),
+                6 => (
+                    std::borrow::Cow::Borrowed(self.url.as_str()),
+                    self.url_style,
+                ),
+                _ => (std::borrow::Cow::Borrowed(""), self.name_style),
             };
             buf.set_stringn(
                 x,
@@ -151,7 +174,7 @@ fn format_updated(last_refreshed: Option<i64>, now: i64) -> String {
 
 struct SourceRowFields<'a> {
     kind: &'static str,
-    name: String,
+    name: std::borrow::Cow<'a, str>,
     enabled: bool,
     status_text: String,
     updated: String,
@@ -161,7 +184,7 @@ struct SourceRowFields<'a> {
     width: u16,
 }
 
-fn build_row(theme: &opaline::Theme, selected: bool, f: SourceRowFields<'_>) -> SourceRow {
+fn build_row<'a>(theme: &opaline::Theme, selected: bool, f: SourceRowFields<'a>) -> SourceRow<'a> {
     let base = if selected {
         ThemeStyles::table_row_selected(theme)
     } else {
@@ -174,9 +197,9 @@ fn build_row(theme: &opaline::Theme, selected: bool, f: SourceRowFields<'_>) -> 
         ThemeStyles::hint(theme)
     };
     SourceRow {
-        kind: f.kind.to_string(),
+        kind: f.kind,
         name: f.name,
-        enabled: if f.enabled { "true" } else { "false" }.to_string(),
+        enabled: f.enabled,
         status: f.status_text,
         updated: f.updated,
         endpoints: f.endpoints,
@@ -223,7 +246,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
             selected,
             SourceRowFields {
                 kind: "proxy",
-                name: group.name.clone().unwrap_or_else(|| "Unnamed".to_string()),
+                name: std::borrow::Cow::Borrowed(group.name.as_deref().unwrap_or("Unnamed")),
                 enabled: group.enabled,
                 status_text: group_status_text(group.status, group.error_message.as_deref()),
                 updated: format_updated(group.last_refreshed, now),
@@ -242,10 +265,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
             selected,
             SourceRowFields {
                 kind: "dns",
-                name: source
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| "Unnamed DNS".to_string()),
+                name: std::borrow::Cow::Borrowed(source.name.as_deref().unwrap_or("Unnamed DNS")),
                 enabled: source.enabled,
                 status_text: group_status_text(source.status, source.error_message.as_deref()),
                 updated: format_updated(source.last_refreshed, now),

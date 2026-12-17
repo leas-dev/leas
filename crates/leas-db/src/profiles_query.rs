@@ -183,6 +183,10 @@ impl Sql {
         self.text.push_str(s);
     }
 
+    fn push_i64(&mut self, value: i64) {
+        let _ = std::fmt::Write::write_fmt(&mut self.text, format_args!("{value}"));
+    }
+
     fn bind<T: Into<Value>>(&mut self, v: T) -> String {
         self.params.push(v.into());
         format!("?{}", self.params.len())
@@ -1001,6 +1005,25 @@ impl<'a> Projection<'a> {
     /// The next column, decoded through `T`'s own `Load` impl — the same one
     /// the typed reads use, so an enum or scalar can never decode differently
     /// here than it does on the ORM path.
+    fn skip(&mut self, columns: usize) -> Result<()> {
+        if self.fields.len() < self.at + columns {
+            return Err(DatabaseError::Generic(format!(
+                "profiles_query: projection row has {} columns, column {} wanted",
+                self.fields.len(),
+                self.at + columns
+            )));
+        }
+        self.at += columns;
+        Ok(())
+    }
+
+    fn peek_i64(&self) -> Option<i64> {
+        match self.fields.get(self.at) {
+            Some(Value::I64(n)) => Some(*n),
+            _ => None,
+        }
+    }
+
     fn next<T: Load<Output = T>>(&mut self) -> Result<T> {
         let column = self.at;
         let value = self.take()?;
@@ -1306,7 +1329,7 @@ impl Database {
             if i > 0 {
                 sql.push(", ");
             }
-            sql.push(&id.get().to_string());
+            sql.push_i64(id.get());
         }
         sql.push(")");
         // A domain-filtered row carries only the links that selected it.
@@ -1338,7 +1361,15 @@ impl Database {
             let mut p = Projection::new(row)?;
             let (endpoint, resolved_ips) = decode_projected_endpoint(&mut p)?;
             let link = decode_projected_link(&mut p)?;
-            let protocol = decode_projected_protocol(&mut p)?;
+            let duplicate_protocol = p
+                .peek_i64()
+                .is_some_and(|id| protocols.contains_key(&ProtocolId::new(id)));
+            let protocol = if duplicate_protocol {
+                p.skip(11)?;
+                None
+            } else {
+                decode_projected_protocol(&mut p)?
+            };
             links.entry(endpoint.id).or_default().push(link);
             endpoints
                 .entry(endpoint.id)
@@ -1347,6 +1378,7 @@ impl Database {
                 protocols.entry(protocol.id).or_insert(protocol);
             }
         }
+        drop(rows);
 
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {

@@ -187,6 +187,22 @@ impl Engine {
         true
     }
 
+    /// Move sealed bytes into an EMPTY `out` by swapping buffers; the old
+    /// `out` storage becomes the engine's next output allocation.
+    pub(crate) fn swap_transmit(&mut self, out: &mut Vec<u8>) -> bool {
+        if self.out_pos >= self.out.len() {
+            self.out.clear();
+            self.out_pos = 0;
+            return false;
+        }
+        if !out.is_empty() {
+            return self.poll_transmit(out);
+        }
+        std::mem::swap(&mut self.out, out);
+        self.out_pos = 0;
+        true
+    }
+
     /// Append wire bytes and consume every complete record.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<()> {
         let mut buf = std::mem::take(&mut self.inbuf);

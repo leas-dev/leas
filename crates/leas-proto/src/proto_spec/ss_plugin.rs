@@ -427,13 +427,33 @@ impl PluginSpec {
     /// key *named* after a known plugin carries a JSON object.
     #[must_use]
     pub fn from_query(params: &[(String, String)]) -> Option<Self> {
+        let get = |key: &str| query_value(params, key);
+        let entries = params.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        Self::from_query_inner(get, entries)
+    }
+
+    pub(crate) fn from_query_ref(params: &[(&str, std::borrow::Cow<'_, str>)]) -> Option<Self> {
+        let get = |key: &str| {
+            params
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.as_ref())
+        };
+        let entries = params.iter().map(|(k, v)| (*k, v.as_ref()));
+        Self::from_query_inner(get, entries)
+    }
+
+    fn from_query_inner<'a>(
+        query_value: impl Fn(&str) -> Option<&'a str>,
+        entries: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Option<Self> {
         // The `plugin` value, when present, contributes BOTH the name and the
         // first option set; a separate `plugin_opts` then merges over it.
         let (glued_name, glued) =
-            query_value(params, "plugin").map_or_else(|| (None, BTreeMap::new()), Self::split);
+            query_value("plugin").map_or_else(|| (None, BTreeMap::new()), Self::split);
         let mut name: Option<String> = glued_name;
         let mut map: BTreeMap<String, String> = glued;
-        if let Some(raw) = query_value(params, "plugin_opts") {
+        if let Some(raw) = query_value("plugin_opts") {
             let (_, explicit) = Self::split_with(raw, false);
             // Explicit wins over inline: the same key set from two places has one
             // answer, and the one a reader would expect is the dedicated key.
@@ -443,11 +463,11 @@ impl PluginSpec {
             // The base64-JSON spelling: a query key named after a known plugin,
             // whose value decodes to a flat JSON object. Today this imports as a
             // plugin-LESS row and dials the bare server.
-            for (key, value) in params {
+            for (key, value) in entries {
                 if PluginFamily::for_name(key) == PluginFamily::Unknown {
                     continue;
                 }
-                name = Some(key.clone());
+                name = Some(key.to_owned());
                 match Self::decode_flat_json(value) {
                     Some(fields) => {
                         map.extend(fields);
@@ -455,7 +475,7 @@ impl PluginSpec {
                     None => {
                         // Not a flat object of scalars: preserved, not rejected.
                         // The refusal names this key at connect.
-                        map.insert(key.to_ascii_lowercase(), value.clone());
+                        map.insert(key.to_ascii_lowercase(), value.to_owned());
                     }
                 }
                 break;

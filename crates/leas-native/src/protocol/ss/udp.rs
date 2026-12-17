@@ -256,12 +256,13 @@ fn seal_stream_datagram_into(
         .stream()
         .ok_or_else(|| NativeError::Config("shadowsocks legacy method has no cipher".into()))?;
     buf.begin();
-    let mut iv = vec![0u8; cipher.iv_len()];
-    fill_nonsecret(&mut iv);
-    buf.packet.extend_from_slice(&iv);
+    let mut iv = [0u8; 64];
+    let iv = &mut iv[..cipher.iv_len()];
+    fill_nonsecret(iv);
+    buf.packet.extend_from_slice(iv);
     write_addr_port_last(&mut buf.body, dest)?;
     buf.body.extend_from_slice(payload);
-    if let Some(mut state) = keystream(cipher, key, &iv)
+    if let Some(mut state) = keystream(cipher, key, iv)
         .map_err(|e| NativeError::Config(format!("shadowsocks legacy udp keystream: {e}")))?
     {
         state.encrypt(&mut buf.body);

@@ -589,6 +589,7 @@ pub(crate) struct AckList {
     next_flush: VecDeque<u32>,
     dirty: bool,
     limit: usize,
+    candidates: Vec<u32>,
 }
 
 impl AckList {
@@ -599,6 +600,7 @@ impl AckList {
             next_flush: VecDeque::new(),
             dirty: false,
             limit,
+            candidates: Vec::new(),
         }
     }
 
@@ -660,14 +662,14 @@ impl AckList {
     /// another reason. A batch is written when it is nonempty OR the list
     /// is dirty — the latter reproduces Go's header-only ack.
     fn flush(&mut self, current: u32, rto: u32) -> Vec<OutAck> {
-        let mut candidates: Vec<u32> = Vec::new();
+        self.candidates.clear();
         let mut out: Vec<OutAck> = Vec::new();
         let mut batch: Vec<u32> = Vec::with_capacity(self.limit);
         let mut batch_ts = 0u32;
         for i in 0..self.numbers.len() {
             if self.next_flush[i] > current {
-                if candidates.len() < self.limit {
-                    candidates.push(self.numbers[i]);
+                if self.candidates.len() < self.limit {
+                    self.candidates.push(self.numbers[i]);
                 }
                 continue;
             }
@@ -688,7 +690,7 @@ impl AckList {
             }
         }
         if self.dirty || !batch.is_empty() {
-            for &number in &candidates {
+            for &number in &self.candidates {
                 if batch.len() >= self.limit {
                     break;
                 }

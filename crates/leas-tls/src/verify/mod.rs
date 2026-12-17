@@ -58,11 +58,28 @@ pub fn spki_sha256(cert_der: &[u8]) -> Result<[u8; 32]> {
     Ok(out)
 }
 
+/// Trust-anchor storage: the shipped Mozilla bundle is referenced directly;
+/// explicit/custom roots keep their owned Vec.
+#[derive(Clone)]
+enum Roots {
+    Static(&'static [TrustAnchor<'static>]),
+    Owned(Vec<TrustAnchor<'static>>),
+}
+
+impl Roots {
+    fn as_slice(&self) -> &[TrustAnchor<'static>] {
+        match self {
+            Self::Static(roots) => roots,
+            Self::Owned(roots) => roots,
+        }
+    }
+}
+
 /// Real certificate verification via `rustls-webpki` + `ring`.
 #[derive(Clone)]
 pub struct WebPkiVerifier {
     /// Trust anchors the chain is built against (full-verification mode).
-    roots: Vec<TrustAnchor<'static>>,
+    roots: Roots,
     /// `true` accepts any server without any verification.
     insecure: bool,
     /// When set, only the leaf SPKI SHA-256 is compared (chain skipped).
@@ -76,7 +93,7 @@ impl WebPkiVerifier {
     #[must_use]
     pub const fn from_roots(roots: Vec<TrustAnchor<'static>>) -> Self {
         Self {
-            roots,
+            roots: Roots::Owned(roots),
             insecure: false,
             pin_sha256: None,
             webpki_default: false,
@@ -85,10 +102,13 @@ impl WebPkiVerifier {
 
     /// Trusts the Mozilla root program (`webpki-roots`).
     #[must_use]
-    pub fn webpki_roots() -> Self {
-        let mut verifier = Self::from_roots(webpki_roots::TLS_SERVER_ROOTS.to_vec());
-        verifier.webpki_default = true;
-        verifier
+    pub const fn webpki_roots() -> Self {
+        Self {
+            roots: Roots::Static(webpki_roots::TLS_SERVER_ROOTS),
+            insecure: false,
+            pin_sha256: None,
+            webpki_default: true,
+        }
     }
 
     /// Trusts a single CA given as a DER-encoded X.509 certificate.
@@ -169,7 +189,7 @@ impl ServerVerifier for WebPkiVerifier {
         end_entity
             .verify_for_usage(
                 webpki::ALL_VERIFICATION_ALGS,
-                &self.roots,
+                self.roots.as_slice(),
                 &intermediates,
                 UnixTime::now(),
                 KeyUsage::server_auth(),

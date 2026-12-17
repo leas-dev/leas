@@ -447,33 +447,36 @@ fn parse_batch(
     let mut group_links: Vec<leas_db::models::EndpointGroup> = Vec::new();
     let mut ip_literals: Vec<(leas_db::models::EndpointId, std::net::IpAddr)> = Vec::new();
 
-    for profile in &profiles {
-        let parsed = &profile.parsed;
+    for profile in profiles {
+        let parsed = profile.parsed;
         if parsed.endpoints.is_empty() {
             continue;
         }
-        let protocol = crate::state::protocol_from_parsed(parsed);
-        if seen_protocols.insert(protocol.id.get()) {
-            protocols.push(protocol.clone());
+        let protocol = crate::state::protocol_from_essentials(parsed.protocol);
+        let protocol_id = protocol.id;
+        if seen_protocols.insert(protocol_id.get()) {
+            protocols.push(protocol);
         }
-        for ep in &parsed.endpoints {
-            let endpoint = crate::state::endpoint_from_essentials(ep);
-            let link = crate::state::link_from_parsed_with_id(protocol.id, endpoint.id);
-            if seen_links.insert((link.protocol_id.get(), link.endpoint_id.get())) {
-                if seen_endpoints.insert(endpoint.id.get()) {
+        for ep in parsed.endpoints {
+            let endpoint = crate::state::endpoint_from_essentials(&ep);
+            let endpoint_id = endpoint.id;
+            if seen_links.insert((protocol_id.get(), endpoint_id.get())) {
+                if seen_endpoints.insert(endpoint_id.get()) {
                     // An IP-literal host's address lives in `endpoint_ip`
                     // (db-rewamp D10) — the import writes it with the row.
                     if let Ok(ip) = ep.host.parse::<std::net::IpAddr>() {
-                        ip_literals.push((endpoint.id, ip));
+                        ip_literals.push((endpoint_id, ip));
                     }
-                    endpoints.push(endpoint.clone());
+                    endpoints.push(endpoint);
                 }
-                links.push(link.clone());
+                let link = crate::state::link_from_parsed_with_id(protocol_id, endpoint_id);
+                let last_seen_at = link.last_seen_at;
+                links.push(link);
                 if let Some(gid) = group_id {
                     group_links.push(leas_db::models::EndpointGroup {
-                        endpoint_id: endpoint.id,
+                        endpoint_id,
                         group_id: gid.to_owned(),
-                        last_seen_at: link.last_seen_at,
+                        last_seen_at,
                         sort_order: None,
                         endpoint: toasty::Deferred::default(),
                         group: toasty::Deferred::default(),

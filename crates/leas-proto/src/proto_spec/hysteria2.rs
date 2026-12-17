@@ -289,35 +289,35 @@ impl Hysteria2Config {
             endpoint.ports = parsed_port.iter().collect();
         }
 
-        let query = utils::parse_query(raw.query);
-        utils::reject_foreign_encryption(&query)?;
+        let query = utils::parse_query_ref(raw.query);
+        utils::reject_foreign_encryption_ref(&query)?;
 
         // obfs: obfuscation type (e.g., "salamander", "gecko")
-        let obfs = utils::query_get(&query, "obfs").map(TinyText::from);
+        let obfs = utils::query_get_ref(&query, "obfs").map(TinyText::from);
         // obfs-password: pre-shared key for the obfuscator
-        let obfs_password = utils::query_get(&query, "obfs-password").map(Into::into);
+        let obfs_password = utils::query_get_ref(&query, "obfs-password").map(Into::into);
         // Gecko's unofficial link params (v2rayN's dialect). They matter only
         // for gecko; a salamander row that carries them stays salamander and
         // keeps them out of the typed config (and so out of identity/export).
         let (obfs_min_packet_size, obfs_max_packet_size) = if obfs.as_deref() == Some("gecko") {
             (
-                utils::query_get(&query, "minPacketSize").and_then(|v| v.parse().ok()),
-                utils::query_get(&query, "maxPacketSize").and_then(|v| v.parse().ok()),
+                utils::query_get_ref(&query, "minPacketSize").and_then(|v| v.parse().ok()),
+                utils::query_get_ref(&query, "maxPacketSize").and_then(|v| v.parse().ok()),
             )
         } else {
             (None, None)
         };
         // up/down: bandwidth limits (canonical impl doesn't parse these from URL)
-        let up = utils::query_get(&query, "up").map(TinyText::from);
+        let up = utils::query_get_ref(&query, "up").map(TinyText::from);
         // pin_sha256: certificate SHA-256 pin (keys: pinSHA256, pin_sha256)
-        let pin_sha256 = utils::query_get_multi(&query, &["pinSHA256", "pin_sha256"])
+        let pin_sha256 = utils::query_get_multi_ref(&query, &["pinSHA256", "pin_sha256"])
             .map(super::canonical::CertSha256Pin::from);
         let security = SecurityConfig {
             tls: Some(TlsConfig::Tls(TlsOpts {
-                sni: utils::query_get(&query, "sni").map(TinyText::from),
+                sni: utils::query_get_ref(&query, "sni").map(TinyText::from),
                 alpn: None,
                 fp: None,
-                insecure: utils::query_get(&query, "insecure").and_then(|v| match v {
+                insecure: utils::query_get_ref(&query, "insecure").and_then(|v| match v {
                     "1" | "true" | "yes" => Some(true),
                     "0" | "false" | "no" => Some(false),
                     _ => None,
@@ -326,9 +326,9 @@ impl Hysteria2Config {
             })),
             enc: None,
         };
-        let down = utils::query_get(&query, "down").map(TinyText::from);
+        let down = utils::query_get_ref(&query, "down").map(TinyText::from);
         // hop_interval: port hopping interval in seconds (keys: mportHopInt, hop_interval)
-        let hop_interval = utils::query_get_multi(&query, &["mportHopInt", "hop_interval"])
+        let hop_interval = utils::query_get_multi_ref(&query, &["mportHopInt", "hop_interval"])
             .and_then(|v| v.parse().ok());
         let remarks = utils::decode_fragment(raw)?;
 

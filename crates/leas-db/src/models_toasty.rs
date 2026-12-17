@@ -484,6 +484,41 @@ impl Endpoint {
         }
     }
 
+    /// Derive the persisted endpoint id, registrable domain and subdomain in
+    /// ONE DNS split. Preserves the `derive_name` + `stable_hash` identity law
+    /// without materialising the canonical name or the unused `ascii` copy.
+    #[must_use]
+    pub fn derive_identity(host: &str, kind: HostType, port: u16) -> (EndpointId, String, String) {
+        match kind {
+            HostType::Dns => {
+                if let Some((domain, sub_domain)) = leas_proto::domain::split_parts(host) {
+                    let id =
+                        EndpointId::new(crate::hash::stable_hash_dns(&domain, &sub_domain, port));
+                    (id, domain, sub_domain)
+                } else {
+                    let domain = host.to_lowercase();
+                    let id = EndpointId::new(crate::hash::stable_hash(&domain, port));
+                    (id, domain, String::new())
+                }
+            }
+            HostType::Ipv4 | HostType::Ipv6 => {
+                let name = host
+                    .parse::<std::net::IpAddr>()
+                    .map_or_else(|_| host.to_string(), |ip| ip.to_string());
+                (
+                    EndpointId::new(crate::hash::stable_hash(&name, port)),
+                    String::new(),
+                    String::new(),
+                )
+            }
+            HostType::Undefined => (
+                EndpointId::new(crate::hash::stable_hash("", port)),
+                String::new(),
+                String::new(),
+            ),
+        }
+    }
+
     /// The identity input: the canonical DNS name, the IP literal, or empty.
     #[must_use]
     pub fn derive_name(host: &str, kind: HostType) -> String {

@@ -373,17 +373,17 @@ impl VlessConfig {
             endpoint.ports = parsed_port_spec.iter().collect();
         }
 
-        let query = utils::parse_query(raw.query);
+        let query = utils::parse_query_ref(raw.query);
 
         // type/transport: tcp/ws/grpc/http/kcp/quic/httpupgrade. Defaults to "tcp".
-        let transport_type = utils::query_get(&query, "type")
+        let transport_type = utils::query_get_ref(&query, "type")
             .unwrap_or("tcp")
             .to_string();
-        let path = utils::query_get(&query, "path").map(TinyText::from);
+        let path = utils::query_get_ref(&query, "path").map(TinyText::from);
         // encryption: typically "none" (VLESS relies on TLS, not payload
         // encryption). The normaliser restores generator noise and validates
         // the mlkem grammar, so an invalid value never reaches the model.
-        let encryption = utils::query_get(&query, "encryption")
+        let encryption = utils::query_get_ref(&query, "encryption")
             .map(normalize_vless_encryption)
             .transpose()?
             .flatten();
@@ -391,18 +391,18 @@ impl VlessConfig {
         // `flow=none` (and an empty value) is the alias for ABSENT, not a flow:
         // xray's docs list "no flow or empty" as plain TLS proxying, and some
         // panels write the literal `none`.
-        let flow = utils::query_get(&query, "flow").and_then(normalize_flow);
+        let flow = utils::query_get_ref(&query, "flow").and_then(normalize_flow);
         // splice: boolean splice mode flag
-        let splice = utils::query_get(&query, "splice").and_then(|v| match v {
+        let splice = utils::query_get_ref(&query, "splice").and_then(|v| match v {
             "1" | "true" | "yes" => Some(true),
             "0" | "false" | "no" => Some(false),
             _ => None,
         });
 
         // TLS/security config
-        let security = match utils::query_get(&query, "security") {
+        let security = match utils::query_get_ref(&query, "security") {
             Some("tls") => {
-                let insecure = utils::query_get_multi(
+                let insecure = utils::query_get_multi_ref(
                     &query,
                     &[
                         "allowInsecure",
@@ -419,9 +419,9 @@ impl VlessConfig {
                 SecurityConfig {
                     tls: Some(TlsConfig::Tls(TlsOpts {
                         pin_sha256: None,
-                        sni: utils::query_get(&query, "sni").map(TinyText::from),
-                        alpn: utils::query_get(&query, "alpn").map(TinyText::from),
-                        fp: utils::query_get(&query, "fp").map(TinyText::from),
+                        sni: utils::query_get_ref(&query, "sni").map(TinyText::from),
+                        alpn: utils::query_get_ref(&query, "alpn").map(TinyText::from),
+                        fp: utils::query_get_ref(&query, "fp").map(TinyText::from),
                         insecure,
                         ..Default::default()
                     })),
@@ -430,16 +430,16 @@ impl VlessConfig {
             }
             Some("reality") => SecurityConfig {
                 tls: Some(TlsConfig::Reality(RealityOpts {
-                    sni: utils::query_get(&query, "sni").map(TinyText::from),
-                    fp: utils::query_get(&query, "fp").map(TinyText::from),
-                    pbk: utils::query_get(&query, "pbk")
+                    sni: utils::query_get_ref(&query, "sni").map(TinyText::from),
+                    fp: utils::query_get_ref(&query, "fp").map(TinyText::from),
+                    pbk: utils::query_get_ref(&query, "pbk")
                         .map(crate::proto_spec::canonical::RealityPbk::from),
-                    sid: utils::query_get(&query, "sid")
+                    sid: utils::query_get_ref(&query, "sid")
                         .map(crate::proto_spec::canonical::ShortId::from),
-                    spx: utils::query_get(&query, "spx").map(TinyText::from),
+                    spx: utils::query_get_ref(&query, "spx").map(TinyText::from),
                     // `pqv` is the share-link spelling of Xray's
                     // `mldsa65Verify` (v2rayN BaseFmt.cs, v2rayNG FmtBase.kt).
-                    mldsa65_verify: utils::query_get(&query, "pqv")
+                    mldsa65_verify: utils::query_get_ref(&query, "pqv")
                         .map(crate::proto_spec::canonical::Mldsa65Verify::from),
                 })),
                 enc: None,
@@ -455,8 +455,8 @@ impl VlessConfig {
         // is called with `None` as the server address, so absent params leave
         // the ws/grpc/http host fields unset (the builder injects the endpoint
         // host at build time in phase D).
-        let host = utils::query_get(&query, "host").map(str::to_string);
-        let sni_from_query = utils::query_get(&query, "sni").map(str::to_string);
+        let host = utils::query_get_ref(&query, "host").map(str::to_string);
+        let sni_from_query = utils::query_get_ref(&query, "sni").map(str::to_string);
 
         let mut transport =
             TransportConfig::from_type_and_path(Some(&transport_type), path.as_deref())?
@@ -465,7 +465,7 @@ impl VlessConfig {
 
         // Extract mode and extra for XHttp, validate mode
         if let TransportConfig::XHttp(xcfg) = &mut transport {
-            if let Some(mode) = utils::query_get(&query, "mode") {
+            if let Some(mode) = utils::query_get_ref(&query, "mode") {
                 if mode.is_empty() {
                     // Empty mode — keep the default ("auto") set by from_type_and_path
                 } else if matches!(mode, "auto" | "packet-up" | "stream-up" | "stream-one") {
@@ -484,7 +484,7 @@ impl VlessConfig {
                     ));
                 }
             }
-            if let Some(extra) = utils::query_get(&query, "extra") {
+            if let Some(extra) = utils::query_get_ref(&query, "extra") {
                 let bytes = extra.as_bytes().to_vec();
                 match serde_json::from_slice(&bytes) {
                     Ok(v) => xcfg.extra = Some(v),
@@ -516,23 +516,23 @@ impl VlessConfig {
         // these keys both ways (`muxConcurrency` and `muxconcurrency`, corpus
         // `-18:7717`) and a case-sensitive miss is a SILENT drop: the row would
         // store no mux and dial without frames while looking as if it had asked.
-        let mux_key = |name: &str| {
+        let mux_key = |name: &str| -> Option<&str> {
             query
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.clone())
+                .map(|(_, v)| v.as_ref())
         };
         // A named multiplexer is a DIFFERENT wire format, not a cap we can
         // clamp: stored as-is so the row stays importable and exportable, and
         // refused by name at connect. Xray's own inbound rejects anything but
         // its default (`thirdparty/Xray-core/proxy/vless/inbound/inbound.go:180-184`).
         let named_value = mux_key("muxtype");
-        let named_wire = named_value.as_deref().and_then(MuxWire::parse);
+        let named_wire = named_value.and_then(MuxWire::parse);
         let named_invalid = named_value
             .filter(|value| MuxWire::parse(value).is_none())
             .map(|kind| VlessMux::Invalid {
                 key: "muxtype".to_string(),
-                value: kind,
+                value: kind.to_owned(),
             });
         // SIGNED, because `-1` means unlimited and a `u32` cannot hold it.
         let cap_override = ["muxConcurrency", "muxconcurrency", "muxmaxc"]
@@ -544,14 +544,14 @@ impl VlessConfig {
         // for a plugin row — VLESS mux is client-elected, so a row that does not
         // multiplex still connects, whereas a v2ray-plugin server mandates frames.
         let from_mux_key = mux_key("mux").map(|raw| {
-            VlessMux::parse(&raw).map_or_else(
+            VlessMux::parse(raw).map_or_else(
                 // An unusable value is PRESERVED, not dropped: storing "absent"
                 // would dial without frames AND hash identically to a plain
                 // non-mux row, merging two rows into one `Protocol` — the
                 // collision decision 11 exists to prevent.
                 || VlessMux::Invalid {
                     key: "mux".to_string(),
-                    value: raw,
+                    value: raw.to_owned(),
                 },
                 |request| {
                     // An explicit cap WINS over the boolean's default: `mux=true`
@@ -568,7 +568,7 @@ impl VlessConfig {
                 // (bool/number) or `muxConcurrency`, defaulting to the
                 // ecosystem's 8.
                 let cap = cap_override.map_or_else(
-                    || match mux_key("mux").as_deref().and_then(VlessMux::parse) {
+                    || match mux_key("mux").and_then(VlessMux::parse) {
                         Some(VlessMux::Limited(n)) => n,
                         Some(VlessMux::Unlimited) => u32::MAX,
                         Some(VlessMux::Invalid { .. }) => 0,

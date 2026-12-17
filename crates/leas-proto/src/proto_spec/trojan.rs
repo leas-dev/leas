@@ -145,15 +145,15 @@ impl TrojanSsMethod {
 /// empty password is invalid. The password may contain `:` (only the first
 /// one separates it from the method).
 fn parse_trojan_encryption(
-    params: &[(String, String)],
+    params: &[(&str, std::borrow::Cow<'_, str>)],
 ) -> Result<Option<TrojanEncryption>, ParseError> {
     let invalid = |what: &str, value: &str| {
         ParseError::InvalidConf("encryption".into(), format!("{what}: {value}").into())
     };
     let mut values = params
         .iter()
-        .filter(|(key, _)| key == "encryption")
-        .map(|(_, value)| value.as_str());
+        .filter(|(key, _)| *key == "encryption")
+        .map(|(_, value)| value.as_ref());
     let Some(value) = values.next() else {
         return Ok(None);
     };
@@ -214,23 +214,23 @@ impl TrojanConfig {
             endpoint.ports = parsed_port_spec.iter().collect();
         }
 
-        let query = utils::parse_query(raw.query);
+        let query = utils::parse_query_ref(raw.query);
 
         let encryption = parse_trojan_encryption(&query)?;
         // Trojan-Go's transport-plugin surface (`plugin=v2ray-plugin;…`) is
         // unimplemented; ignoring it would dial a different wire, so it is
         // invalid rather than a no-op.
-        if let Some((_, plugin)) = query.iter().find(|(key, _)| key == "plugin") {
+        if let Some((_, plugin)) = query.iter().find(|(key, _)| *key == "plugin") {
             return Err(ParseError::InvalidConf(
                 "plugin".into(),
-                plugin.clone().into(),
+                plugin.as_ref().to_owned().into(),
             ));
         }
 
         // Security mode: tls (default), none, or reality
-        let security = match utils::query_get(&query, "security") {
+        let security = match utils::query_get_ref(&query, "security") {
             Some("tls") | None => {
-                let insecure = utils::query_get_multi(
+                let insecure = utils::query_get_multi_ref(
                     &query,
                     &[
                         "allowInsecure",
@@ -247,9 +247,9 @@ impl TrojanConfig {
                 SecurityConfig {
                     tls: Some(TlsConfig::Tls(TlsOpts {
                         pin_sha256: None,
-                        sni: utils::query_get(&query, "sni").map(TinyText::from),
-                        alpn: utils::query_get(&query, "alpn").map(TinyText::from),
-                        fp: utils::query_get(&query, "fp").map(TinyText::from),
+                        sni: utils::query_get_ref(&query, "sni").map(TinyText::from),
+                        alpn: utils::query_get_ref(&query, "alpn").map(TinyText::from),
+                        fp: utils::query_get_ref(&query, "fp").map(TinyText::from),
                         insecure,
                         ..Default::default()
                     })),
@@ -258,24 +258,24 @@ impl TrojanConfig {
             }
             Some("reality") => SecurityConfig {
                 tls: Some(TlsConfig::Reality(RealityOpts {
-                    sni: utils::query_get(&query, "sni").map(TinyText::from),
-                    fp: utils::query_get(&query, "fp").map(TinyText::from),
-                    pbk: utils::query_get(&query, "pbk").map(RealityPbk::from),
-                    sid: utils::query_get(&query, "sid").map(ShortId::from),
-                    spx: utils::query_get(&query, "spx").map(TinyText::from),
+                    sni: utils::query_get_ref(&query, "sni").map(TinyText::from),
+                    fp: utils::query_get_ref(&query, "fp").map(TinyText::from),
+                    pbk: utils::query_get_ref(&query, "pbk").map(RealityPbk::from),
+                    sid: utils::query_get_ref(&query, "sid").map(ShortId::from),
+                    spx: utils::query_get_ref(&query, "spx").map(TinyText::from),
                     // `pqv` is the share-link spelling of Xray's
                     // `mldsa65Verify` (v2rayN BaseFmt.cs, v2rayNG FmtBase.kt).
-                    mldsa65_verify: utils::query_get(&query, "pqv").map(Mldsa65Verify::from),
+                    mldsa65_verify: utils::query_get_ref(&query, "pqv").map(Mldsa65Verify::from),
                 })),
                 enc: None,
             },
             _ => SecurityConfig::default(),
         };
         // Transport type: tcp (default), ws, grpc, http, quic, kcp
-        let transport_type = utils::query_get(&query, "type")
+        let transport_type = utils::query_get_ref(&query, "type")
             .unwrap_or("tcp")
             .to_string();
-        let path = utils::query_get(&query, "path").map(TinyText::from);
+        let path = utils::query_get_ref(&query, "path").map(TinyText::from);
 
         let remarks = utils::decode_fragment(raw)?;
 
@@ -285,8 +285,8 @@ impl TrojanConfig {
         // is called with `None` as the server address, so absent params leave
         // the ws/grpc/http host fields unset (the builder injects the endpoint
         // host at build time in phase D).
-        let host = utils::query_get(&query, "host").map(str::to_string);
-        let sni_from_query = utils::query_get(&query, "sni").map(str::to_string);
+        let host = utils::query_get_ref(&query, "host").map(str::to_string);
+        let sni_from_query = utils::query_get_ref(&query, "sni").map(str::to_string);
 
         let mut transport =
             TransportConfig::from_type_and_path(Some(&transport_type), path.as_deref())?

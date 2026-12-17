@@ -115,20 +115,21 @@ impl TuicConfig {
             endpoint.ports = parsed_port_spec.iter().collect();
         }
 
-        let query = utils::parse_query(raw.query);
-        utils::reject_foreign_encryption(&query)?;
+        let query = utils::parse_query_ref(raw.query);
+        utils::reject_foreign_encryption_ref(&query)?;
 
         // congestion_control: cubic/bbr/new_reno/bbr3. Defaults to bbr.
-        let congestion_control = utils::query_get(&query, "congestion_control").map(TinyText::from);
+        let congestion_control =
+            utils::query_get_ref(&query, "congestion_control").map(TinyText::from);
         // udp_relay_mode: native/quic. Defaults to native.
-        let udp_relay_mode = utils::query_get(&query, "udp_relay_mode").map(TinyText::from);
+        let udp_relay_mode = utils::query_get_ref(&query, "udp_relay_mode").map(TinyText::from);
         let security = SecurityConfig {
             tls: Some(TlsConfig::Tls(TlsOpts {
                 pin_sha256: None,
-                sni: utils::query_get(&query, "sni").map(TinyText::from),
-                alpn: utils::query_get(&query, "alpn").map(TinyText::from),
+                sni: utils::query_get_ref(&query, "sni").map(TinyText::from),
+                alpn: utils::query_get_ref(&query, "alpn").map(TinyText::from),
                 fp: None,
-                insecure: utils::query_get_multi(
+                insecure: utils::query_get_multi_ref(
                     &query,
                     &["allow_insecure", "insecure", "allowInsecure"],
                 )

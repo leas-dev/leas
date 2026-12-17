@@ -156,13 +156,13 @@ impl SsConfig {
 
         let remarks = utils::decode_fragment(raw)?;
 
-        let query = utils::parse_query(raw.query);
-        utils::reject_foreign_encryption(&query)?;
+        let query = utils::parse_query_ref(raw.query);
+        utils::reject_foreign_encryption_ref(&query)?;
         // The single constructor: glued name+options, a separate `plugin_opts`,
         // and the base64-JSON spelling all resolve here (spec §3.2), and it
         // never refuses — a row we cannot serve still stores, so it can be
         // exported, re-imported, and reported by `capability` at connect.
-        let plugin = PluginSpec::from_query(&query);
+        let plugin = PluginSpec::from_query_ref(&query);
 
         // Cipher-aware kind + core: the one config where resolve_core's
         // ss_method argument matters.

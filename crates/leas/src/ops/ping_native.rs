@@ -608,7 +608,7 @@ fn parse_trace_body(body: &[u8]) -> Option<String> {
 
 /// One observation: a single request on the given target, retried zero times.
 async fn probe_once(
-    params: &NativeConnectParams,
+    params: NativeConnectParams,
     target: &ProbeUrl,
     method: ProbeMethod,
     req: &NativeProbeReq<'_>,
@@ -630,7 +630,7 @@ async fn probe_once(
         timeout: req.timeout,
         transport_timeout: req.transport_timeout,
     };
-    match probe::fetch(params.clone(), &request).await {
+    match probe::fetch(params, &request).await {
         Ok(r) => {
             if !(200..300).contains(&r.status) {
                 // A non-2xx answer: the transport was alive (the probe reached
@@ -696,7 +696,7 @@ async fn probe_attempts(
     pin(&mut params, endpoint, req.resolved_ip);
     // The primary observation is a HEAD (a 204 needs no body); the fallback is
     // a GET because its whole point is the trace BODY (spec S3).
-    let first = probe_once(&params, &target, ProbeMethod::Head, req).await;
+    let first = probe_once(params, &target, ProbeMethod::Head, req).await;
     let first_failure = match first {
         Ok(ok) => return Ok(ok),
         Err(failure) => failure,
@@ -736,7 +736,7 @@ async fn probe_attempts(
     } else {
         ProbeMethod::Head
     };
-    match probe_once(&second_params, second_target, second_method, req).await {
+    match probe_once(second_params, second_target, second_method, req).await {
         Ok(ok) => Ok(ok),
         Err(second_failure) => {
             // The more informative failure is persisted; a tie keeps the

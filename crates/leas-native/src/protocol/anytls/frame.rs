@@ -70,6 +70,21 @@ pub fn push_frame(out: &mut Vec<u8>, command: u8, stream_id: u32, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
+/// Encode a frame whose payload is `len` zero bytes without materializing the
+/// zero slice separately.
+pub fn push_frame_zeros(out: &mut Vec<u8>, command: u8, stream_id: u32, len: usize) {
+    let header_len = u16::try_from(len).expect("frame payload exceeds u16");
+    out.extend_from_slice(
+        &Header {
+            command,
+            stream_id,
+            len: header_len,
+        }
+        .encode(),
+    );
+    out.resize(out.len() + len, 0);
+}
+
 /// Encode one frame into a fresh buffer.
 #[must_use]
 pub fn frame(command: u8, stream_id: u32, data: &[u8]) -> Vec<u8> {

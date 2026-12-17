@@ -171,11 +171,12 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Fr
             format!("vless mux invalid metalen {meta_len}"),
         ));
     }
-    // The allocation is capped at meta_len (≤ MAX_META) by the check above.
-    let mut meta = vec![0u8; meta_len];
-    r.read_exact(&mut meta).await?;
+    // The stack buffer is capped by MAX_META; no per-frame meta allocation.
+    let mut meta_buf = [0u8; MAX_META];
+    let meta = &mut meta_buf[..meta_len];
+    r.read_exact(meta).await?;
 
-    let mut frame = parse_meta(&meta)?;
+    let mut frame = parse_meta(meta)?;
     if frame.option & OPT_DATA != 0 {
         let mut dlen = [0u8; 2];
         r.read_exact(&mut dlen).await?;

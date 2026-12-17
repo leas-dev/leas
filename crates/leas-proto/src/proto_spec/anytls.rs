@@ -90,14 +90,15 @@ impl AnyTlsConfig {
             endpoint.ports = parsed_port_spec.iter().collect();
         }
 
-        let query = utils::parse_query(raw.query);
-        utils::reject_foreign_encryption(&query)?;
+        let query = utils::parse_query_ref(raw.query);
+        utils::reject_foreign_encryption_ref(&query)?;
 
         // Password from query: password or auth alias
-        let password = utils::query_get_multi(&query, &["password", "auth"]).map(str::to_string);
+        let password =
+            utils::query_get_multi_ref(&query, &["password", "auth"]).map(str::to_string);
 
         // TLS config (AnyTLS always uses TLS)
-        let insecure = utils::query_get_multi(
+        let insecure = utils::query_get_multi_ref(
             &query,
             &["insecure", "allow_insecure", "allowinsecure", "skipVerify"],
         )
@@ -107,8 +108,8 @@ impl AnyTlsConfig {
             _ => None,
         });
 
-        let sni = utils::query_get(&query, "sni").map(TinyText::from);
-        let alpn = utils::query_get(&query, "alpn").map(TinyText::from);
+        let sni = utils::query_get_ref(&query, "sni").map(TinyText::from);
+        let alpn = utils::query_get_ref(&query, "alpn").map(TinyText::from);
 
         let security = if sni.is_some() || alpn.is_some() || insecure.is_some() {
             SecurityConfig {

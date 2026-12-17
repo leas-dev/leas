@@ -360,7 +360,12 @@ pub fn validate_hysteria2_shape(parsed: &ParsedProto) -> Result<()> {
 pub fn parse_share_url(url: &str, settings: &ValidationSettings) -> Result<ParsedProfile> {
     // Shape gate before RawUrlX (which requires a `://`): garbage URLs get a
     // clean ImportError instead of a panic.
-    let _ = split_share_url(url)?;
+    if !url.contains("://") {
+        return Err(ImportError::Parse {
+            reason: "missing scheme",
+            text: "missing scheme in URL".to_owned(),
+        });
+    }
 
     let raw = RawUrlX::from(url);
     let parsed = ProtocolConfig::try_parse_proto(&raw).map_err(ImportError::from)?;
@@ -411,199 +416,6 @@ pub fn format_share_url(parsed: &ParsedProto, endpoint: &EndpointEssentials) -> 
         .config
         .reconstruct_proto(endpoint)
         .map_err(ImportError::from)
-}
-
-// ── URL splitter ───────────────────────────────────────────────────────
-
-/// Parsed URL components that avoid the edge-case failures of `url::Url::parse`
-/// (Trojan `#` in password, `@` in query values, etc.).
-struct UrlComponents<'a> {
-    _scheme: String,
-    _username: std::borrow::Cow<'a, str>,
-    _password: Option<std::borrow::Cow<'a, str>>,
-    _host: String,
-    _port: Option<u16>,
-    _path: Option<std::borrow::Cow<'a, str>>,
-    _query_pairs: Vec<(&'a str, std::borrow::Cow<'a, str>)>,
-    _fragment: Option<std::borrow::Cow<'a, str>>,
-}
-/// Robust URL splitting that handles Trojan `#`-in-password and `@`-in-query edge cases.
-/// Returns components without using `url::Url`.
-fn split_share_url(url: &str) -> Result<UrlComponents<'_>> {
-    let (scheme, rest) = url.split_once("://").ok_or_else(|| ImportError::Parse {
-        reason: "missing scheme",
-        text: "missing scheme in URL".to_owned(),
-    })?;
-    let scheme = scheme.to_string();
-    let mut unparsed = rest;
-
-    // 2. Extract userinfo (find the correct @ before any # or ?)
-    let (username, password, rest) = find_userinfo(unparsed, &scheme);
-    unparsed = rest;
-
-    // 3. Extract fragment
-    let fragment = unparsed.split_once('#').map(|(r, f)| {
-        unparsed = r;
-        percent_decode(f)
-    });
-
-    // 4. Extract query
-    let query_pairs = if let Some((r, q)) = unparsed.split_once('?') {
-        unparsed = r;
-        parse_query_params(q)
-    } else {
-        Vec::new()
-    };
-
-    // 5. Extract path
-    let path = unparsed.find('/').map(|pos| {
-        let (r, p) = unparsed.split_at(pos);
-        unparsed = r;
-        percent_decode(p)
-    });
-
-    // 6. Remaining: host:port
-    // Handle the case where userinfo was not present (unparsed is still the full body)
-    let hostport = if unparsed.contains('@') {
-        // Multiple @ signs — take the part after the last @
-        unparsed.split_once('@').map_or(unparsed, |(_, r)| r)
-    } else {
-        unparsed
-    };
-
-    let (host, port) = parse_hostport(hostport);
-    let host = fix_percent_encoding(&host).into_owned();
-
-    Ok(UrlComponents {
-        _scheme: scheme,
-        _username: username,
-        _password: password,
-        _host: host,
-        _port: port,
-        _path: path,
-        _query_pairs: query_pairs,
-        _fragment: fragment,
-    })
-}
-
-/// Find userinfo separator (`@`) with Trojan password `#` handling.
-/// Returns `(username, password, rest_of_url)`.
-/// When no `@` found at the correct position, username and password are empty and rest is the full body.
-fn find_userinfo<'a>(
-    s: &'a str,
-    scheme: &str,
-) -> (
-    std::borrow::Cow<'a, str>,
-    Option<std::borrow::Cow<'a, str>>,
-    &'a str,
-) {
-    let at_pos = s.find('@').and_then(|pos| {
-        let earliest = s.find('#').or_else(|| s.find('?'));
-        match earliest {
-            None => Some(pos),
-            Some(early) if pos < early => Some(pos),
-            Some(_early) => {
-                // Trojan special case: 16-char ASCII password with # in it
-                // e.g., "8r<[9'l6hAO#8ZQi@host:port"
-                if scheme.starts_with("trojan") && pos == 16 && s[..pos].is_ascii() {
-                    // Validate that what follows @ is a host:port
-                    let after_at = &s[pos + 1..];
-                    let host_end = after_at
-                        .find('/')
-                        .or_else(|| after_at.find('?'))
-                        .or_else(|| after_at.find('#'))
-                        .unwrap_or(after_at.len());
-                    if host_end > 0 {
-                        let candidate = &after_at[..host_end];
-                        if candidate.contains(':') {
-                            return Some(pos);
-                        }
-                    }
-                }
-                None // @ is after ? or # so it's part of query/fragment
-            }
-        }
-    });
-
-    at_pos.map_or_else(
-        || (std::borrow::Cow::Borrowed(""), None, s),
-        |pos| {
-            let userinfo = &s[..pos];
-            let rest = &s[pos + 1..];
-            match userinfo.split_once(':') {
-                Some((u, p)) => (percent_decode(u), Some(percent_decode(p)), rest),
-                None => (percent_decode(userinfo), None, rest),
-            }
-        },
-    )
-}
-
-/// Parse `host:port` string with recovery for:
-/// - Port-suffix garbage: `host:443:extra` → `(host, Some(443))`
-/// - Trailing garbage: `host:443abc` → `(host, Some(443))`
-fn parse_hostport(s: &str) -> (String, Option<u16>) {
-    // Handle IPv6: [::1]:port
-    if let Some(inner) = s.strip_prefix('[') {
-        if let Some((host, port_part)) = inner.split_once("]:") {
-            let port = port_part.parse::<u16>().ok();
-            let host = port.map_or_else(
-                || format!("[{host}]"),
-                |port| format!("[{host}]:{port}").split_off(host.len() + 2),
-            );
-            return (host, port);
-        }
-        let trimmed = s.trim_end_matches(']');
-        return (format!("[{}]", &trimmed[1..]), None);
-    }
-    // Iterative scan from right: find first colon where the suffix starts
-    // with valid ASCII digits forming a u16 port number.
-    // Handles port-suffix like `host:443:extra` and trailing-garbage like `host:443abc`.
-    let mut remaining = s;
-    let mut selected_port = None;
-    while let Some((h, p)) = remaining.rsplit_once(':') {
-        let digit_len = p
-            .bytes()
-            .position(|b| !b.is_ascii_digit())
-            .unwrap_or(p.len());
-        if digit_len > 0
-            && digit_len <= 5
-            && let Ok(parsed) = p[..digit_len].parse::<u16>()
-        {
-            selected_port = Some(parsed);
-            remaining = h;
-            break;
-        }
-        // Not a valid port suffix — scan further left
-        remaining = h;
-    }
-    (remaining.to_string(), selected_port)
-}
-
-/// Fix bare `%` characters not followed by 2 valid hex digits by percent-encoding them.
-/// Borrows when the input needs no fix (the common path for hosts).
-fn fix_percent_encoding(s: &str) -> std::borrow::Cow<'_, str> {
-    if !s.contains('%') {
-        return std::borrow::Cow::Borrowed(s);
-    }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 < bytes.len()
-                && bytes[i + 1].is_ascii_hexdigit()
-                && bytes[i + 2].is_ascii_hexdigit()
-            {
-                out.push(b'%');
-            } else {
-                out.extend_from_slice(b"%25");
-            }
-        } else {
-            out.push(bytes[i]);
-        }
-        i += 1;
-    }
-    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Percent-decode a string, borrowing when there is nothing to decode.
@@ -666,21 +478,6 @@ const fn hex_val_sub(b: u8) -> Option<u8> {
         _ => None,
     }
 }
-/// Parse query string into borrowed `&str` ranges — linear scan, no `HashMap`.
-/// Keys stay borrowed (URL-split validation compares `k` directly); only
-/// decoded values that need unescaping allocate.
-fn parse_query_params(query: &str) -> Vec<(&str, std::borrow::Cow<'_, str>)> {
-    let mut result = Vec::new();
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            result.push((k, percent_decode(v)));
-        } else if !pair.is_empty() {
-            result.push((pair, std::borrow::Cow::Borrowed("")));
-        }
-    }
-    result
-}
-
 // ── Validation Layer ─────────────────────────────────────────────────────
 
 /// Settings controlling how strictly parsed profiles are validated.

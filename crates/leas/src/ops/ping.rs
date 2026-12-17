@@ -1200,6 +1200,13 @@ struct LoadedProtocol {
 /// summary: a batch cancelled by the runtime drop never reaches `finish_batch`,
 /// which is how the 2026-09-16 run left 31k persisted results with no record of
 /// the run.
+#[derive(Clone, Copy)]
+struct ProtocolMeta {
+    shape: (i64, i64),
+    bare_transport: bool,
+    proto_kind: i32,
+}
+
 pub(crate) struct BatchShared {
     sched: Arc<TaskScheduler>,
     db: Arc<Database>,
@@ -1237,14 +1244,11 @@ pub(crate) struct BatchShared {
     /// Endpoint rows by id (real probes need the full endpoint). `Arc` so a
     /// probe clones the handle instead of holding a shard guard across an await.
     endpoints: DashMap<EndpointId, Arc<Endpoint>>,
-    addrs: DashMap<EndpointId, Vec<std::net::IpAddr>>,
+    addrs: DashMap<EndpointId, Arc<[std::net::IpAddr]>>,
     /// Per-endpoint pinned proxy address for the pair gate.
     pinned: DashMap<i64, leas_linkstate::DialTarget>,
-    /// Protocol shapes by id: `(sig, id)` for pair classification.
-    shapes: DashMap<i64, (i64, i64)>,
-    bare_transport: DashMap<i64, bool>,
-    /// Protocol kinds by id, for the L4 pair term.
-    proto_kinds: DashMap<i64, i32>,
+    /// Protocol shape/bare-wire/kind metadata by id, for pair classification.
+    protocol_meta: DashMap<i64, ProtocolMeta>,
     /// The first successful link's protocol id per endpoint.
     winners: DashMap<i64, i64>,
     /// Protocol rows WITH their config, loaded once per `ProtocolId` per batch.
@@ -1493,9 +1497,7 @@ impl BatchShared {
             endpoints: DashMap::new(),
             addrs: DashMap::new(),
             pinned: DashMap::new(),
-            shapes: DashMap::new(),
-            bare_transport: DashMap::new(),
-            proto_kinds: DashMap::new(),
+            protocol_meta: DashMap::new(),
             winners: DashMap::new(),
             protocols: DashMap::new(),
             untestable: DashMap::new(),
@@ -2375,20 +2377,19 @@ impl BatchShared {
                 .or_insert_with(|| Arc::clone(&plan.endpoint));
             self.addrs
                 .entry(plan.endpoint.id)
-                .or_insert_with(|| plan.addresses.as_ref().to_vec());
+                .or_insert_with(|| Arc::clone(&plan.addresses));
             if let Some(target) = plan.target {
                 self.pinned.insert(plan.endpoint.id.get(), target);
             }
-            self.shapes.insert(
+            self.protocol_meta.insert(
                 plan.protocol.id.get(),
-                (plan.protocol.sig, plan.protocol.id.get()),
+                ProtocolMeta {
+                    shape: (plan.protocol.sig, plan.protocol.id.get()),
+                    bare_transport: plan.protocol.transport.r#type
+                        == leas_proto::proto_spec::TransportType::Tcp,
+                    proto_kind: plan.protocol.proto_kind.to_i32(),
+                },
             );
-            self.bare_transport.insert(
-                plan.protocol.id.get(),
-                plan.protocol.transport.r#type == leas_proto::proto_spec::TransportType::Tcp,
-            );
-            self.proto_kinds
-                .insert(plan.protocol.id.get(), plan.protocol.proto_kind.to_i32());
             // A feed-wide plan reaches endpoints the UI never loads, so the
             // batch asks for their resolution itself: resolving "the endpoint by
             // id" in the result handler only ever sees the loaded page, which is
@@ -2624,16 +2625,13 @@ impl BatchShared {
         winner: i64,
         sibling: i64,
     ) -> leas_linkstate::PairClass {
-        let (Some((wsig, _)), Some((ssig, _))) = (
-            self.shapes.get(&winner).map(|v| *v),
-            self.shapes.get(&sibling).map(|v| *v),
-        ) else {
+        let meta = |id: i64| self.protocol_meta.get(&id).map(|v| *v.value());
+        let (Some(w), Some(s)) = (meta(winner), meta(sibling)) else {
             return leas_linkstate::PairClass::XUnknown;
         };
         let kind = |protocol_id: i64| {
-            self.proto_kinds
-                .get(&protocol_id)
-                .and_then(|v| leas_proto::proto_spec::ProtocolKind::try_from_i32(*v))
+            meta(protocol_id)
+                .and_then(|m| leas_proto::proto_spec::ProtocolKind::try_from_i32(m.proto_kind))
         };
         if matches!(
             kind(winner),
@@ -2659,13 +2657,13 @@ impl BatchShared {
         ) {
             return leas_linkstate::PairClass::XMixed;
         }
-        if wsig == ssig {
+        if w.shape.0 == s.shape.0 {
             return leas_linkstate::PairClass::R2;
         }
-        let l4 = |protocol_id: i64| {
-            self.proto_kinds.get(&protocol_id).map(|v| {
+        let l4 = |m: Option<ProtocolMeta>| {
+            m.map(|m| {
                 matches!(
-                    leas_proto::proto_spec::ProtocolKind::try_from_i32(*v),
+                    leas_proto::proto_spec::ProtocolKind::try_from_i32(m.proto_kind),
                     Some(
                         leas_proto::proto_spec::ProtocolKind::Hysteria
                             | leas_proto::proto_spec::ProtocolKind::Hysteria2
@@ -2674,14 +2672,13 @@ impl BatchShared {
                 )
             })
         };
-        match (l4(winner), l4(sibling)) {
+        match (l4(Some(w)), l4(Some(s))) {
             (Some(w), Some(s)) if w != s => leas_linkstate::PairClass::XL4,
             _ => {
                 // R3's bounded-A1 drop is only safe on a bare TCP socket. A
                 // shaped/fronted transport can share the socket with an
                 // independent path, so it must test.
-                let bare = |id: i64| self.bare_transport.get(&id).is_some_and(|t| *t);
-                if bare(winner) && bare(sibling) {
+                if w.bare_transport && s.bare_transport {
                     leas_linkstate::PairClass::R3
                 } else {
                     leas_linkstate::PairClass::XFront
@@ -2764,7 +2761,7 @@ impl BatchShared {
     /// link is never a real candidate.
     async fn after_fast_settle(self: &Arc<Self>, link: &ProfileStats) {
         let key = (link.protocol_id, link.endpoint_id);
-        let untestable = self.untestable.get(&key).map(|r| r.value().clone());
+        let untestable = self.untestable.remove(&key).map(|(_, r)| r);
         if let Some(reason) = untestable {
             self.counters.untestable.fetch_add(1, Ordering::Relaxed);
             self.emit_untestable_marker(link, &reason);
@@ -2790,7 +2787,7 @@ impl BatchShared {
         // no route, unresolvable, dial timeout): the real probe would only spend
         // its whole timeout re-learning that. The row keeps its `[fast]` marker,
         // which is the honest statement about it.
-        if self.hard_fast.lock().contains(&key) {
+        if self.hard_fast.lock().remove(&key) {
             // …unless the fast level CANNOT measure this row. A `mode=quic`
             // plugin row is served over QUIC/UDP and the fast level is a TCP
             // handshake, so its hard failure is evidence about the fast level,
@@ -3163,10 +3160,10 @@ impl BatchShared {
         else {
             return ProbeOutcome::soft_failure("Endpoint not found for fast ping");
         };
-        let addrs = self
+        let addrs: Arc<[std::net::IpAddr]> = self
             .addrs
             .get(&link.endpoint_id)
-            .map_or_else(Vec::new, |v| v.value().clone());
+            .map_or_else(|| Arc::from([]), |v| Arc::clone(v.value()));
         // The fast half is a TRANSPORT measurement, and the plan already
         // resolved this endpoint (`DnsResolveRequest`), so dial the address it
         // resolved. Dialing the hostname instead sends every probe through
@@ -3279,10 +3276,10 @@ impl BatchShared {
         else {
             return ProbeOutcome::soft_failure("Endpoint not found for real ping");
         };
-        let addresses = self
+        let addresses: Arc<[std::net::IpAddr]> = self
             .addrs
             .get(&link.endpoint_id)
-            .map_or_else(Vec::new, |v| v.value().clone());
+            .map_or_else(|| Arc::from([]), |v| Arc::clone(v.value()));
         self.runner
             .real(
                 &endpoint,
@@ -3494,12 +3491,12 @@ impl BatchShared {
         // The fast phase's own measurement, when one ran for this link. It is
         // the SAME class of fact as the probe's transport span (spec D2), so
         // the probe's span — fresher, from the same pass — wins below.
-        if let Some(delay) = self
+        let fast_delay = self
             .fast_latency
             .lock()
-            .get(&(link.protocol_id, link.endpoint_id))
-        {
-            row.latency.fast_delay = Some(*delay);
+            .remove(&(link.protocol_id, link.endpoint_id));
+        if let Some(delay) = fast_delay {
+            row.latency.fast_delay = Some(delay);
         }
         // A REAL probe is the one stability sample that ran (spec §7.1). Fast
         // pings prove nothing about the config and never sample; the untestable

@@ -11,7 +11,6 @@ use leas_core::grpc_client;
 use leas_core::log_heed::HeedLogStorage;
 use leas_core::speed_test::TestType;
 use leas_db::Database;
-use leas_db::hash::stable_hash;
 use leas_db::models::LinkDomain;
 use leas_db::models::{
     Endpoint, EndpointGroup, EndpointId, Group, HostType, Latency, ProfileStats, Protocol,
@@ -20,7 +19,7 @@ use leas_db::models::{
 use leas_db::profiles_query::{AggregateCounts, PageRequest, PageSort};
 use leas_proto::proto_spec::common::TransportConfig;
 use leas_proto::proto_spec::{
-    EndpointEssentials, HostKind, ParsedProto, ProtoSpec, ProtocolConfig,
+    EndpointEssentials, HostKind, ParsedProto, ProtoSpec, ProtocolConfig, ProtocolEssentials,
 };
 use rapidhash::HashMapExt as _;
 use toasty::Deferred;
@@ -689,10 +688,9 @@ pub fn endpoint_from_essentials(ep: &EndpointEssentials) -> Endpoint {
         HostKind::Dns => HostType::Dns,
         HostKind::Undefined => HostType::Undefined,
     };
-    let name = Endpoint::derive_name(&ep.host, host_type);
-    let (domain, sub_domain) = Endpoint::derive_domain(&ep.host, host_type);
+    let (id, domain, sub_domain) = Endpoint::derive_identity(&ep.host, host_type, ep.port);
     Endpoint {
-        id: EndpointId::new(stable_hash(&name, ep.port)),
+        id,
         domain,
         sub_domain,
         port: ep.port,
@@ -714,6 +712,13 @@ pub fn endpoint_from_essentials(ep: &EndpointEssentials) -> Endpoint {
 /// would serialize 3×.
 #[must_use]
 pub fn protocol_from_parsed(parsed: &ParsedProto) -> Protocol {
+    protocol_from_essentials(parsed.protocol.clone())
+}
+
+/// Build a typed `Protocol` row from an owned essentials payload, avoiding
+/// the deep `ProtocolConfig` clone that the borrowed constructor needs.
+#[must_use]
+pub fn protocol_from_essentials(essentials: ProtocolEssentials) -> Protocol {
     // Canonicalize the transport paths ONCE, before the identity is computed
     // AND before the stored columns are built: the stored `config` is what the
     // dial reads, and the identity must hash that same canonical value — a raw
@@ -722,13 +727,9 @@ pub fn protocol_from_parsed(parsed: &ParsedProto) -> Protocol {
     // every flow (share URL, Clash, Add/Edit form, stream import) reaches the
     // `protocols` table through here.
     // See docs/aegis/specs/2026-09-23-ws-path-canonicalization-design.md §4.2.
-    // Identity is computed from `ProtocolEssentials` alone, so the endpoints
-    // are NOT cloned: a temporary holder carries the canonical config through
-    // `identity_once` and is then moved on, so the config is cloned exactly
-    // once — the same single clone the Json column needed before.
     let mut holder = ParsedProto {
         endpoints: Vec::new(),
-        protocol: parsed.protocol.clone(),
+        protocol: essentials,
     };
     holder.protocol.config.normalize_transport();
     let (sig, _cred_hash, uid) = holder.identity_once();
@@ -1161,8 +1162,8 @@ impl AppState {
                     .into_iter()
                     .rev()
                     .map(|e| LogLine {
-                        level: e.level,
-                        target: e.target,
+                        level: e.level.into(),
+                        target: e.target.into(),
                         message: e.message,
                         // Read back from heed: `detail` is session-only by
                         // design and was never persisted, so it is absent here.
@@ -1320,16 +1321,14 @@ impl AppState {
             .unwrap_or_default()
             .as_nanos() as u64;
 
-        let log_msg = leas_core::log_heed::LogMessage {
-            level: level.to_string(),
-            target: target.to_string(),
-            message: message.to_string(),
-            timestamp_nanos,
-        };
-
         // Send to heed storage (via background batched writer)
         if let Some(sender) = &self.log_sender_tx {
-            let _ = sender.try_send(log_msg);
+            let _ = sender.try_send(leas_core::log_heed::LogMessage {
+                level: level.to_string(),
+                target: target.to_string(),
+                message: message.to_string(),
+                timestamp_nanos,
+            });
         }
 
         // Send to actions panel, stamped with the SAME event time the heed copy

@@ -61,11 +61,11 @@ pub struct TlsStream<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsStream<S> {
     /// Build the adapter around negotiated keys.
     #[must_use]
-    pub fn new(inner: S, keys: AppKeys) -> Self {
+    pub const fn new(inner: S, keys: AppKeys) -> Self {
         Self {
             inner,
             engine: Engine::new(keys),
-            read_buf: vec![0; MAX_RECORD_PAYLOAD],
+            read_buf: Vec::new(),
             hdr: [0; 5],
             hdr_filled: 0,
             payload: None,
@@ -170,9 +170,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsStream<S> {
         Poll::Ready(Ok(()))
     }
 
-    /// Drain engine output into the transport staging buffer.
+    /// Drain engine output into the transport staging buffer. When nothing is
+    /// half-flushed, swap buffers instead of copying the sealed record.
     fn stage_output(&mut self) {
-        self.engine.poll_transmit(&mut self.pending);
+        if self.pending.is_empty() && self.pending_pos == 0 {
+            self.engine.swap_transmit(&mut self.pending);
+        } else {
+            self.engine.poll_transmit(&mut self.pending);
+        }
     }
 }
 
@@ -287,6 +292,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AsyncRead for TlsStream<S> {
                 }
                 this.stage_output();
             } else {
+                if this.read_buf.len() < len {
+                    this.read_buf.resize(len, 0);
+                }
                 this.payload = Some((content_type, len, 0));
             }
         }

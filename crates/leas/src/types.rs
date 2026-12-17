@@ -345,8 +345,8 @@ impl FocusedPane {
 
 #[derive(Debug, Clone)]
 pub struct LogLine {
-    pub level: String,
-    pub target: String,
+    pub level: compact_str::CompactString,
+    pub target: compact_str::CompactString,
     pub message: String,
     /// Session-only structured-field rendering. Rendered by the Logs panel and
     /// never persisted.
@@ -466,7 +466,7 @@ impl std::fmt::Display for SettingsSection {
 #[derive(Debug, Clone, Default)]
 pub struct EndpointInfo {
     /// DNS resolution of the inbound host (or the host itself when it is an IP).
-    pub resolved_ips: Vec<std::net::IpAddr>,
+    pub resolved_ips: std::sync::Arc<[std::net::IpAddr]>,
     /// ISO-3166 alpha-2 country of the inbound IP from mmdb; None = unknown/not found.
     pub country: Option<String>,
     /// ip/cidr whitelist membership of the resolved IP (IPv4-only).

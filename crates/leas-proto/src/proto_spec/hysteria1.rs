@@ -114,20 +114,21 @@ impl Hysteria1Config {
         let mut endpoint = EndpointEssentials::new(parsed_host.to_str().into_owned(), parsed_port);
         endpoint.host_type = host_kind_for(&parsed_host);
 
-        let query = utils::parse_query(raw.query);
-        utils::reject_foreign_encryption(&query)?;
+        let query = utils::parse_query_ref(raw.query);
+        utils::reject_foreign_encryption_ref(&query)?;
 
         // protocol: "protocol" or "type" (udp, wechat-video, faketcp)
-        let protocol = utils::query_get_multi(&query, &["protocol", "type"]).map(TinyText::from);
+        let protocol =
+            utils::query_get_multi_ref(&query, &["protocol", "type"]).map(TinyText::from);
 
         // obfs: obfuscation type (e.g., xplus, salamander)
-        let obfs = utils::query_get(&query, "obfs").map(TinyText::from);
+        let obfs = utils::query_get_ref(&query, "obfs").map(TinyText::from);
 
         // up_mbps / down_mbps: parse u32, default 100, don't store if default
-        let up_mbps = utils::query_get_multi(&query, &["up_mbps", "upmbps"])
+        let up_mbps = utils::query_get_multi_ref(&query, &["up_mbps", "upmbps"])
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&v| v != 100);
-        let down_mbps = utils::query_get_multi(&query, &["down_mbps", "downmbps"])
+        let down_mbps = utils::query_get_multi_ref(&query, &["down_mbps", "downmbps"])
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&v| v != 100);
 
@@ -135,10 +136,10 @@ impl Hysteria1Config {
         let security = SecurityConfig {
             tls: Some(TlsConfig::Tls(TlsOpts {
                 pin_sha256: None,
-                sni: utils::query_get(&query, "sni").map(TinyText::from),
+                sni: utils::query_get_ref(&query, "sni").map(TinyText::from),
                 alpn: None,
                 fp: None,
-                insecure: utils::query_get_multi(
+                insecure: utils::query_get_multi_ref(
                     &query,
                     &["insecure", "allow_insecure", "allowInsecure"],
                 )

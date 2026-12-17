@@ -52,6 +52,17 @@ pub fn split(host: &str) -> Option<DomainSplit> {
     })
 }
 
+/// Split only the registrable domain and subdomain (no normalized `ascii`
+/// copy). For callers that derive stored endpoint fields/identity and do not
+/// need the third string.
+#[must_use]
+pub fn split_parts(host: &str) -> Option<(String, String)> {
+    let info = psl2::analyze(host)?;
+    let domain = info.registrable_domain()?.to_string();
+    let sub_domain = info.subdomain().unwrap_or("").to_string();
+    Some((domain, sub_domain))
+}
+
 /// The upstream Public Suffix List version this build embedded. An identity
 /// input: a change re-keys stored endpoints.
 #[must_use]

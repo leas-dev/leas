@@ -167,11 +167,12 @@ pub async fn fetch(
     // under the SECOND budget, so a slow handshake cannot eat the transport
     // measurement and a slow transport cannot eat the handshake's budget.
     let target = params.target.clone();
-    let dial_params = params.clone();
+    let ctx = crate::context::LinkContext::with_auth_ack(params, target);
+    let ack_slot = ctx.ack.clone();
     let dial_started = Instant::now();
     let dialed = Box::pin(tokio::time::timeout(
         req.transport_timeout,
-        crate::chain::dial_transport(&dial_params, target),
+        crate::chain::dial_transport_ctx(&ctx),
     ))
     .await
     .map_err(|_| {
@@ -196,21 +197,15 @@ pub async fn fetch(
     // PROTOCOL stage's work. The SAME predicate the inbound dial uses, so the
     // probe cannot report a plugin row as "server unreachable" when the real
     // cause is a missing mux frame (v2ray-plugin's server mandates mux).
-    // The auth-ack slot: the tunnel's read path reports into it (spec D3).
-    // It is cloned out of the context BEFORE the attempt moves it, so the
-    // caller can read the observation after the attempt is over — including
-    // on the failure paths, where the error type would otherwise lose it.
-    let ctx = crate::context::LinkContext::with_auth_ack(params.clone(), params.target.clone());
-    let ack_slot = ctx.ack.clone();
     let attempt = async move {
-        let tunnel = if params.mux {
+        let tunnel = if ctx.params.mux {
             // The mux multiplexer rides the DIAL the transport stage made —
             // one connection for the whole attempt, so the transport span
             // measures the connection the probe actually used (spec D2).
             let mux = crate::chain::finish_chain_mux(&ctx, dialed).await?;
             // The session owns its tunnel here too, for the same keepalive
             // reason as the inbound dial.
-            crate::mux_session::open_session(mux, &params.target).await?
+            crate::mux_session::open_session(mux, &ctx.params.target).await?
         } else {
             crate::chain::finish_chain(&ctx, dialed).await?
         };
@@ -365,11 +360,12 @@ pub async fn speed_fetch(
     params.target = TargetAddr::new(req.host, req.port);
     // ── STAGE 1: TRANSPORT ──────────────────────────────────────────────
     let target = params.target.clone();
-    let dial_params = params.clone();
+    let ctx = crate::context::LinkContext::with_auth_ack(params, target);
+    let ack_slot = ctx.ack.clone();
     let dial_started = Instant::now();
     let dialed = Box::pin(tokio::time::timeout(
         req.transport_timeout,
-        crate::chain::dial_transport(&dial_params, target),
+        crate::chain::dial_transport_ctx(&ctx),
     ))
     .await
     .map_err(|_| {
@@ -382,15 +378,13 @@ pub async fn speed_fetch(
     let transport_span = dial_started.elapsed();
 
     // ── STAGE 2: PROTOCOL + DOWNLOAD ────────────────────────────────────
-    let ctx = crate::context::LinkContext::with_auth_ack(params.clone(), params.target.clone());
-    let ack_slot = ctx.ack.clone();
     // `req.timeout` bounds the TUNNEL BUILD only. The download owns its own
     // deadline (`max_duration`) and its own request-head budget, so a healthy
     // but slow link is not severed by the real probe's latency budget.
     let build = async move {
-        if params.mux {
+        if ctx.params.mux {
             let mux = crate::chain::finish_chain_mux(&ctx, dialed).await?;
-            crate::mux_session::open_session(mux, &params.target).await
+            crate::mux_session::open_session(mux, &ctx.params.target).await
         } else {
             crate::chain::finish_chain(&ctx, dialed).await
         }

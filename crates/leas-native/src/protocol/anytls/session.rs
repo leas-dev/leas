@@ -441,7 +441,7 @@ async fn write_padded<W: AsyncWrite + Unpin>(
                     rest = &rest[size..];
                 } else if rest.is_empty() {
                     let mut pad = Vec::with_capacity(HEADER_LEN + size);
-                    frame::push_frame(&mut pad, CMD_WASTE, 0, &vec![0u8; size]);
+                    frame::push_frame_zeros(&mut pad, CMD_WASTE, 0, size);
                     write_half.write_all(&pad).await?;
                 } else {
                     let mut buf = Vec::with_capacity(size);
@@ -451,7 +451,7 @@ async fn write_padded<W: AsyncWrite + Unpin>(
                     if let Some(pad_len) = size.checked_sub(rest.len() + HEADER_LEN)
                         && pad_len > 0
                     {
-                        frame::push_frame(&mut buf, CMD_WASTE, 0, &vec![0u8; pad_len]);
+                        frame::push_frame_zeros(&mut buf, CMD_WASTE, 0, pad_len);
                     }
                     write_half.write_all(&buf).await?;
                     rest = &[];
