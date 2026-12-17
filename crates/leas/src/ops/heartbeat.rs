@@ -534,10 +534,19 @@ pub(crate) fn spawn_baseline_refresh(state: &crate::AppState) {
 
 /// One switch candidate: the link an endpoint would dial.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Candidate {
-    endpoint_id: i64,
-    protocol_id: i64,
-    exit: Option<IpAddr>,
+pub(crate) struct Candidate {
+    pub(crate) endpoint_id: i64,
+    pub(crate) protocol_id: i64,
+    pub(crate) exit: Option<IpAddr>,
+}
+
+/// One candidate window request: what the actor asks the store for.
+pub(crate) struct CandidateQuery<'a> {
+    pub(crate) offset: usize,
+    pub(crate) window: usize,
+    pub(crate) policy: leas_config::SwitchPolicy,
+    pub(crate) baseline: Option<&'a ObservedExit>,
+    pub(crate) active: Option<(i64, i64)>,
 }
 
 const CURSOR_KEY: &str = "heartbeat.cursor";
@@ -697,6 +706,195 @@ async fn candidates(
     (satisfying, next)
 }
 
+// ── Actor ports ─────────────────────────────────────────────────────────
+
+/// What a requested switch came to.
+pub(crate) enum SwitchOutcome {
+    /// The session came up on the requested link.
+    Up,
+    /// The switch did not come up (failed connect, refused link, timeout).
+    Down,
+    /// The UI channel is closed: nothing more can be done this round.
+    ChannelClosed,
+}
+
+/// The actor's effects, injected so the loop can be driven end-to-end without
+/// a database, a network or the UI event loop. Production wiring is
+/// [`LivePorts`]; tests script a fake.
+pub(crate) trait ActorPorts {
+    /// One full check round through `proxy`.
+    async fn checks(
+        &self,
+        urls: &[&str],
+        timeout: Duration,
+        proxy: &crate::state::ProxyEndpoint,
+    ) -> CheckRound;
+    async fn probe(&self, endpoint_id: i64, protocol_id: i64) -> ProbeReport;
+    async fn identify(&self, exit: IpAddr, policy: leas_config::SwitchPolicy) -> Identity;
+    /// Ask for the switch and wait for the session to report that link.
+    async fn switch_and_wait(
+        &self,
+        endpoint_id: i64,
+        protocol_id: i64,
+        generation: u64,
+    ) -> SwitchOutcome;
+    async fn candidate_window(&self, query: CandidateQuery<'_>) -> (Vec<Candidate>, usize);
+    async fn load_cursor(&self) -> usize;
+    async fn store_cursor(&self, offset: usize);
+    fn session_live(&self) -> bool;
+    fn round_changed(&self, proxy: &crate::state::ProxyEndpoint, gen0: u64) -> bool;
+    /// The idle wait while Heartbeat is off or disconnected.
+    async fn idle_poll(&self, secs: u64);
+    /// Wait for the next round; `true` when the session changed instead.
+    async fn next_round(&mut self, secs: u64) -> bool;
+    async fn confirm_wait(&self);
+    async fn backoff_wait(&self, delay: Duration);
+    fn live_proxy(&self) -> Option<crate::state::ProxyEndpoint>;
+    fn halted(&self) -> bool;
+    fn log(&self, level: &str, message: String);
+}
+
+/// The production wiring: every effect is the real one.
+struct LivePorts {
+    db: Arc<leas_db::Database>,
+    live: Arc<crate::state::LiveProxy>,
+    geo: Option<Arc<leas_geoip::GeoIp>>,
+    asn: Option<Arc<leas_geoip::AsnDb>>,
+    events: tokio::sync::mpsc::Sender<crate::CoreEvent>,
+    probes: ProbeQueue,
+    owned: Arc<std::sync::Mutex<std::collections::HashSet<(i64, i64)>>>,
+    active: Arc<std::sync::Mutex<Option<(i64, i64)>>>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    connected: tokio::sync::watch::Receiver<bool>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ActorPorts for LivePorts {
+    async fn checks(
+        &self,
+        urls: &[&str],
+        timeout: Duration,
+        proxy: &crate::state::ProxyEndpoint,
+    ) -> CheckRound {
+        run_check_round(urls, timeout, Some(proxy)).await
+    }
+
+    async fn probe(&self, endpoint_id: i64, protocol_id: i64) -> ProbeReport {
+        probe_link(
+            &self.probes,
+            &self.owned,
+            &self.events,
+            endpoint_id,
+            protocol_id,
+        )
+        .await
+    }
+
+    async fn identify(&self, exit: IpAddr, policy: leas_config::SwitchPolicy) -> Identity {
+        identity_for(policy, exit, self.geo.as_deref(), self.asn.as_deref()).await
+    }
+
+    async fn switch_and_wait(
+        &self,
+        endpoint_id: i64,
+        protocol_id: i64,
+        generation: u64,
+    ) -> SwitchOutcome {
+        let mut connected = self.connected.clone();
+        if self
+            .events
+            .send(crate::CoreEvent::HeartbeatSwitch {
+                endpoint_id,
+                protocol_id,
+                generation,
+            })
+            .await
+            .is_err()
+        {
+            return SwitchOutcome::ChannelClosed;
+        }
+        if wait_switch_active(
+            &mut connected,
+            &self.active,
+            &self.generation,
+            generation,
+            (endpoint_id, protocol_id),
+            Duration::from_secs(20),
+        )
+        .await
+        {
+            SwitchOutcome::Up
+        } else {
+            SwitchOutcome::Down
+        }
+    }
+
+    async fn candidate_window(&self, query: CandidateQuery<'_>) -> (Vec<Candidate>, usize) {
+        candidates(
+            &self.db,
+            query.offset,
+            query.window,
+            query.policy,
+            query.baseline,
+            self.geo.as_deref(),
+            self.asn.as_deref(),
+            query.active,
+        )
+        .await
+    }
+
+    async fn load_cursor(&self) -> usize {
+        read_cursor(&self.db).await
+    }
+
+    async fn store_cursor(&self, offset: usize) {
+        write_cursor(&self.db, offset).await;
+    }
+
+    fn session_live(&self) -> bool {
+        *self.connected.borrow()
+    }
+
+    fn round_changed(&self, proxy: &crate::state::ProxyEndpoint, gen0: u64) -> bool {
+        round_changed(&self.generation, &self.live, proxy, gen0, &self.connected)
+    }
+
+    async fn idle_poll(&self, secs: u64) {
+        let mut connected = self.connected.clone();
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(secs)) => {}
+            _ = connected.changed() => {}
+        }
+    }
+
+    async fn next_round(&mut self, secs: u64) -> bool {
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(secs)) => false,
+            res = self.connected.changed() => res.is_ok(),
+        }
+    }
+
+    async fn confirm_wait(&self) {
+        tokio::time::sleep(CONFIRM_DELAY).await;
+    }
+
+    async fn backoff_wait(&self, delay: Duration) {
+        tokio::time::sleep(delay).await;
+    }
+
+    fn live_proxy(&self) -> Option<crate::state::ProxyEndpoint> {
+        self.live.get()
+    }
+
+    fn halted(&self) -> bool {
+        self.shutdown.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn log(&self, level: &str, message: String) {
+        log(&self.events, level, message);
+    }
+}
+
 // ── Actor ───────────────────────────────────────────────────────────────
 
 /// Whether the round's session changed under it (user connect/stop or a dead
@@ -781,47 +979,42 @@ pub fn spawn(state: &mut crate::AppState) {
     let Some(events) = state.core_event_tx.clone() else {
         return;
     };
-    let db = Arc::clone(&state.db);
-    let live = Arc::clone(&state.live_proxy);
-    let geo = state.geo_ip.clone();
-    let asn = state.asn_db.clone();
-    let shutdown = Arc::clone(&state.shutdown_token);
     let config = Arc::clone(&state.heartbeat.config);
-    let probes = Arc::clone(&state.heartbeat.pending_probes);
-    let baseline = Arc::clone(&state.heartbeat.baseline);
-    let active = Arc::clone(&state.heartbeat.active);
-    let generation = Arc::clone(&state.heartbeat.generation);
-    let owned = Arc::clone(&state.heartbeat.owned_probes);
-    let connected = state.heartbeat.connected.subscribe();
     *config
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = state.config.heartbeat.clamped();
-
+    let ports = LivePorts {
+        db: Arc::clone(&state.db),
+        live: Arc::clone(&state.live_proxy),
+        geo: state.geo_ip.clone(),
+        asn: state.asn_db.clone(),
+        events,
+        probes: Arc::clone(&state.heartbeat.pending_probes),
+        owned: Arc::clone(&state.heartbeat.owned_probes),
+        active: Arc::clone(&state.heartbeat.active),
+        generation: Arc::clone(&state.heartbeat.generation),
+        connected: state.heartbeat.connected.subscribe(),
+        shutdown: Arc::clone(&state.shutdown_token),
+    };
     tokio::spawn(actor_loop(
-        db, live, geo, asn, events, shutdown, config, probes, owned, baseline, active, generation,
-        connected,
+        ports,
+        config,
+        Arc::clone(&state.heartbeat.baseline),
+        Arc::clone(&state.heartbeat.active),
+        Arc::clone(&state.heartbeat.generation),
     ));
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn actor_loop(
-    db: Arc<leas_db::Database>,
-    live: Arc<crate::state::LiveProxy>,
-    geo: Option<Arc<leas_geoip::GeoIp>>,
-    asn: Option<Arc<leas_geoip::AsnDb>>,
-    events: tokio::sync::mpsc::Sender<crate::CoreEvent>,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+async fn actor_loop<P: ActorPorts>(
+    mut ports: P,
     config: Arc<std::sync::RwLock<HeartbeatConfig>>,
-    probes: ProbeQueue,
-    owned: Arc<std::sync::Mutex<std::collections::HashSet<(i64, i64)>>>,
     baseline: Arc<std::sync::Mutex<Option<ObservedExit>>>,
     active: Arc<std::sync::Mutex<Option<(i64, i64)>>>,
     generation: Arc<std::sync::atomic::AtomicU64>,
-    mut connected: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut backoff = Duration::from_secs(60);
     loop {
-        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+        if ports.halted() {
             break;
         }
         let conf = config
@@ -829,23 +1022,19 @@ async fn actor_loop(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .clamped();
-        if !conf.enabled || !*connected.borrow() {
+        if !conf.enabled || !ports.session_live() {
             // A settings save rewrites the config without touching the watch
             // channel, so poll it too (five seconds of latency on enable).
-            tokio::select! {
-                () = tokio::time::sleep(Duration::from_secs(5)) => {}
-                _ = connected.changed() => {}
-            }
+            ports.idle_poll(5).await;
             continue;
         }
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(conf.interval_secs)) => {}
-            Ok(()) = connected.changed() => continue,
-        }
-        if !*connected.borrow() {
+        if ports.next_round(conf.interval_secs).await {
             continue;
         }
-        let Some(proxy) = live.get() else {
+        if !ports.session_live() {
+            continue;
+        }
+        let Some(proxy) = ports.live_proxy() else {
             continue;
         };
         // Snapshot the USER generation at the round's start: a manual connect
@@ -853,22 +1042,21 @@ async fn actor_loop(
         let gen0 = generation.load(std::sync::atomic::Ordering::Relaxed);
         let urls = conf.usable_check_urls();
         let timeout = Duration::from_secs(conf.check_timeout_secs);
-        let first = run_check_round(&urls, timeout, Some(&proxy)).await;
-        if !first.all_failed() || round_changed(&generation, &live, &proxy, gen0, &connected) {
+        let first = ports.checks(&urls, timeout, &proxy).await;
+        if !first.all_failed() || ports.round_changed(&proxy, gen0) {
             backoff = Duration::from_secs(60);
             continue;
         }
-        tokio::time::sleep(CONFIRM_DELAY).await;
-        if round_changed(&generation, &live, &proxy, gen0, &connected) {
+        ports.confirm_wait().await;
+        if ports.round_changed(&proxy, gen0) {
             continue;
         }
-        let second = run_check_round(&urls, timeout, Some(&proxy)).await;
-        if !second.all_failed() || round_changed(&generation, &live, &proxy, gen0, &connected) {
+        let second = ports.checks(&urls, timeout, &proxy).await;
+        if !second.all_failed() || ports.round_changed(&proxy, gen0) {
             backoff = Duration::from_secs(60);
             continue;
         }
-        log(
-            &events,
+        ports.log(
             "warn",
             format!(
                 "heartbeat: {} of {} check targets failed twice",
@@ -880,14 +1068,13 @@ async fn actor_loop(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((endpoint_id, protocol_id)) = active_link {
-            let report = probe_link(&probes, &owned, &events, endpoint_id, protocol_id).await;
+            let report = ports.probe(endpoint_id, protocol_id).await;
             if report.ok {
                 // A successful Real Test is the tunnel proof (D3). The exit IP
                 // is a SEPARATE phase that can fail on provider censorship —
                 // it must not turn a healthy tunnel into a "dead" one.
                 if let Some(exit) = report.exit {
-                    let identity =
-                        identity_for(conf.policy, exit, geo.as_deref(), asn.as_deref()).await;
+                    let identity = ports.identify(exit, conf.policy).await;
                     *baseline
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ObservedExit {
@@ -896,8 +1083,7 @@ async fn actor_loop(
                         stale: false,
                     });
                 }
-                log(
-                    &events,
+                ports.log(
                     "info",
                     "heartbeat: checks are blocked but the tunnel is healthy; staying".to_string(),
                 );
@@ -917,7 +1103,7 @@ async fn actor_loop(
                 .filter(|base| base.identity == Identity::default())
                 .map(|base| base.ip);
             if let Some(ip) = needs_identity {
-                let identity = observe_identity(ip, geo.as_deref(), asn.as_deref()).await;
+                let identity = ports.identify(ip, policy).await;
                 let mut slot = baseline
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -934,16 +1120,10 @@ async fn actor_loop(
                     .as_ref()
                     .is_none_or(|base| base.identity.asn.is_none())
             {
-                let path = asn.as_ref().map_or_else(
-                    || "GeoLite2-ASN.mmdb".to_string(),
-                    |db| db.path().display().to_string(),
-                );
-                log(
-                    &events,
+                ports.log(
                     "warn",
-                    format!(
-                        "heartbeat: no ASN identity available ({path}); Same ASN cannot be satisfied"
-                    ),
+                    "heartbeat: no ASN identity available (GeoLite2-ASN.mmdb missing or the answer empty); Same ASN cannot be satisfied"
+                        .to_string(),
                 );
             }
         }
@@ -951,47 +1131,39 @@ async fn actor_loop(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let offset = read_cursor(&db).await;
+        let offset = ports.load_cursor().await;
         let active_snapshot = *active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (found, next) = candidates(
-            &db,
-            offset,
-            conf.round_k,
-            policy,
-            base.as_ref(),
-            geo.as_deref(),
-            asn.as_deref(),
-            active_snapshot,
-        )
-        .await;
+        let (found, next) = ports
+            .candidate_window(CandidateQuery {
+                offset,
+                window: conf.round_k,
+                policy,
+                baseline: base.as_ref(),
+                active: active_snapshot,
+            })
+            .await;
         let mut switched = false;
         let mut aborted = false;
         let window_len = found.len();
         for candidate in found.into_iter().take(conf.attempt_cap as usize) {
             // A user action (disconnect/reconnect) mid-round aborts the
             // decision: never fight the user's network choice.
-            if !*connected.borrow() || generation.load(std::sync::atomic::Ordering::Relaxed) != gen0
+            if !ports.session_live()
+                || generation.load(std::sync::atomic::Ordering::Relaxed) != gen0
             {
-                log(
-                    &events,
+                ports.log(
                     "info",
                     "heartbeat: round aborted (session changed)".to_string(),
                 );
                 break;
             }
-            let report = probe_link(
-                &probes,
-                &owned,
-                &events,
-                candidate.endpoint_id,
-                candidate.protocol_id,
-            )
-            .await;
+            let report = ports
+                .probe(candidate.endpoint_id, candidate.protocol_id)
+                .await;
             let Some(exit) = report.exit else {
-                log(
-                    &events,
+                ports.log(
                     "debug",
                     format!(
                         "heartbeat: candidate {}:{} rejected: {}",
@@ -1007,19 +1179,17 @@ async fn actor_loop(
             if !report.ok {
                 continue;
             }
-            let identity = identity_for(policy, exit, geo.as_deref(), asn.as_deref()).await;
+            let identity = ports.identify(exit, policy).await;
             if policy.is_restricted() {
                 let Some(base) = base.as_ref() else {
-                    log(
-                        &events,
+                    ports.log(
                         "warn",
                         "heartbeat: baseline identity is unknown; staying".to_string(),
                     );
                     break;
                 };
                 if !policy_permits(policy, &base.identity, &identity) {
-                    log(
-                        &events,
+                    ports.log(
                         "info",
                         format!(
                             "heartbeat: candidate {}:{} rejected by policy {}: {} -> {}{}",
@@ -1034,78 +1204,65 @@ async fn actor_loop(
                     continue;
                 }
             }
-            if !*connected.borrow() || generation.load(std::sync::atomic::Ordering::Relaxed) != gen0
+            if !ports.session_live()
+                || generation.load(std::sync::atomic::Ordering::Relaxed) != gen0
             {
-                log(
-                    &events,
+                ports.log(
                     "info",
                     "heartbeat: round aborted (session changed)".to_string(),
                 );
                 break;
             }
-            if events
-                .send(crate::CoreEvent::HeartbeatSwitch {
-                    endpoint_id: candidate.endpoint_id,
-                    protocol_id: candidate.protocol_id,
-                    generation: gen0,
-                })
+            match ports
+                .switch_and_wait(candidate.endpoint_id, candidate.protocol_id, gen0)
                 .await
-                .is_err()
             {
-                aborted = true;
-                break;
-            }
-            let expected = (candidate.endpoint_id, candidate.protocol_id);
-            if wait_switch_active(
-                &mut connected,
-                &active,
-                &generation,
-                gen0,
-                expected,
-                Duration::from_secs(20),
-            )
-            .await
-            {
-                // An unhealthy new link is not a success: try the next one
-                // now rather than after a whole interval.
-                let healthy = match live.get() {
-                    Some(new_proxy) => !run_check_round(&urls, timeout, Some(&new_proxy))
-                        .await
-                        .all_failed(),
-                    None => true,
-                };
-                if !healthy || generation.load(std::sync::atomic::Ordering::Relaxed) != gen0 {
-                    log(
-                        &events,
-                        "warn",
-                        "heartbeat: the new link is unhealthy or the session changed; trying the next candidate"
-                            .to_string(),
-                    );
-                    continue;
+                SwitchOutcome::ChannelClosed => {
+                    aborted = true;
+                    break;
                 }
-                *baseline
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ObservedExit {
-                    ip: exit,
-                    identity: identity.clone(),
-                    stale: false,
-                });
-                let decision = base.as_ref().map_or_else(
-                    || format!("heartbeat: switched -> {exit}"),
-                    |base| {
-                        format!(
-                            "heartbeat: switched {} -> {} ({} -> {}){}",
-                            base.ip,
-                            exit,
-                            base.identity.describe(),
-                            identity.describe(),
-                            base.origin()
-                        )
-                    },
-                );
-                log(&events, "info", decision);
-                switched = true;
-                break;
+                SwitchOutcome::Down => {}
+                SwitchOutcome::Up => {
+                    // An unhealthy new link is not a success: try the next one
+                    // now rather than after a whole interval.
+                    let healthy = match ports.live_proxy() {
+                        Some(new_proxy) => {
+                            !ports.checks(&urls, timeout, &new_proxy).await.all_failed()
+                        }
+                        None => true,
+                    };
+                    if !healthy || generation.load(std::sync::atomic::Ordering::Relaxed) != gen0 {
+                        ports.log(
+                            "warn",
+                            "heartbeat: the new link is unhealthy or the session changed; trying the next candidate"
+                                .to_string(),
+                        );
+                        continue;
+                    }
+                    *baseline
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ObservedExit {
+                        ip: exit,
+                        identity: identity.clone(),
+                        stale: false,
+                    });
+                    let decision = base.as_ref().map_or_else(
+                        || format!("heartbeat: switched -> {exit}"),
+                        |base| {
+                            format!(
+                                "heartbeat: switched {} -> {} ({} -> {}){}",
+                                base.ip,
+                                exit,
+                                base.identity.describe(),
+                                identity.describe(),
+                                base.origin()
+                            )
+                        },
+                    );
+                    ports.log("info", decision);
+                    switched = true;
+                    break;
+                }
             }
         }
         // Persist the window only after it settled: an aborted round must not
@@ -1114,24 +1271,23 @@ async fn actor_loop(
         if !aborted {
             let cap = conf.attempt_cap as usize;
             if window_len > cap {
-                write_cursor(&db, offset.saturating_add(cap)).await;
+                ports.store_cursor(offset.saturating_add(cap)).await;
             } else {
-                write_cursor(&db, next).await;
+                ports.store_cursor(next).await;
             }
         }
         if switched {
             backoff = Duration::from_secs(60);
             continue;
         }
-        log(
-            &events,
+        ports.log(
             "warn",
             format!(
                 "heartbeat: no eligible candidate; staying and retrying in {}s",
                 backoff.as_secs()
             ),
         );
-        tokio::time::sleep(backoff).await;
+        ports.backoff_wait(backoff).await;
         let cap = Duration::from_secs(conf.backoff_cap_secs);
         backoff = (backoff * 2).min(cap);
     }
@@ -1493,6 +1649,385 @@ mod candidate_tests {
         assert!(
             found.is_empty(),
             "a known violating exit is never a candidate"
+        );
+    }
+}
+
+#[cfg(test)]
+mod actor_tests {
+    // The fake is synchronous by construction: the loop's async ports are
+    // awaited by the actor, not here.
+    #![allow(clippy::significant_drop_tightening)]
+    use super::{
+        ActorPorts, Candidate, CandidateQuery, CheckRound, Identity, ObservedExit, ProbeReport,
+        SwitchOutcome, actor_loop,
+    };
+    use leas_config::{HeartbeatConfig, SwitchPolicy};
+    use std::collections::VecDeque;
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct Script {
+        /// One entry per check round: `true` = every target failed.
+        checks: VecDeque<bool>,
+        /// Reports, in call order (the active-link probe first).
+        reports: VecDeque<ProbeReport>,
+        /// Switch results, in call order.
+        switches: VecDeque<SwitchOutcome>,
+        /// Candidate windows, in call order.
+        windows: VecDeque<(Vec<Candidate>, usize)>,
+        /// Exit identities, in call order.
+        identities: VecDeque<Identity>,
+        /// `round_changed` answers (default `false`).
+        changed: VecDeque<bool>,
+        probe_calls: Vec<(i64, i64)>,
+        switch_calls: Vec<(i64, i64, u64)>,
+        saved: Vec<usize>,
+        cursor: usize,
+        logs: Vec<(String, String)>,
+        session_live: bool,
+        proxy: crate::state::ProxyEndpoint,
+    }
+
+    impl Script {
+        fn new() -> Self {
+            Self {
+                checks: VecDeque::new(),
+                reports: VecDeque::new(),
+                switches: VecDeque::new(),
+                windows: VecDeque::new(),
+                identities: VecDeque::new(),
+                changed: VecDeque::new(),
+                probe_calls: Vec::new(),
+                switch_calls: Vec::new(),
+                saved: Vec::new(),
+                cursor: 0,
+                logs: Vec::new(),
+                session_live: true,
+                proxy: crate::state::ProxyEndpoint {
+                    host: "127.0.0.1".to_string(),
+                    port: 1080,
+                },
+            }
+        }
+
+        fn finished(&self) -> bool {
+            self.checks.is_empty()
+        }
+    }
+
+    struct FakePorts {
+        script: Arc<Mutex<Script>>,
+        shutdown: Arc<AtomicBool>,
+    }
+
+    impl FakePorts {
+        fn new(script: Script) -> (Self, Arc<Mutex<Script>>, Arc<AtomicBool>) {
+            let script = Arc::new(Mutex::new(script));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            (
+                Self {
+                    script: Arc::clone(&script),
+                    shutdown: Arc::clone(&shutdown),
+                },
+                script,
+                shutdown,
+            )
+        }
+    }
+
+    fn lock(script: &Mutex<Script>) -> std::sync::MutexGuard<'_, Script> {
+        script
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn exit(n: u8) -> IpAddr {
+        IpAddr::from([203, 0, 113, n])
+    }
+
+    fn ok_report(n: u8) -> ProbeReport {
+        ProbeReport {
+            ok: true,
+            exit: Some(exit(n)),
+            error: None,
+        }
+    }
+
+    fn failed_report() -> ProbeReport {
+        ProbeReport {
+            ok: false,
+            exit: None,
+            error: Some("dial failed".to_string()),
+        }
+    }
+
+    fn candidate(endpoint_id: i64, protocol_id: i64, observed: Option<IpAddr>) -> Candidate {
+        Candidate {
+            endpoint_id,
+            protocol_id,
+            exit: observed,
+        }
+    }
+
+    fn identity(country: &str) -> Identity {
+        Identity {
+            asn: None,
+            country: Some(Arc::from(country)),
+            continent: None,
+        }
+    }
+
+    impl ActorPorts for FakePorts {
+        async fn checks(
+            &self,
+            _urls: &[&str],
+            _timeout: Duration,
+            _proxy: &crate::state::ProxyEndpoint,
+        ) -> CheckRound {
+            tokio::task::yield_now().await;
+            let failed = lock(&self.script).checks.pop_front().unwrap_or(true);
+            CheckRound {
+                targets: 1,
+                failed: usize::from(failed),
+            }
+        }
+
+        async fn probe(&self, endpoint_id: i64, protocol_id: i64) -> ProbeReport {
+            tokio::task::yield_now().await;
+            let mut script = lock(&self.script);
+            script.probe_calls.push((endpoint_id, protocol_id));
+            script.reports.pop_front().unwrap_or_else(failed_report)
+        }
+
+        async fn identify(&self, _exit: IpAddr, _policy: SwitchPolicy) -> Identity {
+            tokio::task::yield_now().await;
+            lock(&self.script)
+                .identities
+                .pop_front()
+                .unwrap_or_default()
+        }
+
+        async fn switch_and_wait(
+            &self,
+            endpoint_id: i64,
+            protocol_id: i64,
+            generation: u64,
+        ) -> SwitchOutcome {
+            tokio::task::yield_now().await;
+            let mut script = lock(&self.script);
+            script
+                .switch_calls
+                .push((endpoint_id, protocol_id, generation));
+            script.switches.pop_front().unwrap_or(SwitchOutcome::Down)
+        }
+
+        async fn candidate_window(&self, query: CandidateQuery<'_>) -> (Vec<Candidate>, usize) {
+            tokio::task::yield_now().await;
+            let mut script = lock(&self.script);
+            script.cursor = query.offset;
+            script
+                .windows
+                .pop_front()
+                .unwrap_or_else(|| (Vec::new(), 0))
+        }
+
+        async fn load_cursor(&self) -> usize {
+            tokio::task::yield_now().await;
+            lock(&self.script).cursor
+        }
+
+        async fn store_cursor(&self, offset: usize) {
+            tokio::task::yield_now().await;
+            let mut script = lock(&self.script);
+            script.cursor = offset;
+            script.saved.push(offset);
+        }
+
+        fn session_live(&self) -> bool {
+            lock(&self.script).session_live
+        }
+
+        fn round_changed(&self, _proxy: &crate::state::ProxyEndpoint, _gen0: u64) -> bool {
+            lock(&self.script).changed.pop_front().unwrap_or(false)
+        }
+
+        async fn idle_poll(&self, _secs: u64) {
+            tokio::task::yield_now().await;
+        }
+
+        async fn next_round(&mut self, _secs: u64) -> bool {
+            tokio::task::yield_now().await;
+            let script = lock(&self.script);
+            if script.finished() {
+                // End the loop: the actor checks `halted()` at its top.
+                self.shutdown.store(true, Ordering::Relaxed);
+                return true;
+            }
+            false
+        }
+
+        async fn confirm_wait(&self) {}
+
+        async fn backoff_wait(&self, _delay: Duration) {}
+
+        fn live_proxy(&self) -> Option<crate::state::ProxyEndpoint> {
+            Some(lock(&self.script).proxy.clone())
+        }
+
+        fn halted(&self) -> bool {
+            self.shutdown.load(Ordering::Relaxed)
+        }
+
+        fn log(&self, level: &str, message: String) {
+            lock(&self.script).logs.push((level.to_string(), message));
+        }
+    }
+
+    /// Run the actor to completion on a scripted round.
+    async fn run(
+        script: Script,
+        policy: SwitchPolicy,
+        baseline: Option<ObservedExit>,
+    ) -> Arc<Mutex<Script>> {
+        let (ports, state, _shutdown) = FakePorts::new(script);
+        let config = Arc::new(std::sync::RwLock::new(HeartbeatConfig {
+            enabled: true,
+            policy,
+            ..HeartbeatConfig::default()
+        }));
+        let baseline = Arc::new(Mutex::new(baseline));
+        let active = Arc::new(Mutex::new(Some((10, 11))));
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let handle = tokio::spawn(actor_loop(ports, config, baseline, active, generation));
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("the actor terminates")
+            .expect("the actor task does not panic");
+        state
+    }
+
+    #[tokio::test]
+    async fn a_still_healthy_tunnel_is_kept_and_its_exit_refreshes_the_baseline() {
+        let mut script = Script::new();
+        script.checks.extend([true, true]);
+        script.reports.push_back(ok_report(7));
+        let state = run(script, SwitchPolicy::Unrestricted, None).await;
+        let script = lock(&state);
+        assert!(
+            script.switch_calls.is_empty(),
+            "no switch on a healthy tunnel"
+        );
+        assert_eq!(script.probe_calls, vec![(10, 11)], "only the active link");
+        assert!(
+            script
+                .logs
+                .iter()
+                .any(|(_, m)| m.contains("tunnel is healthy")),
+            "{:?}",
+            script.logs
+        );
+    }
+
+    #[tokio::test]
+    async fn a_policy_violating_candidate_is_skipped_for_a_permitted_one() {
+        let mut script = Script::new();
+        script.checks.extend([true, true]);
+        script
+            .reports
+            .extend([failed_report(), ok_report(20), ok_report(30)]);
+        script.identities.extend([identity("US"), identity("RU")]);
+        script.windows.push_back((
+            vec![
+                candidate(20, 21, Some(exit(20))),
+                candidate(30, 31, Some(exit(30))),
+            ],
+            2,
+        ));
+        script.switches.push_back(SwitchOutcome::Up);
+        let baseline = ObservedExit {
+            ip: exit(1),
+            identity: identity("RU"),
+            stale: false,
+        };
+        let state = run(script, SwitchPolicy::SameCountry, Some(baseline)).await;
+        let script = lock(&state);
+        assert_eq!(
+            script.switch_calls,
+            vec![(30, 31, 0)],
+            "the violating candidate is never switched to"
+        );
+        assert!(
+            script
+                .logs
+                .iter()
+                .any(|(_, m)| m.contains("rejected by policy")),
+            "{:?}",
+            script.logs
+        );
+        assert_eq!(
+            script.saved,
+            vec![2],
+            "the settled window advances the cursor"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unhealthy_new_link_falls_through_to_the_next_candidate() {
+        let mut script = Script::new();
+        script.checks.extend([true, true]);
+        script
+            .reports
+            .extend([failed_report(), ok_report(20), ok_report(30)]);
+        script
+            .windows
+            .push_back((vec![candidate(20, 21, None), candidate(30, 31, None)], 2));
+        script
+            .switches
+            .extend([SwitchOutcome::Down, SwitchOutcome::Up]);
+        let state = run(script, SwitchPolicy::Unrestricted, None).await;
+        let script = lock(&state);
+        assert_eq!(
+            script.switch_calls,
+            vec![(20, 21, 0), (30, 31, 0)],
+            "a switch that does not come up is retried with the next candidate"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_user_session_change_aborts_the_round_before_any_probe() {
+        let mut script = Script::new();
+        script.checks.push_back(true);
+        script.changed.push_back(true);
+        let state = run(script, SwitchPolicy::Unrestricted, None).await;
+        let script = lock(&state);
+        assert!(script.probe_calls.is_empty(), "no candidate was probed");
+        assert_eq!(script.switch_calls.len(), 0, "no switch was requested");
+    }
+
+    #[tokio::test]
+    async fn a_candidate_without_an_observed_exit_is_skipped() {
+        let mut script = Script::new();
+        script.checks.extend([true, true]);
+        script.reports.push_back(failed_report());
+        script.reports.push_back(ProbeReport {
+            ok: true,
+            exit: None,
+            error: None,
+        });
+        script.windows.push_back((vec![candidate(20, 21, None)], 1));
+        let state = run(script, SwitchPolicy::Unrestricted, None).await;
+        let script = lock(&state);
+        assert_eq!(script.switch_calls.len(), 0);
+        assert!(
+            script
+                .logs
+                .iter()
+                .any(|(_, m)| m.contains("no exit IP observed")),
+            "{:?}",
+            script.logs
         );
     }
 }
