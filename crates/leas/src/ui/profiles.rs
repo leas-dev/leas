@@ -4201,6 +4201,7 @@ mod tests {
             Some(crate::ops::heartbeat::CandidateHint {
                 policy: leas_config::SwitchPolicy::SameCountry,
                 count: 12,
+                at: std::time::Instant::now(),
             });
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 1)).unwrap();
         terminal

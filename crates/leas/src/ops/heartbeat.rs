@@ -538,6 +538,7 @@ pub(crate) fn spawn_baseline_refresh(state: &crate::AppState) {
             &db,
             conf.enabled,
             conf.policy,
+            true,
             &baseline_slot,
             &active_slot,
             geo.as_deref(),
@@ -560,18 +561,25 @@ pub(crate) struct Candidate {
 
 /// The footer hint: how many eligible switch candidates the selected policy
 /// sees right now. Recomputed off the render path (the footer only formats it).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct CandidateHint {
     pub policy: leas_config::SwitchPolicy,
     pub count: usize,
+    /// When the count was last computed; the actor's periodic refresh skips a
+    /// fresh hint so the full-domain walk runs at most every `HINT_PERIODIC_TTL`.
+    pub at: std::time::Instant,
 }
+
+/// Minimum age before the actor's per-round hint refresh re-walks the Active
+/// domain; connect/settings/baseline changes refresh immediately.
+const HINT_PERIODIC_TTL: Duration = Duration::from_secs(300);
 
 impl CandidateHint {
     /// The policy-specific wording of the hint.
     #[must_use]
     pub const fn label(&self) -> &'static str {
         match self.policy {
-            leas_config::SwitchPolicy::Unrestricted => "Alive candidates",
+            leas_config::SwitchPolicy::Unrestricted => "Alive",
             leas_config::SwitchPolicy::SameAsn => "Alive in same ASN",
             leas_config::SwitchPolicy::SameCountry => "Alive in same Country",
             leas_config::SwitchPolicy::SameContinent => "Alive in same Continent",
@@ -769,10 +777,13 @@ async fn candidates(
     (satisfying, next)
 }
 
-/// Count every row the selected policy would accept as a switch candidate —
-/// the same classifier the actor's window uses, over the whole Active domain
-/// instead of one window. `None` on a store read error (the previous hint
-/// stays rather than flashing zero).
+/// The footer's question: how many `State::Alive` rows does the selected
+/// policy accept as a switch target? Restricted levels count only an
+/// observed exit whose identity satisfies the policy (an unknown exit cannot
+/// prove "same X"); `Unrestricted` counts every alive non-purged row bar the
+/// active endpoint. This is a subset of the actor's window, which also probes
+/// unknown-exit rows. `None` on a store read error (the previous hint stays
+/// rather than flashing zero).
 async fn candidate_count(
     db: &leas_db::Database,
     policy: leas_config::SwitchPolicy,
@@ -794,7 +805,7 @@ async fn candidate_count(
             active_threshold: 0,
             search: None,
             group_id: None,
-            state: leas_linkstate::StateMask::ALL,
+            state: leas_linkstate::StateMask::ALIVE,
             sort: PageSort::Test,
             ascending: true,
             offset,
@@ -809,10 +820,13 @@ async fn candidate_count(
             .await
             .ok()?;
         for row in rows {
-            if !matches!(
-                classify_row(&row, policy, baseline, geo, asn, active).await,
-                RowVerdict::Skip
-            ) {
+            let verdict = classify_row(&row, policy, baseline, geo, asn, active).await;
+            let counts = if policy.is_restricted() {
+                matches!(verdict, RowVerdict::Satisfying(_))
+            } else {
+                !matches!(verdict, RowVerdict::Skip)
+            };
+            if counts {
                 count += 1;
             }
         }
@@ -828,10 +842,12 @@ async fn candidate_count(
 /// Recompute and store the footer hint from a config snapshot. Clears it when
 /// Heartbeat is disabled; a restricted policy without a baseline has no
 /// eligible candidate (the actor refuses to pick one too).
+#[allow(clippy::too_many_arguments)]
 async fn refresh_hint(
     db: &leas_db::Database,
     enabled: bool,
     policy: leas_config::SwitchPolicy,
+    force: bool,
     baseline: &std::sync::Mutex<Option<ObservedExit>>,
     active: &std::sync::Mutex<Option<(i64, i64)>>,
     geo: Option<&leas_geoip::GeoIp>,
@@ -844,6 +860,15 @@ async fn refresh_hint(
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         return;
     }
+    if !force {
+        let fresh = hint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|hint| hint.policy == policy && hint.at.elapsed() < HINT_PERIODIC_TTL);
+        if fresh {
+            return;
+        }
+    }
     let base = baseline
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -854,15 +879,21 @@ async fn refresh_hint(
     if policy.is_restricted() && base.is_none() {
         *hint
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(CandidateHint { policy, count: 0 });
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CandidateHint {
+            policy,
+            count: 0,
+            at: std::time::Instant::now(),
+        });
         return;
     }
     if let Some(count) = candidate_count(db, policy, base.as_ref(), geo, asn, active_pair).await {
         *hint
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(CandidateHint { policy, count });
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CandidateHint {
+            policy,
+            count,
+            at: std::time::Instant::now(),
+        });
     }
 }
 
@@ -880,6 +911,7 @@ pub(crate) fn spawn_hint_refresh(state: &crate::AppState) {
             &db,
             conf.enabled,
             conf.policy,
+            true,
             &baseline,
             &active,
             geo.as_deref(),
@@ -1087,6 +1119,7 @@ impl ActorPorts for LivePorts {
             &self.db,
             true,
             policy,
+            false,
             &self.baseline,
             &self.active,
             self.geo.as_deref(),
@@ -1871,7 +1904,17 @@ mod candidate_tests {
             .await
             .unwrap();
 
-        let observed = fresh_row(1, "1.1.1.1");
+        // `State::Alive` = newest ring sample succeeded and no failure marker;
+        // an empty-ring fixture would be filtered out by the hint's ALIVE mask
+        // before the policy is considered.
+        let make_alive = |mut row: leas_db::models::EndpointRow| {
+            let (mask, len) = leas_db::endpoint_rank::append_sample(0, 0, true);
+            row.links[0].stab_mask = mask.cast_signed();
+            row.links[0].stab_len = i64::from(len);
+            row
+        };
+
+        let observed = make_alive(fresh_row(1, "1.1.1.1"));
         let pid1 = observed.links[0].protocol_id;
         let mut link = observed.links[0].clone();
         link.latency = Latency::real_with_ip(10, Some("9.9.9.9".to_string()));
@@ -1879,11 +1922,11 @@ mod candidate_tests {
         observed.links[0] = link;
         persist(&db, &observed, pid1).await;
 
-        let unknown = fresh_row(2, "2.2.2.2");
+        let unknown = make_alive(fresh_row(2, "2.2.2.2"));
         let pid2 = unknown.links[0].protocol_id;
         persist(&db, &unknown, pid2).await;
 
-        let purged = fresh_row(3, "3.3.3.3");
+        let purged = make_alive(fresh_row(3, "3.3.3.3"));
         let pid3 = purged.links[0].protocol_id;
         let mut link = purged.links[0].clone();
         link.purge_reason = Some(leas_db::models::PurgeReason::OriginUnreachable);
@@ -1893,7 +1936,11 @@ mod candidate_tests {
 
         let count =
             super::candidate_count(&db, SwitchPolicy::Unrestricted, None, None, None, None).await;
-        assert_eq!(count, Some(2), "observed + unknown; purged excluded");
+        assert_eq!(
+            count,
+            Some(2),
+            "alive observed + alive unknown; purged excluded"
+        );
 
         let count_active = super::candidate_count(
             &db,
@@ -1930,8 +1977,8 @@ mod candidate_tests {
         .await;
         assert_eq!(
             restricted,
-            Some(1),
-            "the observed exit cannot prove the country (skipped); the unknown-exit row is counted"
+            Some(0),
+            "an unknown-exit row cannot prove the same country; the observed exit has no identity"
         );
         let no_baseline =
             super::candidate_count(&db, SwitchPolicy::SameCountry, None, None, None, None).await;
