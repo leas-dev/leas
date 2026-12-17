@@ -133,6 +133,9 @@ pub struct HeartbeatRuntime {
     /// off-page even when the ticket's wait already returned. Entries are
     /// removed when the probe settles, is refused, or its wait times out.
     pub owned_probes: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(i64, i64)>>>,
+    /// The footer hint: eligible switch-candidate count for the selected
+    /// policy, refreshed off the render path.
+    pub hint: std::sync::Arc<std::sync::Mutex<Option<crate::ops::heartbeat::CandidateHint>>>,
 }
 
 impl Default for HeartbeatRuntime {
@@ -147,6 +150,7 @@ impl Default for HeartbeatRuntime {
             generation: std::sync::Arc::default(),
             pending_switch: std::sync::Arc::default(),
             owned_probes: std::sync::Arc::default(),
+            hint: std::sync::Arc::default(),
         }
     }
 }

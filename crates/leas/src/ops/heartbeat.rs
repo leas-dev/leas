@@ -466,67 +466,85 @@ pub(crate) fn spawn_baseline_refresh(state: &crate::AppState) {
     let geo = state.geo_ip.clone();
     let asn = state.asn_db.clone();
     let baseline = Arc::clone(&state.heartbeat.baseline);
+    let hint = Arc::clone(&state.heartbeat.hint);
+    let conf = state.config.heartbeat.clamped();
+    let baseline_slot = Arc::clone(&baseline);
     tokio::spawn(async move {
-        let mut fallback = None;
-        if let Some((protocol_id, endpoint_id)) = connected {
-            let ids = [leas_db::models::EndpointId::new(endpoint_id)];
-            if let Ok(rows) = db
-                .load_page_projection(&ids, leas_linkstate::LinkDomain::All)
-                .await
-                && let Some(row) = rows.into_iter().next()
-            {
-                fallback = row
-                    .links
-                    .iter()
-                    .find(|l| l.protocol_id.get() == protocol_id)
-                    .and_then(exit_ip);
+        let () = async {
+            let mut fallback = None;
+            if let Some((protocol_id, endpoint_id)) = connected {
+                let ids = [leas_db::models::EndpointId::new(endpoint_id)];
+                if let Ok(rows) = db
+                    .load_page_projection(&ids, leas_linkstate::LinkDomain::All)
+                    .await
+                    && let Some(row) = rows.into_iter().next()
+                {
+                    fallback = row
+                        .links
+                        .iter()
+                        .find(|l| l.protocol_id.get() == protocol_id)
+                        .and_then(exit_ip);
+                }
             }
-        }
-        let fetched = fetch_exit_via_proxy(&proxy, provider, timeout).await;
-        let from_store = fetched.is_none();
-        let exit = fetched.or(fallback);
-        // A refresh that outlived its session must never touch the new
-        // session's baseline: the pair decides, not just the generation (a
-        // Heartbeat switch does not bump the USER generation).
-        let still_current = || {
-            generation.load(std::sync::atomic::Ordering::Relaxed) == gen_at_spawn
-                && *active_slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    == connected.map(|(protocol, endpoint)| (endpoint, protocol))
-        };
-        let Some(ip) = exit else {
-            if still_current() {
-                *baseline
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            let fetched = fetch_exit_via_proxy(&proxy, provider, timeout).await;
+            let from_store = fetched.is_none();
+            let exit = fetched.or(fallback);
+            // A refresh that outlived its session must never touch the new
+            // session's baseline: the pair decides, not just the generation (a
+            // Heartbeat switch does not bump the USER generation).
+            let still_current = || {
+                generation.load(std::sync::atomic::Ordering::Relaxed) == gen_at_spawn
+                    && *active_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        == connected.map(|(protocol, endpoint)| (endpoint, protocol))
+            };
+            let Some(ip) = exit else {
+                if still_current() {
+                    *baseline
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                }
+                tracing::warn!(
+                    target: "tui::ops::heartbeat",
+                    "baseline unknown: no exit-IP provider answered and the link has no stored exit"
+                );
+                return;
+            };
+            // mmdb work (and the 70 MB city artifact download) is only worth it
+            // when a restricted policy will read the identity.
+            if !still_current() {
+                return;
             }
-            tracing::warn!(
-                target: "tui::ops::heartbeat",
-                "baseline unknown: no exit-IP provider answered and the link has no stored exit"
-            );
-            return;
-        };
-        // mmdb work (and the 70 MB city artifact download) is only worth it
-        // when a restricted policy will read the identity.
-        if !still_current() {
-            return;
+            let identity = if restricted {
+                observe_identity(ip, geo.as_deref(), asn.as_deref()).await
+            } else {
+                Identity::default()
+            };
+            if !still_current() {
+                return;
+            }
+            *baseline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ObservedExit {
+                ip,
+                identity,
+                stale: from_store,
+            });
         }
-        let identity = if restricted {
-            observe_identity(ip, geo.as_deref(), asn.as_deref()).await
-        } else {
-            Identity::default()
-        };
-        if !still_current() {
-            return;
-        }
-        *baseline
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ObservedExit {
-            ip,
-            identity,
-            stale: from_store,
-        });
+        .await;
+        // The baseline just changed: the footer hint compares against it.
+        refresh_hint(
+            &db,
+            conf.enabled,
+            conf.policy,
+            &baseline_slot,
+            &active_slot,
+            geo.as_deref(),
+            asn.as_deref(),
+            &hint,
+        )
+        .await;
     });
 }
 
@@ -538,6 +556,27 @@ pub(crate) struct Candidate {
     pub(crate) endpoint_id: i64,
     pub(crate) protocol_id: i64,
     pub(crate) exit: Option<IpAddr>,
+}
+
+/// The footer hint: how many eligible switch candidates the selected policy
+/// sees right now. Recomputed off the render path (the footer only formats it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CandidateHint {
+    pub policy: leas_config::SwitchPolicy,
+    pub count: usize,
+}
+
+impl CandidateHint {
+    /// The policy-specific wording of the hint.
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self.policy {
+            leas_config::SwitchPolicy::Unrestricted => "Alive candidates",
+            leas_config::SwitchPolicy::SameAsn => "Alive in same ASN",
+            leas_config::SwitchPolicy::SameCountry => "Alive in same Country",
+            leas_config::SwitchPolicy::SameContinent => "Alive in same Continent",
+        }
+    }
 }
 
 /// One candidate window request: what the actor asks the store for.
@@ -607,6 +646,51 @@ fn classify_exit(
     }
 }
 
+/// What one stored row is worth as a switch candidate. ONE classifier used by
+/// both the actor's window and the footer's count, so the hint never promises
+/// a row the switch would skip.
+enum RowVerdict {
+    Skip,
+    Satisfying(Candidate),
+    Unknown(Candidate),
+}
+
+async fn classify_row(
+    row: &leas_db::models::EndpointRow,
+    policy: leas_config::SwitchPolicy,
+    baseline: Option<&ObservedExit>,
+    geo: Option<&leas_geoip::GeoIp>,
+    asn: Option<&leas_geoip::AsnDb>,
+    active: Option<(i64, i64)>,
+) -> RowVerdict {
+    let Some((link, _)) = row.active_protocol() else {
+        return RowVerdict::Skip;
+    };
+    if link.purge_reason.is_some() {
+        return RowVerdict::Skip;
+    }
+    // The link we are already on is not a switch target.
+    if active.is_some_and(|(endpoint, _)| endpoint == row.endpoint.id.get()) {
+        return RowVerdict::Skip;
+    }
+    let candidate = Candidate {
+        endpoint_id: row.endpoint.id.get(),
+        protocol_id: link.protocol_id.get(),
+        exit: exit_ip(link),
+    };
+    match candidate.exit {
+        Some(ip) => {
+            let identity = identity_for(policy, ip, geo, asn).await;
+            match classify_exit(policy, baseline, Some(ip), &identity) {
+                ExitClass::Satisfies => RowVerdict::Satisfying(candidate),
+                ExitClass::Violates => RowVerdict::Skip,
+                ExitClass::Unknown => RowVerdict::Unknown(candidate),
+            }
+        }
+        None => RowVerdict::Unknown(candidate),
+    }
+}
+
 /// One window of candidates in ordering-law order, split as spec §4.3 says:
 /// observed exits that satisfy the policy first, then unknown-exit rows (the
 /// relay case, verified by the probe). A row whose observed exit violates the
@@ -670,31 +754,10 @@ async fn candidates(
             break;
         };
         for row in rows {
-            let Some((link, _)) = row.active_protocol() else {
-                continue;
-            };
-            if link.purge_reason.is_some() {
-                continue;
-            }
-            // The link we are already on is not a switch target.
-            if active.is_some_and(|(endpoint, _)| endpoint == row.endpoint.id.get()) {
-                continue;
-            }
-            let candidate = Candidate {
-                endpoint_id: row.endpoint.id.get(),
-                protocol_id: link.protocol_id.get(),
-                exit: exit_ip(link),
-            };
-            match candidate.exit {
-                Some(ip) => {
-                    let identity = identity_for(policy, ip, geo, asn).await;
-                    match classify_exit(policy, baseline, Some(ip), &identity) {
-                        ExitClass::Satisfies => satisfying.push(candidate),
-                        ExitClass::Violates => {}
-                        ExitClass::Unknown => unknown.push(candidate),
-                    }
-                }
-                None => unknown.push(candidate),
+            match classify_row(&row, policy, baseline, geo, asn, active).await {
+                RowVerdict::Skip => {}
+                RowVerdict::Satisfying(candidate) => satisfying.push(candidate),
+                RowVerdict::Unknown(candidate) => unknown.push(candidate),
             }
         }
         if satisfying.len() + unknown.len() >= window || next == 0 {
@@ -704,6 +767,127 @@ async fn candidates(
     }
     satisfying.extend(unknown);
     (satisfying, next)
+}
+
+/// Count every row the selected policy would accept as a switch candidate —
+/// the same classifier the actor's window uses, over the whole Active domain
+/// instead of one window. `None` on a store read error (the previous hint
+/// stays rather than flashing zero).
+async fn candidate_count(
+    db: &leas_db::Database,
+    policy: leas_config::SwitchPolicy,
+    baseline: Option<&ObservedExit>,
+    geo: Option<&leas_geoip::GeoIp>,
+    asn: Option<&leas_geoip::AsnDb>,
+    active: Option<(i64, i64)>,
+) -> Option<usize> {
+    use leas_db::profiles_query::{PageRequest, PageSort};
+    const PAGE: usize = 500;
+    if policy.is_restricted() && baseline.is_none() {
+        return Some(0);
+    }
+    let mut count = 0usize;
+    let mut offset = 0usize;
+    loop {
+        let request = PageRequest {
+            domain: leas_linkstate::LinkDomain::Active,
+            active_threshold: 0,
+            search: None,
+            group_id: None,
+            state: leas_linkstate::StateMask::ALL,
+            sort: PageSort::Test,
+            ascending: true,
+            offset,
+            limit: PAGE,
+        };
+        let page = db.profiles_page(&request).await.ok()?;
+        if page.ids.is_empty() {
+            break;
+        }
+        let rows = db
+            .load_page_projection(&page.ids, leas_linkstate::LinkDomain::Active)
+            .await
+            .ok()?;
+        for row in rows {
+            if !matches!(
+                classify_row(&row, policy, baseline, geo, asn, active).await,
+                RowVerdict::Skip
+            ) {
+                count += 1;
+            }
+        }
+        let total = usize::try_from(page.total).unwrap_or(usize::MAX);
+        offset = offset.saturating_add(page.ids.len());
+        if offset >= total {
+            break;
+        }
+    }
+    Some(count)
+}
+
+/// Recompute and store the footer hint from a config snapshot. Clears it when
+/// Heartbeat is disabled; a restricted policy without a baseline has no
+/// eligible candidate (the actor refuses to pick one too).
+async fn refresh_hint(
+    db: &leas_db::Database,
+    enabled: bool,
+    policy: leas_config::SwitchPolicy,
+    baseline: &std::sync::Mutex<Option<ObservedExit>>,
+    active: &std::sync::Mutex<Option<(i64, i64)>>,
+    geo: Option<&leas_geoip::GeoIp>,
+    asn: Option<&leas_geoip::AsnDb>,
+    hint: &std::sync::Mutex<Option<CandidateHint>>,
+) {
+    if !enabled {
+        *hint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        return;
+    }
+    let base = baseline
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let active_pair = *active
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if policy.is_restricted() && base.is_none() {
+        *hint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(CandidateHint { policy, count: 0 });
+        return;
+    }
+    if let Some(count) = candidate_count(db, policy, base.as_ref(), geo, asn, active_pair).await {
+        *hint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(CandidateHint { policy, count });
+    }
+}
+
+/// Refresh the footer hint off the render path, from the live config snapshot.
+pub(crate) fn spawn_hint_refresh(state: &crate::AppState) {
+    let db = Arc::clone(&state.db);
+    let conf = state.config.heartbeat.clamped();
+    let baseline = Arc::clone(&state.heartbeat.baseline);
+    let active = Arc::clone(&state.heartbeat.active);
+    let geo = state.geo_ip.clone();
+    let asn = state.asn_db.clone();
+    let hint = Arc::clone(&state.heartbeat.hint);
+    tokio::spawn(async move {
+        refresh_hint(
+            &db,
+            conf.enabled,
+            conf.policy,
+            &baseline,
+            &active,
+            geo.as_deref(),
+            asn.as_deref(),
+            &hint,
+        )
+        .await;
+    });
 }
 
 // ── Actor ports ─────────────────────────────────────────────────────────
@@ -752,6 +936,8 @@ pub(crate) trait ActorPorts {
     fn live_proxy(&self) -> Option<crate::state::ProxyEndpoint>;
     fn halted(&self) -> bool;
     fn log(&self, level: &str, message: String);
+    /// Refresh the footer's candidate hint for the selected policy.
+    async fn refresh_hint(&self, policy: leas_config::SwitchPolicy);
 }
 
 /// The production wiring: every effect is the real one.
@@ -767,6 +953,8 @@ struct LivePorts {
     generation: Arc<std::sync::atomic::AtomicU64>,
     connected: tokio::sync::watch::Receiver<bool>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
+    baseline: Arc<std::sync::Mutex<Option<ObservedExit>>>,
+    hint: Arc<std::sync::Mutex<Option<CandidateHint>>>,
 }
 
 impl ActorPorts for LivePorts {
@@ -893,6 +1081,20 @@ impl ActorPorts for LivePorts {
     fn log(&self, level: &str, message: String) {
         log(&self.events, level, message);
     }
+
+    async fn refresh_hint(&self, policy: leas_config::SwitchPolicy) {
+        refresh_hint(
+            &self.db,
+            true,
+            policy,
+            &self.baseline,
+            &self.active,
+            self.geo.as_deref(),
+            self.asn.as_deref(),
+            &self.hint,
+        )
+        .await;
+    }
 }
 
 // ── Actor ───────────────────────────────────────────────────────────────
@@ -995,6 +1197,8 @@ pub fn spawn(state: &mut crate::AppState) {
         generation: Arc::clone(&state.heartbeat.generation),
         connected: state.heartbeat.connected.subscribe(),
         shutdown: Arc::clone(&state.shutdown_token),
+        baseline: Arc::clone(&state.heartbeat.baseline),
+        hint: Arc::clone(&state.heartbeat.hint),
     };
     tokio::spawn(actor_loop(
         ports,
@@ -1040,6 +1244,8 @@ async fn actor_loop<P: ActorPorts>(
         // Snapshot the USER generation at the round's start: a manual connect
         // or stop anywhere in the round aborts it (spec §5).
         let gen0 = generation.load(std::sync::atomic::Ordering::Relaxed);
+        // The footer hint follows the same inputs; refresh once per round.
+        ports.refresh_hint(conf.policy).await;
         let urls = conf.usable_check_urls();
         let timeout = Duration::from_secs(conf.check_timeout_secs);
         let first = ports.checks(&urls, timeout, &proxy).await;
@@ -1261,6 +1467,9 @@ async fn actor_loop<P: ActorPorts>(
                     );
                     ports.log("info", decision);
                     switched = true;
+                    if generation.load(std::sync::atomic::Ordering::Relaxed) == gen0 {
+                        ports.refresh_hint(conf.policy).await;
+                    }
                     break;
                 }
             }
@@ -1651,6 +1860,83 @@ mod candidate_tests {
             "a known violating exit is never a candidate"
         );
     }
+
+    /// The footer count and the actor's window share one classifier: the
+    /// count must exclude the active link and purged rows just as the window
+    /// does, and a restricted policy with no baseline counts nothing.
+    #[tokio::test]
+    async fn candidate_count_follows_the_window_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = leas_db::Database::open(dir.path().join("t.db"))
+            .await
+            .unwrap();
+
+        let observed = fresh_row(1, "1.1.1.1");
+        let pid1 = observed.links[0].protocol_id;
+        let mut link = observed.links[0].clone();
+        link.latency = Latency::real_with_ip(10, Some("9.9.9.9".to_string()));
+        let mut observed = observed;
+        observed.links[0] = link;
+        persist(&db, &observed, pid1).await;
+
+        let unknown = fresh_row(2, "2.2.2.2");
+        let pid2 = unknown.links[0].protocol_id;
+        persist(&db, &unknown, pid2).await;
+
+        let purged = fresh_row(3, "3.3.3.3");
+        let pid3 = purged.links[0].protocol_id;
+        let mut link = purged.links[0].clone();
+        link.purge_reason = Some(leas_db::models::PurgeReason::OriginUnreachable);
+        let mut purged = purged;
+        purged.links[0] = link;
+        persist(&db, &purged, pid3).await;
+
+        let count =
+            super::candidate_count(&db, SwitchPolicy::Unrestricted, None, None, None, None).await;
+        assert_eq!(count, Some(2), "observed + unknown; purged excluded");
+
+        let count_active = super::candidate_count(
+            &db,
+            SwitchPolicy::Unrestricted,
+            None,
+            None,
+            None,
+            Some((1, 0)),
+        )
+        .await;
+        assert_eq!(
+            count_active,
+            Some(1),
+            "the active endpoint is not a candidate"
+        );
+
+        let baseline = super::ObservedExit {
+            ip: "8.8.8.8".parse().unwrap(),
+            identity: super::Identity {
+                asn: None,
+                country: Some(std::sync::Arc::from("RU")),
+                continent: None,
+            },
+            stale: false,
+        };
+        let restricted = super::candidate_count(
+            &db,
+            SwitchPolicy::SameCountry,
+            Some(&baseline),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            restricted,
+            Some(1),
+            "the observed exit cannot prove the country (skipped); the unknown-exit row is counted"
+        );
+        let no_baseline =
+            super::candidate_count(&db, SwitchPolicy::SameCountry, None, None, None, None).await;
+        assert_eq!(no_baseline, Some(0), "a restricted policy with no baseline");
+    }
 }
 
 #[cfg(test)]
@@ -1883,6 +2169,10 @@ mod actor_tests {
 
         fn log(&self, level: &str, message: String) {
             lock(&self.script).logs.push((level.to_string(), message));
+        }
+
+        async fn refresh_hint(&self, _policy: SwitchPolicy) {
+            tokio::task::yield_now().await;
         }
     }
 

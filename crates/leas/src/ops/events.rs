@@ -532,6 +532,7 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 crate::ops::heartbeat::spawn_baseline_refresh(state);
+                crate::ops::heartbeat::spawn_hint_refresh(state);
             }
             CoreEvent::Disconnected => {
                 // Ignore stale Disconnected if already reconnecting
@@ -559,6 +560,11 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                     *state
                         .heartbeat
                         .baseline
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    *state
+                        .heartbeat
+                        .hint
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     let switch_owned = state
@@ -594,6 +600,11 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                 *state
                     .heartbeat
                     .baseline
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *state
+                    .heartbeat
+                    .hint
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 let switch_owned = state

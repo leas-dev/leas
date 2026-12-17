@@ -463,6 +463,11 @@ fn disconnect_inner(state: &mut AppState, switch_owned: bool) {
         .baseline
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *state
+        .heartbeat
+        .hint
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     if !switch_owned {
         state
             .heartbeat

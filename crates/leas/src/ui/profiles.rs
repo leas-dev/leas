@@ -2200,7 +2200,8 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &opalin
     // every frame, so its `format!`/`to_string` pairs were per-frame churn.
     let mut address_buf = FmtBuf::<160>::default();
     let mut rows_buf = FmtBuf::<96>::default();
-    let mut spans: Vec<Span> = Vec::with_capacity(4);
+    let mut hint_buf = FmtBuf::<64>::default();
+    let mut spans: Vec<Span> = Vec::with_capacity(6);
     match footer_row(state) {
         None => spans.push(Span::styled(" Server: (none selected)", label)),
         Some(row) => {
@@ -2224,6 +2225,24 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &opalin
                 state.profiles_total()
             )),
             label,
+        ));
+    }
+    // Heartbeat candidate count for the selected policy: a cached number
+    // (refreshed off the render path), formatted into the footer's own buffer
+    // so the frame allocates nothing.
+    if state.config.heartbeat.enabled
+        && let Some(hint) = state
+            .heartbeat
+            .hint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .copied()
+    {
+        spans.push(Span::styled(" ", label));
+        spans.push(Span::styled(
+            hint_buf.put(format_args!("{}: {}", hint.label(), hint.count)),
+            value,
         ));
     }
     let line = Line::from(spans).patch_style(ThemeStyles::status_footer(theme));
@@ -4168,6 +4187,50 @@ mod tests {
         assert_eq!(grid_column_widths(100)[11], 0, "Exit drops at 100");
         assert!(grid_column_widths(100)[10] > 0, "Out stays at 100");
         assert_eq!(grid_column_widths(80)[11], 0, "Exit drops at 80");
+    }
+
+    #[tokio::test]
+    async fn footer_shows_the_heartbeat_candidate_hint_for_the_selected_policy() {
+        let mut state = crate::ops::profiles::test_support::test_state(Vec::new()).await;
+        state.config.heartbeat.enabled = true;
+        *state
+            .heartbeat
+            .hint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(crate::ops::heartbeat::CandidateHint {
+                policy: leas_config::SwitchPolicy::SameCountry,
+                count: 12,
+            });
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 1)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_footer(frame, frame.area(), &state, state.theme());
+            })
+            .unwrap();
+        let line: String = (0..100)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(
+            line.contains("Alive in same Country: 12"),
+            "policy hint missing: {line:?}"
+        );
+
+        // Disabled Heartbeat shows no hint even if a stale one remains.
+        state.config.heartbeat.enabled = false;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 1)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_footer(frame, frame.area(), &state, state.theme());
+            })
+            .unwrap();
+        let line: String = (0..100)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(
+            !line.contains("Alive in same"),
+            "disabled Heartbeat must hide the hint: {line:?}"
+        );
     }
 
     #[tokio::test]

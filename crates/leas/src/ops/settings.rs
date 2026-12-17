@@ -966,6 +966,10 @@ pub fn save_settings_form(
             .config
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = state.config.heartbeat.clamped();
+        // The policy/enable just changed: seed a baseline for a live session
+        // and recompute the footer hint.
+        crate::ops::heartbeat::spawn_baseline_refresh(state);
+        crate::ops::heartbeat::spawn_hint_refresh(state);
     }
     if let Err(e) = state.config.save() {
         state.log_trace(
