@@ -3466,6 +3466,7 @@ dependencies = [
  "h2",
  "h3",
  "h3-quinn",
+ "heapless",
  "hkdf",
  "hmac",
  "http",
