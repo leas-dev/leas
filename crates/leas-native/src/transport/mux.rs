@@ -92,6 +92,59 @@ pub const OPT_ERROR: u8 = 0x02;
 /// `SplitSize(mb, 8*1024)` for stream transfers).
 pub const CHUNK_SIZE: usize = 8 * 1024;
 
+/// Bounded recycled payload buffers shared between a tunnel's writer task and
+/// its session streams. The writer returns each frame's `Bytes` after encoding
+/// it into the carrier batch; a session takes one back for its next chunk, so
+/// steady-state mux writes stop allocating per 8 KiB chunk.
+struct FramePool {
+    spare: Mutex<Vec<BytesMut>>,
+}
+
+/// At most this many buffers stay parked; above the per-buffer cap they are
+/// dropped back to the allocator instead of pinning oversized capacity.
+const POOL_DEPTH: usize = 64;
+const POOL_MAX_CAPACITY: usize = 64 * 1024;
+
+impl FramePool {
+    const fn new() -> Self {
+        Self {
+            spare: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_mut(&self, len: usize) -> BytesMut {
+        let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut buf = spare.pop().unwrap_or_default();
+        drop(spare);
+        buf.clear();
+        if buf.capacity() < len {
+            buf.reserve(len.max(CHUNK_SIZE));
+        }
+        buf.resize(len, 0);
+        buf
+    }
+
+    fn take(&self, data: &[u8]) -> Bytes {
+        let mut buf = self.take_mut(data.len());
+        buf.copy_from_slice(data);
+        buf.freeze()
+    }
+
+    fn recycle(&self, payload: Bytes) {
+        let Ok(mut buf) = payload.try_into_mut() else {
+            return;
+        };
+        if buf.capacity() == 0 || buf.capacity() > POOL_MAX_CAPACITY {
+            return;
+        }
+        buf.clear();
+        let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
+        if spare.len() < POOL_DEPTH {
+            spare.push(buf);
+        }
+    }
+}
+
 /// Server-side `meta_len` rejection cap (`FrameMetadata.Unmarshal`), used
 /// to bound the metadata read on the client too.
 pub const MAX_META: usize = 512;
@@ -147,6 +200,15 @@ pub struct Frame {
 /// `meta_len` over [`MAX_META`] or an unparseable/unsupported New target
 /// is `InvalidData`.
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Frame>> {
+    read_frame_inner(r, None).await
+}
+
+/// Internal read path carrying the tunnel's payload pool, so data frames come
+/// from a recycled allocation instead of a fresh `vec![0; len]`.
+async fn read_frame_inner<R: AsyncRead + Unpin>(
+    r: &mut R,
+    payload_pool: Option<&FramePool>,
+) -> io::Result<Option<Frame>> {
     let mut len_buf = [0u8; 2];
     // Byte-by-byte so a clean EOF (0 bytes) is distinguishable from a
     // truncated length (1 byte then EOF).
@@ -184,9 +246,15 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Fr
         // server's frames are ≤ 8 KiB, so 64 KiB is the absolute worst
         // case; a truncated payload then fails the read_exact).
         let n = usize::from(u16::from_be_bytes(dlen));
-        let mut payload = vec![0u8; n];
-        r.read_exact(&mut payload).await?;
-        frame.payload = Bytes::from(payload);
+        frame.payload = if let Some(pool) = payload_pool {
+            let mut payload = pool.take_mut(n);
+            r.read_exact(&mut payload).await?;
+            payload.freeze()
+        } else {
+            let mut payload = vec![0u8; n];
+            r.read_exact(&mut payload).await?;
+            Bytes::from(payload)
+        };
     }
     Ok(Some(frame))
 }
@@ -563,6 +631,7 @@ pub struct MuxClient<S> {
     /// Set when the demux task exits — `open_session` fails fast after a
     /// dead tunnel instead of waiting on a writer that is gone.
     dead: Arc<AtomicBool>,
+    payload_pool: Arc<FramePool>,
     tunnel: PhantomData<fn() -> S>,
 }
 
@@ -576,14 +645,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxClient<S> {
         let (writer_done_tx, writer_done_rx) = watch::channel(());
         let sessions = Arc::new(Mutex::new(HashMap::new()));
         let dead = Arc::new(AtomicBool::new(false));
+        let payload_pool = Arc::new(FramePool::new());
 
         tokio::spawn(demux_loop(
             read_half,
             Arc::clone(&sessions),
             Arc::clone(&dead),
             writer_done_rx,
+            Arc::clone(&payload_pool),
         ));
-        tokio::spawn(writer_loop(write_half, write_rx, writer_done_tx));
+        tokio::spawn(writer_loop(
+            write_half,
+            write_rx,
+            writer_done_tx,
+            Arc::clone(&payload_pool),
+        ));
         tokio::spawn(keepalive_loop(write_tx.clone(), keepalive_rx));
 
         Self {
@@ -592,6 +668,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxClient<S> {
             write_tx,
             keepalive_tx,
             dead,
+            payload_pool,
             tunnel: PhantomData,
         }
     }
@@ -651,6 +728,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxClient<S> {
             rx,
             self.write_tx.clone(),
             Arc::clone(&self.sessions),
+            Arc::clone(&self.payload_pool),
         ))
     }
 
@@ -688,6 +766,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxClient<S> {
             rx,
             write_tx: self.write_tx.clone(),
             sessions: Arc::clone(&self.sessions),
+            payload_pool: Arc::clone(&self.payload_pool),
             global_id,
             taken: AtomicBool::new(false),
             first: AtomicBool::new(true),
@@ -712,13 +791,14 @@ async fn demux_loop<R: AsyncRead + Unpin>(
     sessions: Arc<Mutex<HashMap<u16, mpsc::Sender<SessionEvent>>>>,
     dead: Arc<AtomicBool>,
     mut writer_done: watch::Receiver<()>,
+    payload_pool: Arc<FramePool>,
 ) {
     loop {
         tokio::select! {
             // Resolves (Err) when the writer task exits and drops its
             // sender — the write side of the tunnel is gone.
             _ = writer_done.changed() => break,
-            res = read_frame(&mut read_half) => {
+            res = read_frame_inner(&mut read_half, Some(&payload_pool)) => {
                 match res {
                     Ok(Some(frame)) => {
                         if !route(frame, &sessions).await {
@@ -839,17 +919,19 @@ async fn writer_loop<W: AsyncWrite + Unpin>(
     mut write_half: W,
     mut frames: mpsc::Receiver<Frame>,
     writer_done: watch::Sender<()>,
+    payload_pool: Arc<FramePool>,
 ) {
     let mut batch = BytesMut::new();
-    'outer: while let Some(frame) = frames.recv().await {
+    'outer: while let Some(mut frame) = frames.recv().await {
         batch.clear();
         if let Err(e) = encode_frame(&mut batch, &frame) {
             tracing::debug!(error = %e, "vless mux: tunnel write failed");
             break;
         }
+        payload_pool.recycle(std::mem::take(&mut frame.payload));
         while batch.len() < WRITE_BATCH {
             match frames.try_recv() {
-                Ok(next) => {
+                Ok(mut next) => {
                     if let Err(e) = encode_frame(&mut batch, &next) {
                         // The frames encoded before it are complete and were
                         // queued first: write them, then end the tunnel.
@@ -857,6 +939,7 @@ async fn writer_loop<W: AsyncWrite + Unpin>(
                         let _ = write_half.write_all(&batch).await;
                         break 'outer;
                     }
+                    payload_pool.recycle(std::mem::take(&mut next.payload));
                 }
                 Err(_) => break,
             }
@@ -911,8 +994,11 @@ pub struct SessionStream {
     rx: mpsc::Receiver<SessionEvent>,
     write_tx: mpsc::Sender<Frame>,
     sessions: Arc<Mutex<HashMap<u16, mpsc::Sender<SessionEvent>>>>,
-    /// A `Data` payload split across reads (cancellation-safe buffering).
-    read_pending: Option<Bytes>,
+    payload_pool: Arc<FramePool>,
+    /// A `Data` payload split across reads (cancellation-safe buffering):
+    /// the original buffer plus how many bytes were already handed up, so a
+    /// fully consumed buffer can return to the pool instead of being copied.
+    read_pending: Option<(Bytes, usize)>,
     /// Terminal read state after `End`/`Error` — sticky, so every
     /// subsequent read keeps returning the same EOF/error.
     read_end: Option<ReadEnd>,
@@ -1012,12 +1098,14 @@ impl SessionStream {
         rx: mpsc::Receiver<SessionEvent>,
         write_tx: mpsc::Sender<Frame>,
         sessions: Arc<Mutex<HashMap<u16, mpsc::Sender<SessionEvent>>>>,
+        payload_pool: Arc<FramePool>,
     ) -> Self {
         Self {
             id,
             rx,
             write_tx,
             sessions,
+            payload_pool,
             read_pending: None,
             read_end: None,
             write_queue: VecDeque::new(),
@@ -1101,23 +1189,29 @@ impl AsyncRead for SessionStream {
         loop {
             // Deliver any leftover payload before pulling the channel, so a
             // read that filled the caller's buffer is never lost.
-            if let Some(payload) = self.read_pending.take() {
-                let n = std::cmp::min(payload.len(), buf.remaining());
-                buf.put_slice(&payload[..n]);
-                if n < payload.len() {
-                    self.read_pending = Some(payload.slice(n..));
+            if let Some((payload, offset)) = self.read_pending.take() {
+                let remaining = payload.len() - offset;
+                let n = std::cmp::min(remaining, buf.remaining());
+                buf.put_slice(&payload[offset..offset + n]);
+                if n < remaining {
+                    self.read_pending = Some((payload, offset + n));
+                } else {
+                    self.payload_pool.recycle(payload);
                 }
                 return Poll::Ready(Ok(()));
             }
             match self.rx.poll_recv(cx) {
                 Poll::Ready(Some(SessionEvent::Data { bytes, .. })) => {
                     if bytes.is_empty() {
+                        self.payload_pool.recycle(bytes);
                         continue; // empty frames carry nothing
                     }
                     let n = std::cmp::min(bytes.len(), buf.remaining());
                     buf.put_slice(&bytes[..n]);
                     if n < bytes.len() {
-                        self.read_pending = Some(bytes.slice(n..));
+                        self.read_pending = Some((bytes, n));
+                    } else {
+                        self.payload_pool.recycle(bytes);
                     }
                     return Poll::Ready(Ok(()));
                 }
@@ -1172,10 +1266,8 @@ impl AsyncWrite for SessionStream {
                     return Poll::Ready(Ok(accepted));
                 }
                 let n = std::cmp::min(CHUNK_SIZE, buf.len() - accepted);
-                self.write_queue
-                    .push_back(WriteItem::Data(Bytes::copy_from_slice(
-                        &buf[accepted..accepted + n],
-                    )));
+                let chunk = self.payload_pool.take(&buf[accepted..accepted + n]);
+                self.write_queue.push_back(WriteItem::Data(chunk));
                 // loop: hand the chunk to the channel.
             }
         }
@@ -1331,6 +1423,7 @@ pub struct UdpSession {
     rx: mpsc::Receiver<SessionEvent>,
     write_tx: mpsc::Sender<Frame>,
     sessions: Arc<Mutex<HashMap<u16, mpsc::Sender<SessionEvent>>>>,
+    payload_pool: Arc<FramePool>,
     /// The tunnel's `GlobalID` (xudp, spec §4.2), written in the New frame
     /// only.
     global_id: [u8; 8],
@@ -1379,7 +1472,7 @@ impl UdpSession {
             option: OPT_DATA,
             target: Some(MuxTarget::Udp(dest)),
             global_id: is_first.then_some(self.global_id),
-            payload: Bytes::copy_from_slice(payload),
+            payload: self.payload_pool.take(payload),
         };
         self.write_tx.send(frame).await.map_err(|_| tunnel_closed())
     }
@@ -1432,6 +1525,7 @@ impl UdpSession {
                 id: self.id,
                 write_tx,
                 sessions,
+                payload_pool: Arc::clone(&self.payload_pool),
                 global_id: self.global_id,
                 first,
             },
@@ -1491,6 +1585,7 @@ pub struct UdpWriter {
     id: u16,
     write_tx: mpsc::Sender<Frame>,
     sessions: Arc<Mutex<HashMap<u16, mpsc::Sender<SessionEvent>>>>,
+    payload_pool: Arc<FramePool>,
     global_id: [u8; 8],
     first: AtomicBool,
 }
@@ -1511,7 +1606,7 @@ impl UdpWriter {
             option: OPT_DATA,
             target: Some(MuxTarget::Udp(dest)),
             global_id: is_first.then_some(self.global_id),
-            payload: Bytes::copy_from_slice(payload),
+            payload: self.payload_pool.take(payload),
         };
         self.write_tx.send(frame).await.map_err(|_| tunnel_closed())
     }
@@ -1546,6 +1641,17 @@ mod tests {
     use crate::security::fingerprint;
 
     use super::*;
+
+    #[test]
+    fn payload_pool_reuses_the_released_allocation() {
+        let pool = FramePool::new();
+        let first = pool.take(b"hello");
+        let ptr = first.as_ptr();
+        pool.recycle(first);
+        let second = pool.take(b"world");
+        assert_eq!(&second[..], b"world");
+        assert_eq!(second.as_ptr(), ptr, "recycled payload reuses its buffer");
+    }
 
     /// Feeds a byte buffer in fixed-size pieces so the codec must
     /// reassemble frames across partial reads (no single read returns a
@@ -1693,7 +1799,7 @@ mod tests {
             writes: Arc::clone(&writes),
         };
         let (done_tx, _done_rx) = watch::channel(());
-        writer_loop(&mut sink, rx, done_tx).await;
+        writer_loop(&mut sink, rx, done_tx, Arc::new(FramePool::new())).await;
         let count = writes.load(std::sync::atomic::Ordering::Relaxed);
         let mut peer = PieceReader {
             data: sink.out,
@@ -3748,7 +3854,13 @@ mod tests {
             .try_send(WriteItem::End.to_frame(1))
             .expect("capacity 1");
         let (_events, rx) = mpsc::channel(1);
-        let mut stream = SessionStream::new(7, rx, write_tx, Arc::new(Mutex::new(HashMap::new())));
+        let mut stream = SessionStream::new(
+            7,
+            rx,
+            write_tx,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(FramePool::new()),
+        );
         let mut cx = Context::from_waker(std::task::Waker::noop());
 
         // Channel full: the write parks a reservation.

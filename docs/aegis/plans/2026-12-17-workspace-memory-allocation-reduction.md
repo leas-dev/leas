@@ -611,10 +611,32 @@ Run after the last implementation task:
   category scan, retried failed outbound-country lookups instead of treating
   cached `None` as authoritative, and reused the masked KCP send scratch.
   Reviewer re-check found no remaining defects.
-- **Deferred with basis:** mux/WS/XHTTP payload pooling (ownership crosses
-  channel boundaries; needs a shared recycle protocol); Task 14 telemetry
-  snapshot reuse beyond visibility gating and endpoint_rank backfill (no
-  measured material fixture in this session). No speculative refactor was
+- **Third pass (2026-12-17):** finished deferred Task 10/14 slices:
+  - **Mux:** `FramePool` (bounded 64 buffers, ≤64 KiB) shared by demux, writer
+    and session streams; mux payload frames are read into pooled `BytesMut`,
+    recycled after encoding or after a full `SessionStream` read, and session
+    writes/UDP sends take pooled payloads. Test
+    `payload_pool_reuses_the_released_allocation` proves the same allocation
+    returns on reuse.
+  - **WS/XHTTP:** new shared `transport::WriteScratch` splits `Bytes` chunks
+    from one 16 KiB `BytesMut` allocation per stream, amortizing write
+    allocations; test `successive_small_writes_share_one_allocation` proves
+    adjacent chunks share one allocation.
+  - **Endpoint rank backfill:** keyset-paged over linked endpoints
+    (`RANK_CHUNK` = 400) with the original backfill rank law preserved
+    (`proven_override = None` on the fresh/no-`link_state` path, persisted
+    `link_state` membership only when present), querying per-page endpoints,
+    links, IP keys, claims, and proven ids instead of loading whole tables.
+    `refresh` is NOT used here because it always derives `proven` from freshly
+    computed states and writes `link_state` rows.
+  - **Telemetry snapshot:** removed the temporary open-leg `(host, up, down)`
+    list; open legs fold directly into host rows, eliminating one `SmallVec`
+    allocation and duplicate host clones per snapshot.
+  - **Heapless check:** KCP remains the only new heapless owner; the remaining
+    candidates are unbounded (query pairs, session queues, host lists) or size
+    the stream object too much (16 KiB scratch buffers), so no further heapless
+    conversions were added.
+- **Deferred with basis:** none in the plan scope; no speculative refactor was
   added.
 - **Verification:** `mbx fmt --check`, workspace clippy
   (`--exclude leas-oracles --all-targets --all-features -D warnings`), default

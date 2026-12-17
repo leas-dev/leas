@@ -7,9 +7,55 @@
 //! composition order: dial → security → transport upgrade → protocol; TLS is
 //! OUTERMOST, transport framing runs inside it).
 
+use bytes::{Bytes, BytesMut};
+
 use crate::BoxStream;
 use crate::context::LinkContext;
 use crate::error::NativeError;
+
+/// Amortized staging buffer for transports that hand owned `Bytes` to a
+/// channel: each `take` splits a chunk out of one allocation, so steady-state
+/// writes allocate once per [`WRITE_SCRATCH_CHUNK`] instead of per write.
+pub(crate) struct WriteScratch {
+    buf: BytesMut,
+}
+
+const WRITE_SCRATCH_CHUNK: usize = 16 * 1024;
+
+impl WriteScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: BytesMut::new(),
+        }
+    }
+
+    pub(crate) fn take(&mut self, data: &[u8]) -> Bytes {
+        if self.buf.capacity() < data.len() {
+            self.buf.reserve(data.len().max(WRITE_SCRATCH_CHUNK));
+        }
+        self.buf.extend_from_slice(data);
+        self.buf.split_to(data.len()).freeze()
+    }
+}
+
+#[cfg(test)]
+mod write_scratch_tests {
+    use super::WriteScratch;
+
+    #[test]
+    fn successive_small_writes_share_one_allocation() {
+        let mut scratch = WriteScratch::new();
+        let first = scratch.take(b"hello");
+        let second = scratch.take(b"world");
+        assert_eq!(&first[..], b"hello");
+        assert_eq!(&second[..], b"world");
+        assert_eq!(
+            second.as_ptr(),
+            first.as_ptr().wrapping_add(first.len()),
+            "second chunk must reuse the first allocation"
+        );
+    }
+}
 
 pub mod grpc;
 pub mod http;

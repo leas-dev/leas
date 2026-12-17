@@ -1293,6 +1293,7 @@ pub struct XhttpStream<R> {
     tx: mpsc::Sender<Bytes>,
     /// An in-flight channel send (the channel was full when kicked).
     flushing: Option<PendingSend>,
+    write_scratch: super::WriteScratch,
 }
 
 impl<R> XhttpStream<R> {
@@ -1302,6 +1303,7 @@ impl<R> XhttpStream<R> {
             reader,
             tx,
             flushing: None,
+            write_scratch: super::WriteScratch::new(),
         }
     }
 
@@ -1368,9 +1370,10 @@ impl<R: AsyncRead + Unpin + Send> AsyncWrite for XhttpStream<R> {
         // Write-through: one `Bytes` per write, delivered on every write
         // (`AsyncWriteExt::write_all` never calls `poll_flush`, so
         // flush-only delivery would strand bytes — ws.rs mirrors this
-        // choice). No staging buffer: the single copy into `Bytes` is the
-        // only per-write allocation.
-        if !self.kick(Bytes::copy_from_slice(buf)) {
+        // choice). Chunks split from one staging allocation, amortizing
+        // allocation across 16 KiB.
+        let payload = self.write_scratch.take(buf);
+        if !self.kick(payload) {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "xhttp uploader closed",

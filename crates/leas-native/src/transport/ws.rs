@@ -325,6 +325,7 @@ pub struct WsStream {
     /// (zero-copy from tungstenite) and sliced on drain — no staging
     /// `BytesMut` copy per message.
     queued: VecDeque<Bytes>,
+    write_scratch: super::WriteScratch,
 }
 
 impl WsStream {
@@ -333,6 +334,7 @@ impl WsStream {
         Self {
             inner,
             queued: VecDeque::new(),
+            write_scratch: super::WriteScratch::new(),
         }
     }
 }
@@ -396,9 +398,9 @@ impl AsyncWrite for WsStream {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(io::Error::other(e))),
             Poll::Ready(Ok(())) => {}
         }
-        // `Bytes::copy_from_slice` moves one copy straight into the frame
-        // payload — no intermediate `Vec` allocation on the forward path.
-        let msg = Message::Binary(Bytes::copy_from_slice(buf));
+        // Split the chunk from the stream's staging allocation: one copy into
+        // the frame payload and allocation amortized across 16 KiB.
+        let msg = Message::Binary(self.write_scratch.take(buf));
         if let Err(e) = Pin::new(&mut self.inner).start_send(msg) {
             return Poll::Ready(Err(io::Error::other(e)));
         }

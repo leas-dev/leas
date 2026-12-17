@@ -586,28 +586,19 @@ impl Telemetry {
             })
             .collect();
 
-        // Sum each open host once (a browser keeps many legs on one host).
-        let mut live: SmallVec<[(CompactString, u64, u64); 16]> = SmallVec::new();
+        // Sum open legs into the rows already built: a host with no closed
+        // row yet gets one row on first sight, so later legs for it accumulate
+        // there instead of in a temporary `(host, up, down)` list.
         for leg in self.open.lock().values() {
-            let (up, down) = (
-                leg.up.load(Ordering::Relaxed),
-                leg.down.load(Ordering::Relaxed),
-            );
-            if let Some(slot) = live.iter_mut().find(|(host, _, _)| *host == leg.host) {
-                slot.1 = slot.1.saturating_add(up);
-                slot.2 = slot.2.saturating_add(down);
-            } else {
-                live.push((leg.host.clone(), up, down));
-            }
-        }
-        for (host, up, down) in live {
-            match hosts.iter_mut().find(|row| row.host == host) {
+            let up = leg.up.load(Ordering::Relaxed);
+            let down = leg.down.load(Ordering::Relaxed);
+            match hosts.iter_mut().find(|row| row.host == leg.host) {
                 Some(row) => {
                     row.up = row.up.saturating_add(up);
                     row.down = row.down.saturating_add(down);
                 }
                 None => hosts.push(HostStat {
-                    host,
+                    host: leg.host.clone(),
                     up,
                     down,
                     conns: 0,

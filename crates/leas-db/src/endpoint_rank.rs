@@ -1545,23 +1545,18 @@ pub(crate) async fn prune(
     Ok(endpoint_ids.len())
 }
 
-/// The smallest packed address key per endpoint — the rank `addr` tiebreak, and
-/// the "this endpoint has a resolved address" answer in the SAME result.
-///
-/// One grouped statement, not two whole-table reads: this used to be
-/// `SELECT endpoint_id, ip_key FROM endpoint_ip ORDER BY endpoint_id, ip_key`
-/// with a first-wins loop, plus a second full scan (`resolved_endpoint_ids`)
-/// that only tested membership. `min(ip_key)` over the PK grouping is the same
-/// key (the column is a big-endian sortable blob), and a present row means
-/// resolved.
+/// Smallest packed address key per endpoint (optional endpoint id filter).
 async fn first_ip_keys(
     conn: &mut impl toasty::Executor,
-) -> crate::Result<std::collections::HashMap<i64, Vec<u8>>> {
-    let rows =
-        toasty::sql::query("SELECT endpoint_id, min(ip_key) FROM endpoint_ip GROUP BY endpoint_id")
-            .exec(conn)
-            .await?;
-    let mut out: std::collections::HashMap<i64, Vec<u8>> = std::collections::HashMap::new();
+    id_list: Option<&str>,
+) -> crate::Result<HashMap<i64, Vec<u8>>> {
+    let filter = id_list.map_or_else(String::new, |ids| format!(" WHERE endpoint_id IN ({ids})"));
+    let rows = toasty::sql::query(format!(
+        "SELECT endpoint_id, min(ip_key) FROM endpoint_ip{filter} GROUP BY endpoint_id"
+    ))
+    .exec(conn)
+    .await?;
+    let mut out: HashMap<i64, Vec<u8>> = HashMap::new();
     for row in &rows {
         let Value::Record(record) = row else { continue };
         let Some(id) = record.fields.first().and_then(as_i64) else {
@@ -1582,72 +1577,118 @@ async fn first_ip_keys(
 /// correct, because every link just lost — or never had — the columns the keys
 /// are made of.
 pub(crate) async fn backfill_all(conn: &mut impl toasty::Executor) -> crate::Result<usize> {
-    let endpoints: Vec<Endpoint> = Endpoint::all().exec(conn).await?;
-    let links: Vec<ProfileStats> = ProfileStats::all().exec(conn).await?;
-    // The weight lives on the PROTOCOL row, not the link, so a third typed load
-    // is what puts it in scope here. It is a scan of a small table (one row per
-    // distinct config, shared by every endpoint carrying it) and the deferred
-    // `config` JSON stays unloaded.
+    // Keyset-paged over endpoints that have links: only one bounded page of
+    // Endpoint/ProfileStats rows plus its rank inputs lives at a time. The
+    // computation is the original backfill law, NOT `refresh`: this path runs
+    // before `ensure_link_states` on a fresh DB, where `proven_override` must
+    // be `None` (ring-based) rather than derived from freshly written
+    // link_state rows, and it must not write link_state rows itself.
     let weights = protocol_weights(conn).await?;
-    // One grouped read serves both the address tiebreak and the DNS flag: an
-    // endpoint with a row here has a resolved address.
-    let addr_keys = first_ip_keys(conn).await?;
-    let claims = group_claims(conn, None).await?;
-    let proven = proven_endpoints(conn).await?;
-    let has_states =
-        !proven.is_empty() || scalar_i64(conn, "SELECT COUNT(*) FROM link_state").await? > 0;
-    let mut by_endpoint: HashMap<EndpointId, Vec<RankLink>> = HashMap::new();
-    for link in links {
-        let weight = weights
-            .get(&link.protocol_id)
-            .copied()
-            .unwrap_or(ZERO_WEIGHT);
-        by_endpoint
-            .entry(link.endpoint_id)
-            .or_default()
-            .push(RankLink::new(&link, weight));
-    }
+    let has_states = scalar_i64(conn, "SELECT COUNT(*) FROM link_state").await? > 0;
     let cutoff = crate::models_toasty::now_epoch()
         - ACTIVE_TTL_SECS.load(std::sync::atomic::Ordering::Relaxed);
-    let mut scope_ranks: Vec<(u8, RankRow)> = Vec::new();
-    let ranks: Vec<RankRow> = endpoints
-        .into_iter()
-        .filter_map(|endpoint| {
-            let links = by_endpoint.remove(&endpoint.id)?;
-            let addr = rank_addr(
-                &endpoint.domain,
-                addr_keys.get(&endpoint.id.get()).map(Vec::as_slice),
-            );
-            let dns_unresolved = dns_unresolved_endpoint(
-                &endpoint.domain,
-                addr_keys.contains_key(&endpoint.id.get()),
-            );
-            scope_ranks.extend(scope_rows(
-                endpoint.id,
-                &endpoint.domain,
-                &endpoint.sub_domain,
-                &addr,
-                dns_unresolved,
-                &links,
-                cutoff,
-            ));
-            compute_rank_with(
-                endpoint.id,
-                &endpoint.domain,
-                &endpoint.sub_domain,
-                addr,
-                dns_unresolved,
-                &links,
-                claims.get(&endpoint.id.get()).copied().unwrap_or(NO_SEEN),
-                has_states.then(|| proven.contains_key(&endpoint.id.get())),
-            )
-        })
-        .collect();
-    write(conn, &ranks).await?;
     toasty::sql::query("DELETE FROM endpoint_rank_scope")
         .exec(conn)
         .await?;
-    write_scopes(conn, &scope_ranks).await
+    let mut written = 0usize;
+    let mut last_id: Option<i64> = None;
+    loop {
+        let filter = last_id.map_or_else(String::new, |id| format!(" AND e.id > {id}"));
+        let rows = toasty::sql::query(format!(
+            "SELECT e.id FROM endpoints e WHERE \
+             EXISTS (SELECT 1 FROM profile_stats p WHERE p.endpoint_id = e.id){filter} \
+             ORDER BY e.id LIMIT {RANK_CHUNK}"
+        ))
+        .exec(conn)
+        .await?;
+        let ids: Vec<EndpointId> = rows
+            .iter()
+            .filter_map(|row| match row {
+                Value::Record(record) => record.fields.first().and_then(as_i64),
+                _ => None,
+            })
+            .map(EndpointId::new)
+            .collect();
+        if ids.is_empty() {
+            break;
+        }
+        let full_page = ids.len() >= RANK_CHUNK;
+        let last = ids.last().copied().map(EndpointId::get);
+        let id_list = ids
+            .iter()
+            .map(|id| id.get().to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let endpoints: Vec<Endpoint> =
+            Endpoint::filter(toasty::stmt::in_list(Endpoint::fields().id(), ids.clone()))
+                .exec(conn)
+                .await?;
+        let links: Vec<ProfileStats> = ProfileStats::filter(toasty::stmt::in_list(
+            ProfileStats::fields().endpoint_id(),
+            ids.clone(),
+        ))
+        .exec(conn)
+        .await?;
+        let addr_keys = first_ip_keys(conn, Some(&id_list)).await?;
+        let claims = group_claims(conn, Some(&id_list)).await?;
+        let proven = if has_states {
+            proven_endpoints(conn, Some(&id_list)).await?
+        } else {
+            HashMap::new()
+        };
+        let mut by_endpoint: HashMap<EndpointId, Vec<RankLink>> = HashMap::new();
+        for link in links {
+            let weight = weights
+                .get(&link.protocol_id)
+                .copied()
+                .unwrap_or(ZERO_WEIGHT);
+            by_endpoint
+                .entry(link.endpoint_id)
+                .or_default()
+                .push(RankLink::new(&link, weight));
+        }
+        let mut scope_ranks: Vec<(u8, RankRow)> = Vec::new();
+        let ranks: Vec<RankRow> = endpoints
+            .into_iter()
+            .filter_map(|endpoint| {
+                let links = by_endpoint.remove(&endpoint.id)?;
+                let addr = rank_addr(
+                    &endpoint.domain,
+                    addr_keys.get(&endpoint.id.get()).map(Vec::as_slice),
+                );
+                let dns_unresolved = dns_unresolved_endpoint(
+                    &endpoint.domain,
+                    addr_keys.contains_key(&endpoint.id.get()),
+                );
+                scope_ranks.extend(scope_rows(
+                    endpoint.id,
+                    &endpoint.domain,
+                    &endpoint.sub_domain,
+                    &addr,
+                    dns_unresolved,
+                    &links,
+                    cutoff,
+                ));
+                compute_rank_with(
+                    endpoint.id,
+                    &endpoint.domain,
+                    &endpoint.sub_domain,
+                    addr,
+                    dns_unresolved,
+                    &links,
+                    claims.get(&endpoint.id.get()).copied().unwrap_or(NO_SEEN),
+                    has_states.then(|| proven.contains_key(&endpoint.id.get())),
+                )
+            })
+            .collect();
+        written += write(conn, &ranks).await?;
+        write_scopes(conn, &scope_ranks).await?;
+        if !full_page {
+            break;
+        }
+        last_id = last;
+    }
+    Ok(written)
 }
 
 /// Every protocol's weight, keyed by protocol id — the one map that lets a
@@ -2045,12 +2086,15 @@ async fn group_claims(
     Ok(out)
 }
 
-/// Endpoints with an unpurged Alive/Degraded link, from the persisted law.
-async fn proven_endpoints(conn: &mut impl toasty::Executor) -> crate::Result<HashMap<i64, bool>> {
-    let rows = toasty::sql::query(
+async fn proven_endpoints(
+    conn: &mut impl toasty::Executor,
+    id_list: Option<&str>,
+) -> crate::Result<HashMap<i64, bool>> {
+    let filter = id_list.map_or_else(String::new, |ids| format!(" AND endpoint_id IN ({ids})"));
+    let rows = toasty::sql::query(format!(
         "SELECT DISTINCT endpoint_id FROM link_state \
-         WHERE purged = 0 AND state IN (0, 1)",
-    )
+         WHERE purged = 0 AND state IN (0, 1){filter}"
+    ))
     .exec(conn)
     .await?;
     Ok(rows
@@ -2118,7 +2162,6 @@ const fn as_i64(value: &Value) -> Option<i64> {
     }
 }
 
-/// A `x'…'` BLOB literal for the packed address key.
 fn as_blob(value: &Value) -> Option<Vec<u8>> {
     match value {
         Value::Bytes(b) => Some(b.clone()),
