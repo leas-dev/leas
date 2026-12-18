@@ -7,7 +7,7 @@ use std::time::Instant;
 use leas_net::adapters::compio::{
     BufferClass, DatagramConn, OwnedBufferPool, ShardRuntime, StreamConn, StreamListener,
 };
-use leas_net::contract::{Lease, LeaseSource};
+use leas_net::contract::Lease;
 
 fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().expect("loopback addr")
@@ -24,7 +24,8 @@ fn w1_loopback_stream_and_datagram_baseline() {
         let addr = listener.local_addr().expect("addr");
         let mut client = StreamConn::connect(addr).await.expect("connect");
         let mut server = listener.accept().await.expect("accept");
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(PAYLOAD, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<PAYLOAD, 2>::new(&[BufferClass::new(PAYLOAD, 2)])
+            .expect("pool");
         let payload = [0x5a_u8; PAYLOAD];
 
         let mut lease = pool.try_acquire(PAYLOAD).expect("lease");

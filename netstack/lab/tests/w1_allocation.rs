@@ -4,7 +4,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use leas_net::contract::{ConnCtx, ConnId, Deadline, Lease, LeaseSource, Timestamp};
+use leas_net::contract::{ConnCtx, ConnId, Deadline, Lease, Timestamp};
 use leas_net::health::{HealthCounters, HealthEvent, HealthKind, HealthSink};
 use leas_net::runtime::pool::{BufferClass, ShardBufferPool};
 use leas_net::runtime::shard::Shard;
@@ -35,10 +35,10 @@ static GLOBAL: CountingAllocator = CountingAllocator;
 
 #[test]
 fn warmed_w1_pool_timer_health_and_context_operations_allocate_zero() {
-    let mut pool =
-        ShardBufferPool::new(&[BufferClass::new(16, 2), BufferClass::new(64, 2)]).expect("pool");
-    let mut wheel = TimerWheel::new(8);
-    let mut shard = Shard::new(4);
+    let pool = ShardBufferPool::<64, 4>::new(&[BufferClass::new(16, 2), BufferClass::new(64, 2)])
+        .expect("pool");
+    let mut wheel = TimerWheel::<8>::new();
+    let mut shard = Shard::<4>::new();
     let shard_key = TimerKey::new(ConnId::new(3).expect("conn"), None, 1);
     let timer_key = TimerKey::new(
         ConnId::new(1).expect("conn"),

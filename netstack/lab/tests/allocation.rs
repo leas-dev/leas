@@ -48,7 +48,7 @@ fn warmed_lab_runner_pool_path_and_trace_allocate_zero() {
     let mut conn = ConnCtx::new(ConnId::new(1).expect("conn"), 0_u32);
     let mut counters = HealthCounters::new();
     let (mut out, mut actions, mut events) = fixture_buffers();
-    let mut pool = FixedLeasePool::new(2, 16).expect("pool");
+    let pool = FixedLeasePool::new(2, 16).expect("pool");
     let mut path = PathModel::new(PathConfig::default(), 99);
     let payload = [b'x'; 8];
 

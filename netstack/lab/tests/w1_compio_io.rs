@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use leas_net::adapters::compio::{
     BufferClass, DatagramConn, OwnedBufferPool, ShardRuntime, StreamConn, StreamListener,
 };
-use leas_net::contract::{Lease, LeaseSource};
+use leas_net::contract::Lease;
 
 fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().expect("loopback addr")
@@ -32,7 +32,7 @@ fn compio_loopback_tcp_exchange_half_close_and_pool_reuse() {
         );
         client.set_nodelay(true).expect("nodelay");
 
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(64, 4)]).expect("pool");
+        let pool = OwnedBufferPool::<64, 4>::new(&[BufferClass::new(64, 4)]).expect("pool");
         let mut lease = pool.try_acquire(32).expect("lease");
         lease.with_mut(|bytes| bytes[..5].copy_from_slice(b"hello"));
         let (result, lease) = client.write_from_lease(lease, 5).await;
@@ -78,7 +78,7 @@ fn compio_loopback_udp_datagram_exchange() {
         let client = DatagramConn::bind(loopback()).await.expect("client");
         let server_addr = server.local_addr().expect("server addr");
         let client_addr = client.local_addr().expect("client addr");
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(64, 4)]).expect("pool");
+        let pool = OwnedBufferPool::<64, 4>::new(&[BufferClass::new(64, 4)]).expect("pool");
 
         let mut lease = pool.try_acquire(8).expect("lease");
         lease.with_mut(|bytes| bytes[..5].copy_from_slice(b"hello"));
@@ -115,7 +115,7 @@ fn pending_compio_read_cancellation_marks_slot_lost_and_shard_remains_usable() {
         let addr = listener.local_addr().expect("addr");
         let mut client = StreamConn::connect(addr).await.expect("connect");
         let mut server = listener.accept().await.expect("accept");
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(32, 3)]).expect("pool");
+        let pool = OwnedBufferPool::<32, 3>::new(&[BufferClass::new(32, 3)]).expect("pool");
 
         {
             let lease = pool.try_acquire(16).expect("lease");

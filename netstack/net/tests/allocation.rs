@@ -1,6 +1,7 @@
 //! Counting-allocator proof for steady-state core contract operations.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -36,7 +37,7 @@ static GLOBAL: CountingAllocator = CountingAllocator;
 
 /// Inline lease test source; no heap allocation in acquire/release.
 struct InlineSource {
-    next: u64,
+    next: Cell<u64>,
 }
 
 struct InlineLease {
@@ -68,14 +69,18 @@ impl Lease for InlineLease {
 }
 
 impl LeaseSource for InlineSource {
-    type Lease = InlineLease;
+    type Lease<'a>
+        = InlineLease
+    where
+        Self: 'a;
 
-    fn try_acquire(&mut self, min_len: usize) -> Result<Self::Lease, LeaseError> {
+    fn try_acquire(&self, min_len: usize) -> Result<Self::Lease<'_>, LeaseError> {
         if min_len == 0 || min_len > 64 {
             return Err(LeaseError::InvalidRange);
         }
-        let id = LeaseId::new(self.next).ok_or(LeaseError::Exhausted)?;
-        self.next = self.next.saturating_add(1);
+        let next = self.next.get();
+        let id = LeaseId::new(next).ok_or(LeaseError::Exhausted)?;
+        self.next.set(next.saturating_add(1));
         let range = ByteRange::new(0, 64).ok_or(LeaseError::InvalidRange)?;
         Ok(InlineLease {
             id,
@@ -118,7 +123,7 @@ impl Layer for FixtureLayer {
 
 #[test]
 fn allocation_steady_state_contract_operations_allocate_zero() {
-    let mut source = InlineSource { next: 1 };
+    let source = InlineSource { next: Cell::new(1) };
     let mut ctx = ConnCtx::new(ConnId::new(1).expect("conn"), 7_u32);
     let flow_id = FlowId::new(1).expect("flow");
     let mut flow = FlowCtx::new(ctx.conn_id(), flow_id, Timestamp::ZERO, 9_u32);

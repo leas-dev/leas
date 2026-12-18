@@ -37,7 +37,7 @@ fn key(conn: u64, flow: Option<u64>, slot: u16) -> TimerKey {
 
 #[test]
 fn deterministic_shard_timers_order_fire_cancel_reset_and_do_not_leak() {
-    let mut shard = Shard::new(2);
+    let mut shard = Shard::<2>::new();
     let first = key(1, Some(1), 0);
     let second = key(1, None, 1);
     let other = key(2, None, 0);
@@ -110,7 +110,7 @@ fn deterministic_shard_timers_order_fire_cancel_reset_and_do_not_leak() {
 #[test]
 fn real_compio_timer_short_bounded_expiry_feeds_explicit_now() {
     let runtime = ShardRuntime::new().expect("runtime");
-    let mut shard = Shard::new(4);
+    let mut shard = Shard::<4>::new();
     let start = runtime.now();
     let deadline = Deadline::after(start, 1_000_000).expect("1ms deadline");
     let timer_key = key(1, None, 0);

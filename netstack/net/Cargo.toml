@@ -8,11 +8,13 @@ publish = false
 [features]
 default = []
 std = []
-compio = ["std", "dep:compio"]
+compio = ["std", "dep:compio", "dep:heapless", "dep:socket2"]
 perf-lab = ["compio"]
 
 [dependencies]
 compio = { version = "=0.19.2", optional = true, default-features = false, features = ["net", "time", "io-uring"] }
+heapless = { version = "=0.9.4", optional = true }
+socket2 = { version = "=0.6.7", optional = true }
 
 [lints]
 workspace = true

@@ -1,5 +1,5 @@
 #![cfg(feature = "compio-tests")]
-#![allow(clippy::future_not_send)]
+#![allow(clippy::future_not_send, clippy::large_futures)]
 
 use std::net::SocketAddr;
 
@@ -8,7 +8,7 @@ use leas_net::adapters::compio::{
 };
 use leas_net::contract::{
     Action, ActionSink, ConnCtx, Deadline, Disposition, FlowCtx, Layer, LayerId, Lease, LeaseError,
-    LeaseSource, OutputSpan, StepError, StepFlags, StepInput, StepResult, Timestamp,
+    OutputSpan, StepError, StepFlags, StepInput, StepResult, Timestamp,
 };
 use leas_net::health::{HealthCounters, HealthEvent, HealthKind, HealthSink};
 
@@ -129,11 +129,8 @@ impl Layer for EchoLayer {
 
 #[test]
 fn compio_shard_drives_real_loopback_echo_with_layer_step_and_actions() {
-    let mut shard = CompioShard::new(
+    let mut shard = CompioShard::<_, 8, 2, 2, 4096, 4>::new(
         EchoLayer::new(Some(50_000_000)),
-        8,
-        2,
-        2,
         &[BufferClass::new(4096, 4)],
     )
     .expect("shard");
@@ -142,7 +139,7 @@ fn compio_shard_drives_real_loopback_echo_with_layer_step_and_actions() {
         let addr = listener.local_addr().expect("addr");
         let mut client = StreamConn::connect(addr).await.expect("connect");
         let server = listener.accept().await.expect("accept");
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(64, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<64, 2>::new(&[BufferClass::new(64, 2)]).expect("pool");
         let mut lease = pool.try_acquire(32).expect("lease");
         lease.with_mut(|bytes| bytes[..5].copy_from_slice(b"hello"));
         let (result, lease) = client.write_from_lease(lease, 5).await;
@@ -164,7 +161,7 @@ fn compio_shard_drives_real_loopback_echo_with_layer_step_and_actions() {
     assert!(report.last_step_at.unwrap() >= report.first_step_at.unwrap());
 
     let reply = shard.runtime().block_on(async {
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(64, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<64, 2>::new(&[BufferClass::new(64, 2)]).expect("pool");
         let lease = pool.try_acquire(32).expect("reply lease");
         let (result, lease) = client.read_from_lease(lease).await;
         let read = result.expect("reply read");
@@ -467,14 +464,15 @@ impl Layer for ManyEventsLayer {
 
 #[test]
 fn compio_shard_preserves_unconsumed_partial_input() {
-    let mut shard = CompioShard::new(PartialLayer::new(), 8, 2, 2, &[BufferClass::new(4096, 4)])
-        .expect("shard");
+    let mut shard =
+        CompioShard::<_, 8, 2, 2, 4096, 4>::new(PartialLayer::new(), &[BufferClass::new(4096, 4)])
+            .expect("shard");
     let (mut client, server) = shard.runtime().block_on(async {
         let listener = StreamListener::bind(loopback()).await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let mut client = StreamConn::connect(addr).await.expect("connect");
         let server = listener.accept().await.expect("accept");
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(64, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<64, 2>::new(&[BufferClass::new(64, 2)]).expect("pool");
         let mut lease = pool.try_acquire(64).expect("lease");
         lease.with_mut(|bytes| bytes[..4].copy_from_slice(b"abcd"));
         let (result, lease) = client.write_from_lease(lease, 4).await;
@@ -490,7 +488,7 @@ fn compio_shard_preserves_unconsumed_partial_input() {
     assert_eq!(report[0].bytes_written, 4);
     assert_eq!(report[0].last_disposition, Some(Disposition::EndOfStream));
     let reply = shard.runtime().block_on(async {
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(64, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<64, 2>::new(&[BufferClass::new(64, 2)]).expect("pool");
         let lease = pool.try_acquire(64).expect("lease");
         let (result, lease) = client.read_from_lease(lease).await;
         let read = result.expect("reply");
@@ -571,14 +569,15 @@ impl Layer for DeadlinePartialLayer {
 
 #[test]
 fn compio_shard_read_limits_lease_capacity_above_read_buffer() {
-    let mut shard = CompioShard::new(EchoLayer::new(None), 8, 2, 2, &[BufferClass::new(8192, 4)])
-        .expect("shard");
+    let mut shard =
+        CompioShard::<_, 8, 1, 1, 8192, 1>::new(EchoLayer::new(None), &[BufferClass::new(8192, 1)])
+            .expect("shard");
     let (mut client, server) = shard.runtime().block_on(async {
         let listener = StreamListener::bind(loopback()).await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let mut client = StreamConn::connect(addr).await.expect("connect");
         let server = listener.accept().await.expect("accept");
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(8192, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<8192, 1>::new(&[BufferClass::new(8192, 1)]).expect("pool");
         let mut lease = pool.try_acquire(5000).expect("lease");
         lease.with_mut(|bytes| bytes[..5000].fill(b'z'));
         let (result, lease) = client.write_from_lease(lease, 5000).await;
@@ -594,7 +593,7 @@ fn compio_shard_read_limits_lease_capacity_above_read_buffer() {
     assert_eq!(report[0].bytes_written, 5000);
     assert_eq!(report[0].last_disposition, Some(Disposition::EndOfStream));
     let reply = shard.runtime().block_on(async {
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(8192, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<8192, 1>::new(&[BufferClass::new(8192, 1)]).expect("pool");
         let mut received = Vec::new();
         while received.len() < 5000 {
             let lease = pool.try_acquire(8192).expect("reply lease");
@@ -614,11 +613,8 @@ fn compio_shard_read_limits_lease_capacity_above_read_buffer() {
 
 #[test]
 fn compio_shard_fires_due_timer_before_pending_input() {
-    let mut shard = CompioShard::new(
+    let mut shard = CompioShard::<_, 8, 1, 1, 4096, 2>::new(
         DeadlinePartialLayer::new(),
-        8,
-        1,
-        1,
         &[BufferClass::new(4096, 2)],
     )
     .expect("shard");
@@ -627,7 +623,7 @@ fn compio_shard_fires_due_timer_before_pending_input() {
         let addr = listener.local_addr().expect("addr");
         let mut client = StreamConn::connect(addr).await.expect("connect");
         let server = listener.accept().await.expect("accept");
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(64, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<64, 2>::new(&[BufferClass::new(64, 2)]).expect("pool");
         let mut lease = pool.try_acquire(4).expect("lease");
         lease.with_mut(|bytes| bytes[..4].copy_from_slice(b"abcd"));
         let (result, lease) = client.write_from_lease(lease, 4).await;
@@ -653,11 +649,8 @@ fn compio_shard_fires_due_timer_before_pending_input() {
 
 #[test]
 fn compio_shard_close_action_flushes_and_stops_later_actions() {
-    let mut shard = CompioShard::new(
+    let mut shard = CompioShard::<_, 8, 2, 2, 4096, 4>::new(
         ActionLayer::new(ActionBehavior::CloseWithWrite),
-        8,
-        2,
-        2,
         &[BufferClass::new(4096, 4)],
     )
     .expect("shard");
@@ -666,7 +659,7 @@ fn compio_shard_close_action_flushes_and_stops_later_actions() {
         let addr = listener.local_addr().expect("addr");
         let mut client = StreamConn::connect(addr).await.expect("connect");
         let server = listener.accept().await.expect("accept");
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(64, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<64, 2>::new(&[BufferClass::new(64, 2)]).expect("pool");
         let mut lease = pool.try_acquire(1).expect("lease");
         lease.with_mut(|bytes| bytes[0] = b'x');
         let (result, lease) = client.write_from_lease(lease, 1).await;
@@ -680,7 +673,7 @@ fn compio_shard_close_action_flushes_and_stops_later_actions() {
         .expect("close action");
     assert_eq!(report[0].last_disposition, Some(Disposition::Progress));
     let reply = shard.runtime().block_on(async {
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(64, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<64, 2>::new(&[BufferClass::new(64, 2)]).expect("pool");
         let lease = pool.try_acquire(64).expect("lease");
         let (result, lease) = client.read_from_lease(lease).await;
         let read = result.expect("first read");
@@ -698,11 +691,8 @@ fn compio_shard_close_action_flushes_and_stops_later_actions() {
 
 #[test]
 fn compio_shard_reset_action_reaches_peer() {
-    let mut shard = CompioShard::new(
+    let mut shard = CompioShard::<_, 8, 2, 2, 4096, 4>::new(
         ActionLayer::new(ActionBehavior::Reset),
-        8,
-        2,
-        2,
         &[BufferClass::new(4096, 4)],
     )
     .expect("shard");
@@ -711,7 +701,7 @@ fn compio_shard_reset_action_reaches_peer() {
         let addr = listener.local_addr().expect("addr");
         let mut client = StreamConn::connect(addr).await.expect("connect");
         let server = listener.accept().await.expect("accept");
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(64, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<64, 2>::new(&[BufferClass::new(64, 2)]).expect("pool");
         let mut lease = pool.try_acquire(1).expect("lease");
         lease.with_mut(|bytes| bytes[0] = b'x');
         let (result, lease) = client.write_from_lease(lease, 1).await;
@@ -724,7 +714,7 @@ fn compio_shard_reset_action_reaches_peer() {
         .expect("reset action");
     assert_eq!(report[0].last_disposition, Some(Disposition::Progress));
     let result = shard.runtime().block_on(async {
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(64, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<64, 2>::new(&[BufferClass::new(64, 2)]).expect("pool");
         let lease = pool.try_acquire(64).expect("lease");
         let (result, lease) = client.read_from_lease(lease).await;
         drop(lease);
@@ -739,11 +729,8 @@ fn compio_shard_reset_action_reaches_peer() {
 
 #[test]
 fn compio_shard_relative_set_deadline_action_arms_timer() {
-    let mut shard = CompioShard::new(
+    let mut shard = CompioShard::<_, 8, 2, 2, 4096, 4>::new(
         ActionLayer::new(ActionBehavior::SetDeadline),
-        8,
-        2,
-        2,
         &[BufferClass::new(4096, 4)],
     )
     .expect("shard");
@@ -752,7 +739,7 @@ fn compio_shard_relative_set_deadline_action_arms_timer() {
         let addr = listener.local_addr().expect("addr");
         let mut client = StreamConn::connect(addr).await.expect("connect");
         let server = listener.accept().await.expect("accept");
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(64, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<64, 2>::new(&[BufferClass::new(64, 2)]).expect("pool");
         let mut lease = pool.try_acquire(1).expect("lease");
         lease.with_mut(|bytes| bytes[0] = b'x');
         let (result, lease) = client.write_from_lease(lease, 1).await;
@@ -776,14 +763,11 @@ fn compio_shard_relative_set_deadline_action_arms_timer() {
 #[test]
 fn compio_shard_validates_pool_capacity_and_drains_events_with_drop_accounting() {
     assert!(matches!(
-        CompioShard::new(EchoLayer::new(None), 4, 1, 1, &[BufferClass::new(64, 1)]),
+        CompioShard::<_, 4, 1, 1, 4096, 1>::new(EchoLayer::new(None), &[BufferClass::new(64, 1)],),
         Err(ShardRunError::Lease(LeaseError::InvalidRange))
     ));
-    let mut shard = CompioShard::new(
+    let mut shard = CompioShard::<_, 4, 1, 1, 4096, 2>::new(
         ManyEventsLayer::new(),
-        4,
-        1,
-        1,
         &[BufferClass::new(4096, 2)],
     )
     .expect("shard");
@@ -818,7 +802,8 @@ fn compio_shard_validates_pool_capacity_and_drains_events_with_drop_accounting()
 fn compio_shard_round_robin_prevents_continuous_peer_starvation() {
     const PAYLOAD: [u8; 4096] = [b'x'; 4096];
     let mut shard =
-        CompioShard::new(SinkLayer::new(), 8, 4, 4, &[BufferClass::new(4096, 8)]).expect("shard");
+        CompioShard::<_, 8, 4, 4, 4096, 4>::new(SinkLayer::new(), &[BufferClass::new(4096, 4)])
+            .expect("shard");
     let (client0, client1, server0, server1) = shard.runtime().block_on(async {
         let listener = StreamListener::bind(loopback()).await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -826,7 +811,7 @@ fn compio_shard_round_robin_prevents_continuous_peer_starvation() {
         let server0 = listener.accept().await.expect("accept s0");
         let mut client1 = StreamConn::connect(addr).await.expect("connect c1");
         let server1 = listener.accept().await.expect("accept s1");
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(64, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<64, 2>::new(&[BufferClass::new(64, 2)]).expect("pool");
         let mut lease = pool.try_acquire(1).expect("lease");
         lease.with_mut(|bytes| bytes[0] = b'1');
         let (result, lease) = client1.write_from_lease(lease, 1).await;
@@ -837,7 +822,7 @@ fn compio_shard_round_robin_prevents_continuous_peer_starvation() {
     });
     let writer = shard.runtime().spawn(async move {
         let mut client = client0;
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(4096, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<4096, 2>::new(&[BufferClass::new(4096, 2)]).expect("pool");
         for _ in 0..10 {
             let mut lease = pool.try_acquire(4096).expect("write lease");
             lease.with_mut(|bytes| bytes.copy_from_slice(&PAYLOAD));
@@ -879,12 +864,9 @@ fn compio_shard_round_robin_prevents_continuous_peer_starvation() {
 
 #[test]
 fn compio_shard_multiplexes_multiple_connections_without_blocking_on_idle_peer() {
-    let mut shard = CompioShard::new(
+    let mut shard = CompioShard::<_, 8, 4, 4, 4096, 4>::new(
         EchoLayer::new(Some(20_000_000)),
-        8,
-        4,
-        4,
-        &[BufferClass::new(4096, 8)],
+        &[BufferClass::new(4096, 4)],
     )
     .expect("shard");
     let (mut clients, mut servers) = shard.runtime().block_on(async {
@@ -898,7 +880,7 @@ fn compio_shard_multiplexes_multiple_connections_without_blocking_on_idle_peer()
             clients.push(client);
             servers.push(server);
         }
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(64, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<64, 2>::new(&[BufferClass::new(64, 2)]).expect("pool");
         for (index, byte) in [(0_usize, b'A'), (1_usize, b'B')] {
             let mut lease = pool.try_acquire(1).expect("send lease");
             lease.with_mut(|bytes| bytes[0] = byte);
@@ -940,7 +922,7 @@ fn compio_shard_multiplexes_multiple_connections_without_blocking_on_idle_peer()
     assert!(reports[1].last_step_at.expect("active last") < idle_last);
 
     let replies = shard.runtime().block_on(async {
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(64, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<64, 2>::new(&[BufferClass::new(64, 2)]).expect("pool");
         let mut replies = Vec::new();
         for client in &mut clients[..2] {
             let lease = pool.try_acquire(1).expect("reply lease");
@@ -963,11 +945,8 @@ fn compio_shard_multiplexes_multiple_connections_without_blocking_on_idle_peer()
 
 #[test]
 fn compio_shard_fires_real_idle_deadline_with_explicit_step_now() {
-    let mut shard = CompioShard::new(
+    let mut shard = CompioShard::<_, 8, 1, 1, 4096, 2>::new(
         EchoLayer::new(Some(2_000_000)),
-        8,
-        1,
-        1,
         &[BufferClass::new(4096, 2)],
     )
     .expect("shard");

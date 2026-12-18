@@ -1,12 +1,12 @@
 #![cfg(feature = "compio-tests")]
 
-use leas_net::contract::{Lease, LeaseError, LeaseSource};
+use leas_net::contract::{Lease, LeaseError};
 use leas_net::runtime::pool::{BufferClass, PoolToken, ShardBufferPool};
 
 #[test]
 fn fixed_class_pool_enforces_n_and_n_plus_one_and_rejects_in_flight_reuse() {
-    let mut pool =
-        ShardBufferPool::new(&[BufferClass::new(8, 1), BufferClass::new(16, 1)]).expect("pool");
+    let pool = ShardBufferPool::<16, 2>::new(&[BufferClass::new(8, 1), BufferClass::new(16, 1)])
+        .expect("pool");
     assert_eq!(pool.slot_count(), 2);
     let small = pool.try_acquire(4).expect("small");
     let large = pool.try_acquire(9).expect("large");
@@ -38,7 +38,7 @@ fn fixed_class_pool_enforces_n_and_n_plus_one_and_rejects_in_flight_reuse() {
 
 #[test]
 fn pool_tokens_are_generation_guarded_and_cancellation_is_lost_not_reissued() {
-    let mut pool = ShardBufferPool::new(&[BufferClass::new(16, 2)]).expect("pool");
+    let pool = ShardBufferPool::<16, 2>::new(&[BufferClass::new(16, 2)]).expect("pool");
     let mut lease = pool.try_acquire(4).expect("lease");
     let token = lease.token();
     let data = lease.take_for_io().expect("take");
@@ -50,7 +50,7 @@ fn pool_tokens_are_generation_guarded_and_cancellation_is_lost_not_reissued() {
     assert_eq!(pool.lost_count(), 1);
     assert_eq!(pool.active_count(), 0);
     assert_eq!(pool.available_slots(), 1);
-    drop(data);
+    let _ = data;
 
     let mut remaining = pool.try_acquire(4).expect("remaining");
     let remaining_token = remaining.token();
@@ -65,8 +65,8 @@ fn pool_tokens_are_generation_guarded_and_cancellation_is_lost_not_reissued() {
 
 #[test]
 fn pool_tokens_are_scoped_to_their_own_pool() {
-    let mut left = ShardBufferPool::new(&[BufferClass::new(16, 1)]).expect("left");
-    let mut right = ShardBufferPool::new(&[BufferClass::new(16, 1)]).expect("right");
+    let left = ShardBufferPool::<16, 1>::new(&[BufferClass::new(16, 1)]).expect("left");
+    let right = ShardBufferPool::<16, 1>::new(&[BufferClass::new(16, 1)]).expect("right");
     let left_lease = left.try_acquire(8).expect("left lease");
     let right_lease = right.try_acquire(8).expect("right lease");
     assert!(left.is_current(left_lease.token()));
@@ -78,7 +78,7 @@ fn pool_tokens_are_scoped_to_their_own_pool() {
 #[test]
 fn separate_shard_pools_are_independent_and_token_slots_do_not_alias() {
     let left = std::thread::spawn(|| {
-        let mut pool = ShardBufferPool::new(&[BufferClass::new(16, 1)]).expect("left");
+        let pool = ShardBufferPool::<16, 1>::new(&[BufferClass::new(16, 1)]).expect("left");
         let lease = pool.try_acquire(8).expect("left lease");
         let token = lease.token();
         let current = pool.is_current(token);
@@ -90,7 +90,7 @@ fn separate_shard_pools_are_independent_and_token_slots_do_not_alias() {
         )
     });
     let right = std::thread::spawn(|| {
-        let mut pool = ShardBufferPool::new(&[BufferClass::new(16, 1)]).expect("right");
+        let pool = ShardBufferPool::<16, 1>::new(&[BufferClass::new(16, 1)]).expect("right");
         let lease = pool.try_acquire(8).expect("right lease");
         let token: PoolToken = lease.token();
         let current = pool.is_current(token);

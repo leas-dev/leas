@@ -151,9 +151,12 @@ impl Drop for FixedLease {
 }
 
 impl LeaseSource for FixedLeasePool {
-    type Lease = FixedLease;
+    type Lease<'a>
+        = FixedLease
+    where
+        Self: 'a;
 
-    fn try_acquire(&mut self, min_len: usize) -> Result<Self::Lease, LeaseError> {
+    fn try_acquire(&self, min_len: usize) -> Result<Self::Lease<'_>, LeaseError> {
         let mut inner = self.inner.borrow_mut();
         let max_capacity = inner
             .slots
@@ -202,7 +205,7 @@ mod tests {
 
     #[test]
     fn pool_enforces_capacity_and_rejects_reissue_while_active() {
-        let mut pool = FixedLeasePool::new(2, 16).expect("pool");
+        let pool = FixedLeasePool::new(2, 16).expect("pool");
         assert!(FixedLeasePool::new(0, 16).is_err());
         assert!(FixedLeasePool::new(2, 0).is_err());
         let first = pool.try_acquire(8).expect("first");
@@ -229,7 +232,7 @@ mod tests {
 
     #[test]
     fn pool_refuses_invalid_sizes_and_writes_in_place() {
-        let mut pool = FixedLeasePool::new(1, 8).expect("pool");
+        let pool = FixedLeasePool::new(1, 8).expect("pool");
         assert_eq!(pool.try_acquire(0).err(), Some(LeaseError::InvalidRange));
         assert_eq!(pool.try_acquire(9).err(), Some(LeaseError::InvalidRange));
         let mut lease = pool.try_acquire(4).expect("lease");
@@ -251,7 +254,7 @@ mod tests {
 
     #[test]
     fn pool_slot_cycles_advance_generation() {
-        let mut pool = FixedLeasePool::new(1, 4).expect("pool");
+        let pool = FixedLeasePool::new(1, 4).expect("pool");
         let first = pool.try_acquire(1).expect("first");
         let first_token = first.token();
         drop(first);

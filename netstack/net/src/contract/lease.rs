@@ -100,8 +100,10 @@ pub trait Lease: Sized {
 /// Acquisition must not block, allocate, or wait on an async channel.
 pub trait LeaseSource {
     /// Concrete lease type returned by this source.
-    type Lease: Lease;
+    type Lease<'a>: Lease
+    where
+        Self: 'a;
 
     /// Try to acquire a lease with at least `min_len` bytes of capacity.
-    fn try_acquire(&mut self, min_len: usize) -> Result<Self::Lease, LeaseError>;
+    fn try_acquire(&self, min_len: usize) -> Result<Self::Lease<'_>, LeaseError>;
 }

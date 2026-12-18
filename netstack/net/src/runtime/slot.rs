@@ -120,17 +120,17 @@ impl<S> ConnEntry<S> {
 }
 
 /// Bounded table of pooled connection contexts.
-pub struct ConnSlotTable<S> {
-    slots: Vec<ConnEntry<S>>,
+pub struct ConnSlotTable<S, const CAPACITY: usize> {
+    slots: [ConnEntry<S>; CAPACITY],
     next_id: u64,
 }
 
-impl<S> ConnSlotTable<S> {
-    /// Preallocate `capacity` connection slots.
+impl<S, const CAPACITY: usize> ConnSlotTable<S, CAPACITY> {
+    /// Preallocate the compile-time connection slots.
     #[must_use]
-    pub fn new(capacity: usize) -> Self {
+    pub fn new() -> Self {
         Self {
-            slots: (0..capacity).map(|_| ConnEntry::new()).collect(),
+            slots: core::array::from_fn(|_| ConnEntry::new()),
             next_id: 1,
         }
     }
@@ -138,7 +138,7 @@ impl<S> ConnSlotTable<S> {
     /// Configured capacity.
     #[must_use]
     pub const fn capacity(&self) -> usize {
-        self.slots.len()
+        CAPACITY
     }
 
     /// Number of handles currently retained across all slots.
@@ -260,6 +260,12 @@ impl<S> ConnSlotTable<S> {
     }
 }
 
+impl<S, const CAPACITY: usize> Default for ConnSlotTable<S, CAPACITY> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Handle to one generation of a flow slot.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct FlowSlotHandle {
@@ -343,17 +349,17 @@ impl<F> FlowEntry<F> {
 
 /// Bounded table of pooled flow contexts, typically one table per connection
 /// or one shard-wide table with caller-side per-connection capacity bounds.
-pub struct FlowSlotTable<F> {
-    slots: Vec<FlowEntry<F>>,
+pub struct FlowSlotTable<F, const CAPACITY: usize> {
+    slots: [FlowEntry<F>; CAPACITY],
     next_id: u64,
 }
 
-impl<F> FlowSlotTable<F> {
-    /// Preallocate `capacity` flow slots.
+impl<F, const CAPACITY: usize> FlowSlotTable<F, CAPACITY> {
+    /// Preallocate the compile-time flow slots.
     #[must_use]
-    pub fn new(capacity: usize) -> Self {
+    pub fn new() -> Self {
         Self {
-            slots: (0..capacity).map(|_| FlowEntry::new()).collect(),
+            slots: core::array::from_fn(|_| FlowEntry::new()),
             next_id: 1,
         }
     }
@@ -361,7 +367,7 @@ impl<F> FlowSlotTable<F> {
     /// Configured capacity.
     #[must_use]
     pub const fn capacity(&self) -> usize {
-        self.slots.len()
+        CAPACITY
     }
 
     /// Number of retained flow handles.
@@ -486,6 +492,12 @@ impl<F> FlowSlotTable<F> {
     }
 }
 
+impl<F, const CAPACITY: usize> Default for FlowSlotTable<F, CAPACITY> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ConnSlotTable, FlowSlotTable, SlotError};
@@ -493,7 +505,7 @@ mod tests {
 
     #[test]
     fn conn_slots_bound_capacity_retain_handles_and_reject_stale_tokens() {
-        let mut table = ConnSlotTable::new(2);
+        let mut table = ConnSlotTable::<u32, 2>::new();
         let first = table.alloc(10_u32).expect("first");
         let retained = table.retain(first).expect("retain");
         assert_ne!(first.handle_id(), retained.handle_id());
@@ -516,7 +528,7 @@ mod tests {
 
     #[test]
     fn duplicate_release_of_one_copy_cannot_recycle_retained_slot() {
-        let mut table = ConnSlotTable::new(1);
+        let mut table = ConnSlotTable::<u32, 1>::new();
         let handle = table.alloc(1_u32).expect("alloc");
         let retained = table.retain(handle).expect("retain");
         table.release(handle).expect("release original");
@@ -530,7 +542,7 @@ mod tests {
 
     #[test]
     fn active_or_draining_context_refuses_last_release_and_does_not_wedge_table() {
-        let mut table = ConnSlotTable::new(2);
+        let mut table = ConnSlotTable::<u32, 2>::new();
         let first = table.alloc(10_u32).expect("first");
         table
             .get_mut(first)
@@ -548,8 +560,7 @@ mod tests {
         table.release(second).expect("release second");
         table.release(reused).expect("release reused");
 
-        let flow_table = FlowSlotTable::new(2);
-        let mut flow_table = flow_table;
+        let mut flow_table = FlowSlotTable::<u32, 2>::new();
         let conn = ConnId::new(1).expect("conn");
         let flow = flow_table
             .alloc(conn, Timestamp::ZERO, 1_u32)
@@ -571,7 +582,7 @@ mod tests {
 
     #[test]
     fn flow_slots_are_bounded_and_generation_guarded() {
-        let mut table = FlowSlotTable::new(1);
+        let mut table = FlowSlotTable::<u32, 1>::new();
         let conn = ConnId::new(1).expect("conn");
         let first = table.alloc(conn, Timestamp::new(1), 5_u32).expect("first");
         let retained = table.retain(first).expect("retain");

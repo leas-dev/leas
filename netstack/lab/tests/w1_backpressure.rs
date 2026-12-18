@@ -78,7 +78,7 @@ fn credits_and_bounded_resources_report_typed_backpressure() {
     assert!(credits.try_consume(3).is_err());
     assert_eq!(credits.available(), 2);
 
-    let mut conn_slots = ConnSlotTable::new(1);
+    let mut conn_slots = ConnSlotTable::<u32, 1>::new();
     let handle = conn_slots.alloc(1_u32).expect("conn slot");
     assert_eq!(conn_slots.alloc(2).err(), Some(SlotError::Exhausted));
     conn_slots.release(handle).expect("release");
@@ -86,7 +86,7 @@ fn credits_and_bounded_resources_report_typed_backpressure() {
     assert_eq!(conn_slots.get_mut(handle).err(), Some(SlotError::Stale));
     assert_eq!(*conn_slots.get_mut(reused).expect("ctx").state(), 3);
 
-    let mut flow_slots = FlowSlotTable::new(1);
+    let mut flow_slots = FlowSlotTable::<u32, 1>::new();
     let conn_id = ConnId::new(1).expect("conn");
     let flow = flow_slots
         .alloc(conn_id, Timestamp::ZERO, 7_u32)

@@ -1,13 +1,15 @@
 #![cfg(feature = "compio-tests")]
 #![allow(clippy::future_not_send)]
 
+use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
+use std::pin::pin;
+use std::task::{Context, Poll};
 
 use leas_net::adapters::compio::{
-    AdapterError, BufferClass, OwnedBufferPool, ShardRuntime, StreamConn, StreamListener, sleep_ns,
+    AdapterError, BufferClass, OwnedBufferPool, ShardRuntime, StreamConn, StreamListener,
 };
-use leas_net::contract::LeaseSource;
 
 fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().expect("loopback addr")
@@ -34,7 +36,7 @@ fn peer_reset_fails_pending_read_and_returns_lease_once() {
         let addr = listener.local_addr().expect("addr");
         let mut client = StreamConn::connect(addr).await.expect("connect");
         let server = listener.accept().await.expect("accept");
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(32, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<32, 2>::new(&[BufferClass::new(32, 2)]).expect("pool");
         let lease = pool.try_acquire(16).expect("lease");
         server.set_zero_linger().expect("zero linger");
         server.reset().await.expect("reset");
@@ -56,22 +58,21 @@ fn shutdown_while_read_is_pending_resolves_and_returns_lease() {
     runtime.block_on(async {
         let listener = StreamListener::bind(loopback()).await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let client = StreamConn::connect(addr).await.expect("connect");
+        let mut client = StreamConn::connect(addr).await.expect("connect");
         let server = listener.accept().await.expect("accept");
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(32, 2)]).expect("pool");
+        let pool = OwnedBufferPool::<32, 2>::new(&[BufferClass::new(32, 2)]).expect("pool");
         let lease = pool.try_acquire(16).expect("lease");
-        let task = runtime.spawn(async move {
-            let mut client = client;
-            let (result, lease) = client.read_from_lease(lease).await;
-            (result, lease, client)
-        });
-        // Give the spawned read a chance to enter the pending state.
-        sleep_ns(1_000_000).await;
-        server
-            .reset()
-            .await
-            .expect("server reset while read pending");
-        let (result, lease, client) = task.join().await.expect("task join");
+        let (result, lease) = {
+            let mut read = pin!(client.read_from_lease(lease));
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(read.as_mut().poll(&mut cx), Poll::Pending));
+            server
+                .reset()
+                .await
+                .expect("server reset while read pending");
+            read.await
+        };
         assert!(
             matches!(result, Err(_) | Ok(0)),
             "pending read must finish with EOF or typed error: {result:?}"

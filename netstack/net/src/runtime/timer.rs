@@ -58,18 +58,18 @@ impl TimerSlot {
 
 /// Preallocated bounded timer wheel.
 #[derive(Clone, Debug)]
-pub struct TimerWheel {
-    slots: Vec<TimerSlot>,
+pub struct TimerWheel<const CAPACITY: usize> {
+    slots: [TimerSlot; CAPACITY],
     next_seq: u64,
     active: usize,
 }
 
-impl TimerWheel {
-    /// Preallocate `capacity` timer entries.
+impl<const CAPACITY: usize> TimerWheel<CAPACITY> {
+    /// Construct a wheel with `CAPACITY` inline timer entries.
     #[must_use]
-    pub fn new(capacity: usize) -> Self {
+    pub const fn new() -> Self {
         Self {
-            slots: vec![TimerSlot::EMPTY; capacity],
+            slots: [TimerSlot::EMPTY; CAPACITY],
             next_seq: 1,
             active: 0,
         }
@@ -78,7 +78,7 @@ impl TimerWheel {
     /// Configured capacity.
     #[must_use]
     pub const fn capacity(&self) -> usize {
-        self.slots.len()
+        CAPACITY
     }
 
     /// Number of armed timers.
@@ -186,6 +186,12 @@ impl TimerWheel {
     }
 }
 
+impl<const CAPACITY: usize> Default for TimerWheel<CAPACITY> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{TimerError, TimerKey, TimerWheel};
@@ -197,7 +203,7 @@ mod tests {
 
     #[test]
     fn wheel_orders_ties_by_sequence_and_handles_cancel_reschedule() {
-        let mut wheel = TimerWheel::new(3);
+        let mut wheel = TimerWheel::<3>::new();
         let k1 = key(1, 0);
         let k2 = key(1, 1);
         let k3 = key(2, 0);
@@ -226,7 +232,7 @@ mod tests {
 
     #[test]
     fn sequence_overflow_is_typed() {
-        let mut wheel = TimerWheel::new(1);
+        let mut wheel = TimerWheel::<1>::new();
         wheel.next_seq = u64::MAX;
         assert_eq!(
             wheel.arm(key(1, 0), Deadline::new(Timestamp::new(1))),
@@ -237,7 +243,7 @@ mod tests {
 
     #[test]
     fn remove_connection_clears_all_entries_without_leak() {
-        let mut wheel = TimerWheel::new(4);
+        let mut wheel = TimerWheel::<4>::new();
         let flow = FlowId::new(2);
         let a0 = TimerKey::new(ConnId::new(1).expect("conn"), flow, 0);
         let a1 = TimerKey::new(ConnId::new(1).expect("conn"), None, 1);

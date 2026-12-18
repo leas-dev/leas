@@ -5,7 +5,10 @@ use std::net::SocketAddr;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use compio::buf::{IntoInner, IoBuf};
 use compio::net::{TcpListener, TcpStream, UdpSocket};
+use compio::runtime::fd::PollFd;
+use socket2::Socket as Socket2;
 
 use super::AdapterError;
 use super::buffer::{
@@ -112,21 +115,7 @@ impl StreamConn {
     pub(crate) fn readiness(&self) -> Result<StreamReadiness, AdapterError> {
         let inner = self.inner_ref()?;
         let poll = inner.to_poll_fd().map_err(AdapterError::from)?;
-        let shutdown_poll = inner.to_poll_fd().map_err(AdapterError::from)?;
-        let linger_poll = inner.to_poll_fd().map_err(AdapterError::from)?;
-        Ok(StreamReadiness {
-            inner: Box::new(poll),
-            shutdown_both: Box::new(move || {
-                shutdown_poll
-                    .shutdown(std::net::Shutdown::Both)
-                    .map_err(AdapterError::from)
-            }),
-            zero_linger: Box::new(move || {
-                linger_poll
-                    .set_linger(Some(Duration::ZERO))
-                    .map_err(AdapterError::from)
-            }),
-        })
+        Ok(StreamReadiness { poll })
     }
 
     /// Read into a pooled lease; the lease is returned exactly once.
@@ -134,10 +123,10 @@ impl StreamConn {
     /// compio reads up to the lease's full capacity; callers that pass the
     /// lease result into a bounded layer buffer must preserve any excess as
     /// pending input instead of treating it as an error.
-    pub async fn read_from_lease(
+    pub async fn read_from_lease<'a, const CAP: usize, const SLOTS: usize>(
         &mut self,
-        lease: OwnedLease,
-    ) -> (Result<usize, AdapterError>, OwnedLease) {
+        lease: OwnedLease<'a, CAP, SLOTS>,
+    ) -> (Result<usize, AdapterError>, OwnedLease<'a, CAP, SLOTS>) {
         match self.inner_mut() {
             Ok(inner) => read_into_lease(inner, lease).await,
             Err(error) => (Err(error), lease),
@@ -145,11 +134,11 @@ impl StreamConn {
     }
 
     /// Write `len` bytes from a pooled lease; the lease is returned once.
-    pub async fn write_from_lease(
+    pub async fn write_from_lease<'a, const CAP: usize, const SLOTS: usize>(
         &mut self,
-        lease: OwnedLease,
+        lease: OwnedLease<'a, CAP, SLOTS>,
         len: usize,
-    ) -> (Result<usize, AdapterError>, OwnedLease) {
+    ) -> (Result<usize, AdapterError>, OwnedLease<'a, CAP, SLOTS>) {
         match self.inner_mut() {
             Ok(inner) => write_from_lease(inner, lease, len).await,
             Err(error) => (Err(error), lease),
@@ -191,57 +180,34 @@ impl StreamConn {
     }
 }
 
-/// Private readiness poller kept alive for each registered shard connection.
-trait ReadinessPoller {
-    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
-    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
-    fn poll_write(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>>;
-}
-
-impl<T> ReadinessPoller for compio::runtime::fd::PollFd<T>
-where
-    T: compio::driver::AsFd + 'static,
-    for<'a> &'a T: std::io::Write,
-{
-    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Self::poll_read_ready(self, cx)
-    }
-
-    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Self::poll_write_ready(self, cx)
-    }
-
-    fn poll_write(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Self::poll_write(self, cx, buf)
-    }
-}
-
-/// Readiness handle stored by a [`super::shard::CompioShard`].
+/// Concrete readiness handle stored by a [`super::shard::CompioShard`].
 pub(crate) struct StreamReadiness {
-    inner: Box<dyn ReadinessPoller>,
-    shutdown_both: Box<dyn Fn() -> Result<(), AdapterError>>,
-    zero_linger: Box<dyn Fn() -> Result<(), AdapterError>>,
+    poll: PollFd<Socket2>,
 }
 
 impl StreamReadiness {
     pub(crate) fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.inner.poll_read_ready(cx)
+        self.poll.poll_read_ready(cx)
     }
 
     pub(crate) fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.inner.poll_write_ready(cx)
+        self.poll.poll_write_ready(cx)
     }
 
     pub(crate) fn poll_write(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        self.inner.poll_write(cx, buf)
+        self.poll.poll_write(cx, buf)
     }
 
     pub(crate) fn shutdown_both(&self) -> Result<(), AdapterError> {
-        (self.shutdown_both)()
+        self.poll
+            .shutdown(std::net::Shutdown::Both)
+            .map_err(AdapterError::from)
     }
 
     pub(crate) fn set_zero_linger(&self) -> Result<(), AdapterError> {
-        (self.zero_linger)()
+        self.poll
+            .set_linger(Some(Duration::ZERO))
+            .map_err(AdapterError::from)
     }
 }
 
@@ -271,20 +237,23 @@ impl DatagramConn {
     }
 
     /// Send one datagram from a pooled lease; the lease is returned once.
-    pub async fn send_to_lease(
+    pub async fn send_to_lease<'a, const CAP: usize, const SLOTS: usize>(
         &self,
-        lease: OwnedLease,
+        lease: OwnedLease<'a, CAP, SLOTS>,
         len: usize,
         peer: SocketAddr,
-    ) -> (Result<usize, AdapterError>, OwnedLease) {
+    ) -> (Result<usize, AdapterError>, OwnedLease<'a, CAP, SLOTS>) {
         send_to_lease(&self.inner, lease, len, peer).await
     }
 
     /// Receive one datagram into a pooled lease; the lease is returned once.
-    pub async fn recv_from_lease(
+    pub async fn recv_from_lease<'a, const CAP: usize, const SLOTS: usize>(
         &self,
-        lease: OwnedLease,
-    ) -> (Result<(usize, SocketAddr), AdapterError>, OwnedLease) {
+        lease: OwnedLease<'a, CAP, SLOTS>,
+    ) -> (
+        Result<(usize, SocketAddr), AdapterError>,
+        OwnedLease<'a, CAP, SLOTS>,
+    ) {
         recv_from_lease(&self.inner, lease).await
     }
 
@@ -295,20 +264,26 @@ impl DatagramConn {
 }
 
 impl SendToLease for UdpSocket {
-    async fn send_buffer(
+    async fn send_buffer<const CAP: usize>(
         &self,
-        buffer: Vec<u8>,
+        buffer: [u8; CAP],
+        len: usize,
         peer: SocketAddr,
-    ) -> compio::buf::BufResult<usize, Vec<u8>> {
-        self.send_to(buffer, peer).await
+    ) -> compio::buf::BufResult<usize, [u8; CAP]> {
+        let slice = IoBuf::slice(buffer, ..len);
+        let (result, slice) = self.send_to(slice, peer).await.into_parts();
+        compio::buf::BufResult(result, slice.into_inner())
     }
 }
 
 impl RecvFromLease for UdpSocket {
-    async fn recv_buffer(
+    async fn recv_buffer<const CAP: usize>(
         &self,
-        buffer: Vec<u8>,
-    ) -> compio::buf::BufResult<(usize, SocketAddr), Vec<u8>> {
-        self.recv_from(buffer).await
+        buffer: [u8; CAP],
+        capacity: usize,
+    ) -> compio::buf::BufResult<(usize, SocketAddr), [u8; CAP]> {
+        let slice = IoBuf::slice(buffer, ..capacity);
+        let (result, slice) = self.recv_from(slice).await.into_parts();
+        compio::buf::BufResult(result, slice.into_inner())
     }
 }

@@ -23,9 +23,9 @@ Run from `netstack/`:
 | `mbx nextest run -p leas-net --no-default-features` | 14 passed, 0 failed |
 | `mbx test -p leas-net --no-default-features --doc` | 1 passed (compile-fail capability) |
 | `mbx nextest run -p leas-net-lab` | 19 passed, 0 failed (W0 regression) |
-| `mbx nextest run -p leas-net --features compio` | 25 passed, 0 failed |
+| `mbx nextest run -p leas-net --features compio` | 26 passed, 0 failed |
 | `mbx nextest run -p leas-net-lab --features compio-tests` | 47 passed, 0 failed |
-| `mbx nextest run -p leas-net --features compio allocation` | 1 passed, 0 failed |
+| `mbx nextest run -p leas-net --features compio allocation` | 2 passed, 0 failed |
 | `mbx clippy --workspace --all-targets --all-features -- -D warnings` | pass |
 | `mbx tree -p leas-net --no-default-features -e normal` | only `leas-net` (no std/runtime/pool dependency) |
 | `mbx tree -p leas-net --features compio -e normal` | only compio 0.19.2 core/runtime/net/io/driver/buf; no tokio, compio-quic, compio-tls, compio-ws, compio-compat, hyper, h2, h3, or rustls |
@@ -95,21 +95,28 @@ Run from `netstack/`:
   max-payload rejection, and one-second rate window; verified payload bytes and
   ordering on the receiving real socket. Seeds/configs are fixed in
   `lab/tests/w1_datagram_impairment.rs` (seeds 55 and 7).
-- **Zero-allocation scope (counting global allocator, setup excluded):**
+- **No crate-owned allocations:** `leas-net` has no `Vec`, `Box`, `Rc`, `Arc`,
+  `String`, `alloc` import, or heap-backed collection in its source; pools,
+  slot tables, timer wheels, shard storage, and compio buffers use inline
+  fixed arrays/const generics, and typed health uses `heapless::Vec` for the
+  returned report list. `PoolLease` borrows its pool and owns no `Rc`.
   - `leas-net` `allocation_steady_state_contract_operations_allocate_zero`:
     lease/context/span/event/action/step loop = 0 allocations.
+  - `leas-net` `allocation_runtime_pool_timer_shard_construct_and_operate_without_allocating`:
+    constructing `ShardBufferPool`, `TimerWheel`, and `Shard` plus lease
+    take/return/release, timer arm/reschedule/pop, and shard arm/fire = 0
+    crate-owned allocations.
   - `leas-net-lab` `warmed_lab_runner_pool_path_and_trace_allocate_zero`:
     warmed runner/step/trace/health/Lab pool/path loop = 0 allocations.
   - `leas-net-lab` `warmed_w1_pool_timer_health_and_context_operations_allocate_zero`:
     shard buffer acquire/take/return/release, timer wheel arm/reschedule/pop,
     shard arm/fire/cancel, health sink emit, and context reset = 0 allocations.
-  - Real compio runtime/socket setup is excluded (runtime and pool construction
-    allocate before the counted region); adapter buffer ownership transfer is
-    covered by pool take/return in the counted region. Steady real IO allocation
-    was not claimed by the counting harness.
+  - Scope is no **crate-owned** allocations. `compio::Runtime::new`, task
+    spawning, and the driver allocate internally; those dependency-owned
+    setup/runtime allocations are excluded from the counted region.
 - **Perf baseline (warmed single-thread loopback, 4096 ops x 1024 B):**
-  - TCP stream: 44.853408 ms -> 89.2 MiB/s, 91,319.7 req/s.
-  - UDP datagram: 36.232164 ms -> 110.4 MiB/s, 113,048.7 req/s.
+  - TCP stream: 59.950660 ms -> 66.7 MiB/s, 68,322.9 req/s.
+  - UDP datagram: 54.225826 ms -> 73.8 MiB/s, 75,536.0 req/s.
   - Command retained in `netstack/net/tests/perf_lab.rs`; no hard throughput
     target is asserted.
 
@@ -124,9 +131,12 @@ Run from `netstack/`:
   Lab UDP impairment, not a userspace TCP stack.
 - `CompioShard` concurrent fanout is implemented for TCP streams; a datagram
   shard loop and listener accept-loop integration remain future W1/W2 work.
-- The per-connection shard timer wait currently boxes one compio sleep future
-  when a deadline changes; this is outside the counted allocation gate and is
-  recorded as an unverified steady-state timer-allocation limit.
+- Fixed inline storage moves buffer arrays by value across compio ownership
+  transfers; it removes crate-owned allocation but copies buffer contents in
+  debug builds and was measured ~25% slower than the prior `Vec`-based baseline.
+  `CompioShard` and `ShardBufferPool` capacities are compile-time const
+  generics; callers must size each instance to the exact classes/slot count to
+  avoid stack/future growth (8192-byte regression test uses one slot).
 - W2+ protocols, crypto/TLS/QUIC/HTTP1-3, XDrive, Soar, scenario file
   serialization, strategy IR, external oracles, publication, and CI are not
   implemented.

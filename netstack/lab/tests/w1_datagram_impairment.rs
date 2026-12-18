@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use leas_net::adapters::compio::{
     BufferClass, DatagramConn, OwnedBufferPool, ShardRuntime, sleep_ns,
 };
-use leas_net::contract::{Lease, LeaseSource, Timestamp};
+use leas_net::contract::{Lease, Timestamp};
 use leas_net_lab::path::{Direction, PathConfig, PathDecision, PathModel, PathStats};
 
 fn loopback() -> SocketAddr {
@@ -38,10 +38,10 @@ fn schedule_packets(
     (*model.stats(), deliveries)
 }
 
-async fn send_planned(
+async fn send_planned<const CAP: usize, const SLOTS: usize>(
     client: &DatagramConn,
     server_addr: SocketAddr,
-    pool: &mut OwnedBufferPool,
+    pool: &OwnedBufferPool<CAP, SLOTS>,
     deliveries: &[(Timestamp, Vec<u8>)],
 ) {
     let mut previous = Timestamp::ZERO;
@@ -60,9 +60,9 @@ async fn send_planned(
     }
 }
 
-async fn receive_planned(
+async fn receive_planned<const CAP: usize, const SLOTS: usize>(
     server: &DatagramConn,
-    pool: &mut OwnedBufferPool,
+    pool: &OwnedBufferPool<CAP, SLOTS>,
     count: usize,
 ) -> Vec<Vec<u8>> {
     let mut received = Vec::new();
@@ -106,9 +106,9 @@ fn seeded_pump_applies_loss_duplicate_delay_reorder_truncate_and_rate_limit() {
         let server = DatagramConn::bind(loopback()).await.expect("server");
         let client = DatagramConn::bind(loopback()).await.expect("client");
         let server_addr = server.local_addr().expect("addr");
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(128, 16)]).expect("pool");
-        send_planned(&client, server_addr, &mut pool, &deliveries).await;
-        let received = receive_planned(&server, &mut pool, deliveries.len()).await;
+        let pool = OwnedBufferPool::<128, 16>::new(&[BufferClass::new(128, 16)]).expect("pool");
+        send_planned(&client, server_addr, &pool, &deliveries).await;
+        let received = receive_planned(&server, &pool, deliveries.len()).await;
         assert_eq!(pool.active_count(), 0);
         assert_eq!(pool.lost_count(), 0);
         server.close().await.expect("close server");
@@ -143,8 +143,8 @@ fn seeded_pump_loss_and_oversize_drop_produce_no_datagram() {
         let server = DatagramConn::bind(loopback()).await.expect("server");
         let client = DatagramConn::bind(loopback()).await.expect("client");
         let server_addr = server.local_addr().expect("addr");
-        let mut pool = OwnedBufferPool::new(&[BufferClass::new(32, 4)]).expect("pool");
-        send_planned(&client, server_addr, &mut pool, &deliveries).await;
+        let pool = OwnedBufferPool::<32, 4>::new(&[BufferClass::new(32, 4)]).expect("pool");
+        send_planned(&client, server_addr, &pool, &deliveries).await;
         // Exercise the real socket and pool even though no packet is delivered.
         let lease = pool.try_acquire(4).expect("lease");
         client
@@ -152,7 +152,7 @@ fn seeded_pump_loss_and_oversize_drop_produce_no_datagram() {
             .await
             .0
             .expect("empty send");
-        let received = receive_planned(&server, &mut pool, 1).await;
+        let received = receive_planned(&server, &pool, 1).await;
         server.close().await.expect("close server");
         client.close().await.expect("close client");
         received
