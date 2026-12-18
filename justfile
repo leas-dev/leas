@@ -63,7 +63,7 @@ ci-watch:
     waits=0
     while [ -z "$id" ]; do
         # A freshly pushed commit can lag behind the API; retry until the run appears.
-        json="$(curl -fsS --retry 3 "${auth[@]}" "$api/runs?event=push&head_sha=$sha&per_page=1")"
+        json="$(curl -fsS --retry 5 --retry-all-errors "${auth[@]}" "$api/runs?event=push&head_sha=$sha&per_page=1")"
         id="$(jq -r '.workflow_runs[0].id // empty' <<<"$json")"
         [ -n "$id" ] && break
         [ "$waits" -gt 0 ] || echo "waiting for a push run for $sha (push the commit first)"
@@ -76,14 +76,14 @@ ci-watch:
     done
     echo "CI run for $sha: https://github.com/leas-dev/leas/actions/runs/$id"
     while :; do
-        run="$(curl -fsS --retry 3 "${auth[@]}" "$api/runs/$id")"
+        run="$(curl -fsS --retry 5 --retry-all-errors "${auth[@]}" "$api/runs/$id")"
         status="$(jq -r '.status' <<<"$run")"
         echo "status: $status"
         [ "$status" = completed ] && break
         sleep 15
     done
     conclusion="$(jq -r '.conclusion' <<<"$run")"
-    curl -fsS --retry 3 "${auth[@]}" "$api/runs/$id/jobs" \
+    curl -fsS --retry 5 --retry-all-errors "${auth[@]}" "$api/runs/$id/jobs" \
         | jq -r '.jobs[] | "\(.conclusion)\t\(.name)"'
     echo "conclusion: $conclusion"
     [ "$conclusion" = success ]
