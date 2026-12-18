@@ -648,62 +648,97 @@ impl Database {
         marker_version: i64,
         predicate: fn(&leas_proto::proto_spec::ProtocolConfig) -> bool,
     ) -> Result<()> {
+        const PURGE_PAGE: usize = 400;
         let mut conn = self.conn().await?;
         if crate::schema::rekey::marker_value(&mut conn, marker).await? >= marker_version {
             return Ok(());
         }
-        let rows = toasty::sql::query(
-            "SELECT ps.endpoint_id, ps.protocol_id, p.config FROM profile_stats ps \
-             JOIN protocols p ON p.id = ps.protocol_id WHERE ps.purge_reason IS NULL",
-        )
-        .exec(&mut conn)
-        .await?;
-        let mut hits: Vec<(i64, i64)> = Vec::new();
-        for row in &rows {
-            let toasty_core::stmt::Value::Record(fields) = row else {
-                continue;
-            };
-            let (
-                Some(toasty_core::stmt::Value::I64(endpoint)),
-                Some(toasty_core::stmt::Value::I64(protocol)),
-                Some(config),
-            ) = (fields.first(), fields.get(1), fields.get(2))
-            else {
-                continue;
-            };
-            let Ok(parsed) =
-                crate::codec::decode_value::<leas_proto::proto_spec::ProtocolConfig>(config)
-            else {
-                continue;
-            };
-            if !predicate(&parsed) {
-                continue;
-            }
-            hits.push((*protocol, *endpoint));
-        }
-        if hits.is_empty() {
-            crate::schema::rekey::stamp_marker(&mut conn, marker, marker_version).await?;
-            return Ok(());
-        }
-        let mut endpoints: Vec<EndpointId> = Vec::new();
-        for chunk in hits.chunks(400) {
-            let list = chunk
-                .iter()
-                .map(|(p, e)| format!("({p},{e})"))
-                .collect::<Vec<_>>()
-                .join(",");
-            toasty::sql::query(format!(
-                "UPDATE profile_stats SET purge_reason = 'config_invalid', updated_at = {} \
-                 WHERE (protocol_id, endpoint_id) IN ({list})",
-                crate::models_toasty::now_epoch()
+        let mut last_key: Option<(i64, i64)> = None;
+        #[cfg(test)]
+        let mut pages_done = 0usize;
+        loop {
+            let after = last_key.map_or_else(String::new, |(protocol, endpoint)| {
+                format!(
+                    " AND (ps.protocol_id > {protocol} OR \
+                     (ps.protocol_id = {protocol} AND ps.endpoint_id > {endpoint}))"
+                )
+            });
+            let rows = toasty::sql::query(format!(
+                "SELECT ps.endpoint_id, ps.protocol_id, p.config FROM profile_stats ps \
+                 JOIN protocols p ON p.id = ps.protocol_id \
+                 WHERE ps.purge_reason IS NULL{after} \
+                 ORDER BY ps.protocol_id, ps.endpoint_id LIMIT {PURGE_PAGE}"
             ))
             .exec(&mut conn)
             .await?;
-            endpoints.extend(chunk.iter().map(|(_, e)| EndpointId::new(*e)));
+            if rows.is_empty() {
+                break;
+            }
+            let page_len = rows.len();
+            let mut page_last = None;
+            let mut hits: Vec<(i64, i64)> = Vec::new();
+            for row in &rows {
+                let toasty_core::stmt::Value::Record(fields) = row else {
+                    continue;
+                };
+                let (
+                    Some(toasty_core::stmt::Value::I64(endpoint)),
+                    Some(toasty_core::stmt::Value::I64(protocol)),
+                    Some(config),
+                ) = (fields.first(), fields.get(1), fields.get(2))
+                else {
+                    continue;
+                };
+                page_last = Some((*protocol, *endpoint));
+                let Ok(parsed) =
+                    crate::codec::decode_value::<leas_proto::proto_spec::ProtocolConfig>(config)
+                else {
+                    continue;
+                };
+                if predicate(&parsed) {
+                    hits.push((*protocol, *endpoint));
+                }
+            }
+            drop(rows);
+            if !hits.is_empty() {
+                for chunk in hits.chunks(400) {
+                    let list = chunk
+                        .iter()
+                        .map(|(p, e)| format!("({p},{e})"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    toasty::sql::query(format!(
+                        "UPDATE profile_stats SET purge_reason = 'config_invalid', updated_at = {} \
+                         WHERE (protocol_id, endpoint_id) IN ({list})",
+                        crate::models_toasty::now_epoch()
+                    ))
+                    .exec(&mut conn)
+                    .await?;
+                }
+                let endpoints: Vec<EndpointId> = hits
+                    .iter()
+                    .map(|(_, endpoint)| EndpointId::new(*endpoint))
+                    .collect();
+                drop(conn);
+                let _ = self.refresh_endpoint_ranks(&endpoints).await;
+                conn = self.conn().await?;
+            }
+            #[cfg(test)]
+            {
+                pages_done += 1;
+                if FAIL_PURGE_AFTER_PAGES.swap(usize::MAX, std::sync::atomic::Ordering::SeqCst)
+                    == pages_done
+                {
+                    return Err(DatabaseError::Toasty(toasty::Error::serialization_failure(
+                        "injected purge failure",
+                    )));
+                }
+            }
+            if page_len < PURGE_PAGE {
+                break;
+            }
+            last_key = page_last;
         }
-        drop(conn);
-        let _ = self.refresh_endpoint_ranks(&endpoints).await;
-        let mut conn = self.conn().await?;
         crate::schema::rekey::stamp_marker(&mut conn, marker, marker_version).await?;
         Ok(())
     }
@@ -1672,9 +1707,44 @@ impl Database {
     /// Every protocol row with its config loaded, for the binary's one
     /// capability pass after open/import.
     pub async fn protocols_for_capability(&self) -> Result<Vec<Protocol>> {
+        const PAGE: usize = 400;
+        let mut out = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self.protocols_for_capability_page(after, PAGE).await?;
+            let full = page.len() == PAGE;
+            if let Some(last) = page.last() {
+                after = Some(last.id);
+            }
+            out.extend(page);
+            if !full {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// One keyset page of protocol rows with config loaded for capability
+    /// reconciliation. The boot caller loops pages so a large protocol table
+    /// never materializes all configs at once. `after` is exclusive; rows are
+    /// ordered by id.
+    pub async fn protocols_for_capability_page(
+        &self,
+        after: Option<ProtocolId>,
+        limit: usize,
+    ) -> Result<Vec<Protocol>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut conn = self.connection().await?;
-        Ok(Protocol::all()
+        let query = match after {
+            Some(id) => Protocol::filter(Protocol::fields().id().gt(id)),
+            None => Protocol::all(),
+        };
+        Ok(query
             .include(Protocol::fields().config())
+            .order_by(Protocol::fields().id().asc())
+            .limit(limit)
             .exec(&mut conn)
             .await?)
     }
@@ -3236,6 +3306,10 @@ impl Database {
 pub(crate) static FAIL_NAME_CLEAR_AFTER_CHUNKS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(usize::MAX);
 
+#[cfg(test)]
+pub(crate) static FAIL_PURGE_AFTER_PAGES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
 impl Database {
     /// The endpoints whose links carry a failure marker older than `cutoff` —
     /// the error-TTL sweep's id set.
@@ -3875,7 +3949,7 @@ mod tests {
     use super::*;
     use crate::is_busy_error;
     use crate::models_toasty::HostType;
-    use crate::models_toasty::{Latency, Security, TrafficStats, Transport};
+    use crate::models_toasty::{Latency, PurgeReason, Security, TrafficStats, Transport};
     use leas_proto::proto_spec::common::TransportConfig;
     use toasty::Deferred;
 
@@ -6371,6 +6445,134 @@ mod tests {
             );
         }
         out
+    }
+
+    /// Pagination of the one-time shape purge crosses the page boundary and
+    /// leaves the marker stale when a page transaction fails.
+    #[tokio::test]
+    async fn purge_shapes_pages_across_rows_and_retries_after_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("purge-pages.db");
+        let db = Database::open(&path).await.expect("db");
+        let invalid: ProtocolConfig = serde_json::from_value(serde_json::json!({
+            "schema": "Vless",
+            "uuid": "6202b230-417c-4d8e-b624-0f71afa9c75d",
+            "transport": {"type": "tcp"},
+            "flow": "xtls-rprx-direct"
+        }))
+        .expect("invalid config");
+        let valid = vless_config();
+        let mut endpoints = Vec::new();
+        let mut protocols = Vec::new();
+        let mut links = Vec::new();
+        for id in 1..=405i64 {
+            let pid = 1000 + id;
+            let host = format!("purge-{id}.example");
+            let (domain, sub_domain) = Endpoint::derive_domain(&host, HostType::Dns);
+            endpoints.push(Endpoint {
+                id: EndpointId::new(id),
+                domain,
+                sub_domain,
+                port: 443,
+                ports: Vec::new(),
+                last_source: None,
+                manual_protocol_override: None,
+                resolved_at: None,
+                created_at: 0,
+                links: Deferred::default(),
+                group_links: Deferred::default(),
+            });
+            let (config, already_purged) = if id == 1 {
+                (valid.clone(), Some(PurgeReason::ConfigInvalid))
+            } else if id % 2 == 0 {
+                (invalid.clone(), None)
+            } else {
+                (valid.clone(), None)
+            };
+            protocols.push(Protocol {
+                testability: 2,
+                reason_code: None,
+                id: ProtocolId::new(pid),
+                sig: pid,
+                proto_kind: ProtocolKind::Vless,
+                transport: tcp_transport(),
+                security: no_security(),
+                config: Deferred::from(crate::codec::Bin(config)),
+                created_at: 0,
+                links: Deferred::default(),
+            });
+            let mut link = link_struct(pid, id, 1);
+            link.purge_reason = already_purged;
+            links.push(link);
+        }
+        let mut conn = db.connection().await.expect("conn");
+        let mut tx = conn.transaction().await.expect("tx");
+        upsert_endpoints_bulk(&mut tx, &endpoints)
+            .await
+            .expect("endpoints");
+        upsert_protocols_bulk(&mut tx, &protocols)
+            .await
+            .expect("protocols");
+        upsert_links_bulk(&mut tx, &links).await.expect("links");
+        tx.commit().await.expect("commit");
+        toasty::sql::query("DELETE FROM app_meta WHERE key = 'invalid_shapes_purged'")
+            .exec(&mut conn)
+            .await
+            .expect("un-stamp marker");
+        drop(conn);
+
+        FAIL_PURGE_AFTER_PAGES.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            db.purge_invalid_shapes_once().await.is_err(),
+            "the injected first-page failure surfaces"
+        );
+        assert_eq!(
+            db.meta_get("invalid_shapes_purged").await.expect("marker"),
+            None,
+            "a failed purge leaves the marker unstamped"
+        );
+
+        db.purge_invalid_shapes_once()
+            .await
+            .expect("retry completes");
+        assert_eq!(
+            db.meta_get("invalid_shapes_purged").await.expect("marker"),
+            Some("6".to_string()),
+            "the marker stamps only after the final page"
+        );
+        let mut conn = db.connection().await.expect("conn");
+        let rows = toasty::sql::query(
+            "SELECT endpoint_id, purge_reason FROM profile_stats ORDER BY endpoint_id",
+        )
+        .exec(&mut conn)
+        .await
+        .expect("verdicts");
+        let mut verdicts = std::collections::BTreeMap::new();
+        for row in &rows {
+            let toasty_core::stmt::Value::Record(fields) = row else {
+                continue;
+            };
+            let Some(toasty_core::stmt::Value::I64(id)) = fields.first() else {
+                continue;
+            };
+            let reason = match fields.get(1) {
+                Some(toasty_core::stmt::Value::String(value)) => Some(value.as_str()),
+                _ => None,
+            };
+            verdicts.insert(*id, reason.map(str::to_string));
+        }
+        for id in 1..=405i64 {
+            let expected = if id == 1 || id % 2 == 0 {
+                Some("config_invalid".to_string())
+            } else {
+                None
+            };
+            assert_eq!(
+                verdicts.get(&id),
+                Some(&expected),
+                "endpoint {id} across the purge page boundary"
+            );
+        }
     }
 
     /// S5: the stored shapes no codec can dial get `config_invalid` exactly

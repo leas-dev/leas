@@ -3305,3 +3305,104 @@ async fn a_v23_file_rebuilds_the_domain_caches_on_open() {
     assert_ne!(mask_at(0), Some(0), "Active mask repopulated");
     assert_eq!(mask_at(1), Some(0), "the fresh link has no purgatory bit");
 }
+
+#[tokio::test]
+async fn capability_wrapper_collects_across_page_boundaries() {
+    let db = test_db().await;
+    let encoded = leas_db::codec::encode(&vless_config()).expect("encode");
+    let hex = encoded
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let values = (1..=401)
+        .map(|id| {
+            format!("({id}, {id}, 'vless', 'tcp', 'none', NULL, NULL, NULL, X'{hex}', 0, 0, NULL)")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut conn = db.connection().await.expect("conn");
+    toasty::sql::statement(format!(
+        "INSERT INTO protocols (id, sig, proto_kind, transport_type, security_type, \
+         security_sni, security_fp, security_insecure, config, created_at, testability, \
+         reason_code) VALUES {values}"
+    ))
+    .exec(&mut conn)
+    .await
+    .expect("protocols");
+    drop(conn);
+
+    let all = db
+        .protocols_for_capability()
+        .await
+        .expect("wrapper collects pages");
+    assert_eq!(
+        all.iter().map(|p| p.id.get()).collect::<Vec<_>>(),
+        (1..=401).collect::<Vec<_>>(),
+        "wrapper returns every row once in ascending order across pages"
+    );
+}
+
+#[tokio::test]
+async fn capability_pages_are_ordered_and_cover_every_protocol_once() {
+    let db = test_db().await;
+    for id in [3, 1, 2] {
+        db.upsert_protocol(&Protocol {
+            testability: 2,
+            reason_code: None,
+            id: ProtocolId::new(id),
+            sig: id,
+            proto_kind: ProtocolKind::Vless,
+            transport: tcp_transport(),
+            security: no_security(),
+            config: Deferred::from(leas_db::codec::Bin(vless_config())),
+            created_at: ts(0),
+            links: Deferred::default(),
+        })
+        .await
+        .expect("upsert protocol");
+    }
+
+    let page1 = db
+        .protocols_for_capability_page(None, 2)
+        .await
+        .expect("page 1");
+    assert_eq!(
+        page1.iter().map(|p| p.id.get()).collect::<Vec<_>>(),
+        vec![1, 2],
+        "keyset page is ordered by id"
+    );
+    assert!(
+        page1.iter().all(|p| !p.config.is_unloaded()),
+        "capability page loads configs for the page"
+    );
+
+    let page2 = db
+        .protocols_for_capability_page(page1.last().map(|p| p.id), 2)
+        .await
+        .expect("page 2");
+    assert_eq!(
+        page2.iter().map(|p| p.id.get()).collect::<Vec<_>>(),
+        vec![3],
+        "exclusive cursor returns only later rows"
+    );
+    assert!(
+        db.protocols_for_capability_page(page2.last().map(|p| p.id), 2)
+            .await
+            .expect("page 3")
+            .is_empty(),
+        "past the last row is empty"
+    );
+    assert!(
+        db.protocols_for_capability_page(None, 0)
+            .await
+            .expect("zero limit")
+            .is_empty(),
+        "zero limit performs no read"
+    );
+    let all = db.protocols_for_capability().await.expect("wrapper");
+    assert_eq!(
+        all.iter().map(|p| p.id.get()).collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "compatibility wrapper collects pages in order"
+    );
+}
