@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
@@ -181,14 +181,25 @@ impl WgStack {
 
 /// The device the interface drives: decrypted IP packets in, sealed or queued
 /// IP packets out.
+/// Outbound packets and a bounded spare list: the driver returns each sent
+/// packet buffer so the next smoltcp transmit reuses it instead of allocating.
+#[derive(Default)]
+pub(crate) struct OutboundQueue {
+    frames: VecDeque<Vec<u8>>,
+    spare: Vec<Vec<u8>>,
+}
+
+const OUTBOUND_CAP: usize = 64;
+const SPARE_CAP: usize = 64;
+
 pub(crate) struct PacketDevice {
     inbound: VecDeque<Vec<u8>>,
-    outbound: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    outbound: Arc<parking_lot::Mutex<OutboundQueue>>,
     mtu: usize,
 }
 
 impl PacketDevice {
-    const fn new(mtu: usize, outbound: Arc<Mutex<VecDeque<Vec<u8>>>>) -> Self {
+    const fn new(mtu: usize, outbound: Arc<parking_lot::Mutex<OutboundQueue>>) -> Self {
         Self {
             inbound: VecDeque::new(),
             outbound,
@@ -204,7 +215,7 @@ impl PacketDevice {
 }
 
 pub(crate) struct RxTokenImpl(Vec<u8>);
-pub(crate) struct TxTokenImpl(Arc<Mutex<VecDeque<Vec<u8>>>>);
+pub(crate) struct TxTokenImpl(Arc<parking_lot::Mutex<OutboundQueue>>);
 
 impl smoltcp::phy::RxToken for RxTokenImpl {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -214,12 +225,15 @@ impl smoltcp::phy::RxToken for RxTokenImpl {
 
 impl smoltcp::phy::TxToken for TxTokenImpl {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let mut buffer = vec![0u8; len];
+        let mut buffer = self.0.lock().spare.pop().unwrap_or_default();
+        buffer.clear();
+        buffer.resize(len, 0);
         let out = f(&mut buffer);
-        if let Ok(mut queue) = self.0.lock()
-            && queue.len() < 64
-        {
-            queue.push_back(buffer);
+        let mut queue = self.0.lock();
+        if queue.frames.len() < OUTBOUND_CAP {
+            queue.frames.push_back(buffer);
+        } else if queue.spare.len() < SPARE_CAP {
+            queue.spare.push(buffer);
         }
         out
     }
@@ -326,7 +340,7 @@ async fn run<L: PacketLink>(
     read_wake: Arc<tokio::sync::Notify>,
     space: Arc<tokio::sync::Notify>,
 ) {
-    let outbound = Arc::new(Mutex::new(VecDeque::new()));
+    let outbound = Arc::new(parking_lot::Mutex::new(OutboundQueue::default()));
     let mut device = PacketDevice::new(config.mtu, outbound.clone());
     let mut iface = Interface::new(
         IfaceConfig::new(HardwareAddress::Ip),
@@ -375,13 +389,18 @@ async fn run<L: PacketLink>(
         iface.poll(now, &mut device, &mut sockets);
 
         // Frames the interface produced this round.
-        let frames: Vec<Vec<u8>> = outbound
-            .lock()
-            .map_or_else(|_| Vec::new(), |mut queue| queue.drain(..).collect());
+        let frames: Vec<Vec<u8>> = {
+            let mut queue = outbound.lock();
+            queue.frames.drain(..).collect()
+        };
         for frame in frames {
             if link.send(&frame).await.is_err() {
                 fail_device(&flows, &pending, &space);
                 return;
+            }
+            let mut queue = outbound.lock();
+            if queue.spare.len() < SPARE_CAP {
+                queue.spare.push(frame);
             }
         }
 
@@ -897,6 +916,55 @@ mod dead_tests {
         assert!(
             write.is_err(),
             "a dead device must fail the write, not park it"
+        );
+    }
+}
+
+#[cfg(test)]
+mod outbound_tests {
+    use super::{OUTBOUND_CAP, OutboundQueue, TxTokenImpl};
+    use smoltcp::phy::TxToken;
+    use std::sync::Arc;
+
+    #[test]
+    fn outbound_queue_preserves_queued_frames_and_reuses_spare() {
+        let queue = Arc::new(parking_lot::Mutex::new(OutboundQueue::default()));
+        for i in 0..OUTBOUND_CAP {
+            let token = TxTokenImpl(Arc::clone(&queue));
+            TxToken::consume(token, 4, |buf| {
+                buf.copy_from_slice(&(i as u32).to_be_bytes());
+            });
+        }
+        let token = TxTokenImpl(Arc::clone(&queue));
+        TxToken::consume(token, 4, |buf| buf.fill(0xFF));
+        {
+            let guard = queue.lock();
+            assert_eq!(
+                guard.frames.len(),
+                OUTBOUND_CAP,
+                "full queue keeps old frames"
+            );
+            for (i, frame) in guard.frames.iter().enumerate() {
+                assert_eq!(frame.as_slice(), &(i as u32).to_be_bytes());
+            }
+            assert_eq!(guard.spare.len(), 1, "overflow frame is recycled");
+        }
+        {
+            let mut guard = queue.lock();
+            let sent = guard.frames.pop_front().expect("one frame");
+            guard.spare.push(sent);
+        }
+        let spare_before = queue.lock().spare.len();
+        let token = TxTokenImpl(Arc::clone(&queue));
+        TxToken::consume(token, 4, |buf| buf.fill(0xAA));
+        let guard = queue.lock();
+        assert_eq!(
+            guard.frames.back().expect("newest frame").as_slice(),
+            [0xAA; 4]
+        );
+        assert!(
+            guard.spare.len() < spare_before,
+            "new frame reused a returned spare buffer"
         );
     }
 }

@@ -1043,14 +1043,13 @@ impl EndpointRow {
     /// then DNS-unresolved endpoints at the bottom. Deterministic tiebreak by
     /// protocol id.
     pub fn sort_links_by_test_priority(&mut self, dns_unresolved: bool) {
-        let weights = self.link_weights();
         let zero = crate::weight::ZERO_WEIGHT;
         self.links.sort_by_key(|l| {
-            Self::link_test_key(
-                l,
-                weights.get(&l.protocol_id).copied().unwrap_or(zero),
-                dns_unresolved,
-            )
+            let weight = self
+                .protocols
+                .get(&l.protocol_id)
+                .map_or(zero, crate::endpoint_rank::weight_of_protocol);
+            Self::link_test_key(l, weight, dns_unresolved)
         });
     }
 
@@ -1098,16 +1097,15 @@ impl EndpointRow {
     /// no links.
     #[must_use]
     pub fn best_test_priority_key(&self, dns_unresolved: bool) -> Option<(u8, u8, u64, i64, i64)> {
-        let weights = self.link_weights();
         let zero = crate::weight::ZERO_WEIGHT;
         self.links
             .iter()
             .map(|l| {
-                Self::link_test_key(
-                    l,
-                    weights.get(&l.protocol_id).copied().unwrap_or(zero),
-                    dns_unresolved,
-                )
+                let weight = self
+                    .protocols
+                    .get(&l.protocol_id)
+                    .map_or(zero, crate::endpoint_rank::weight_of_protocol);
+                Self::link_test_key(l, weight, dns_unresolved)
             })
             .min()
     }
