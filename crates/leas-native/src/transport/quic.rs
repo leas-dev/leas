@@ -291,11 +291,7 @@ pub fn quic_tls_config_alpns(
     #[cfg(not(any(test, feature = "e2e-support")))]
     let key = (insecure, pin, cert_der, alpn_key(alpns));
     #[cfg(not(any(test, feature = "e2e-support")))]
-    if let Some(cached) = tls_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-    {
+    if let Some(cached) = tls_cache().lock().get(&key) {
         return Ok(cached.clone());
     }
     #[cfg(any(test, feature = "e2e-support"))]
@@ -352,10 +348,7 @@ pub fn quic_tls_config_alpns(
     tls.enable_early_data = true;
     let tls = Arc::new(tls);
     #[cfg(not(any(test, feature = "e2e-support")))]
-    tls_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(key, Arc::clone(&tls));
+    tls_cache().lock().insert(key, Arc::clone(&tls));
     #[cfg(any(test, feature = "e2e-support"))]
     TEST_TLS_CACHE.with(|cache| {
         cache.borrow_mut().insert(key, Arc::clone(&tls));
@@ -365,14 +358,14 @@ pub fn quic_tls_config_alpns(
 
 /// Build-once cache behind [`quic_tls_config`].
 #[cfg(not(any(test, feature = "e2e-support")))]
-type TlsCache = std::sync::Mutex<
+type TlsCache = parking_lot::Mutex<
     BoundedCache<(bool, Option<[u8; 32]>, bool, [u8; 8]), Arc<rustls::ClientConfig>>,
 >;
 
 #[cfg(not(any(test, feature = "e2e-support")))]
 fn tls_cache() -> &'static TlsCache {
     static CACHE: std::sync::LazyLock<TlsCache> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(BoundedCache::new()));
+        std::sync::LazyLock::new(|| parking_lot::Mutex::new(BoundedCache::new()));
     &CACHE
 }
 

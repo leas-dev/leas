@@ -69,7 +69,7 @@ struct AdmissionInner {
     rejected: std::sync::atomic::AtomicU64,
     /// Per-peer failed authentication attempts, bounded by
     /// [`AUTH_FAILURE_LIMIT`] inside [`AUTH_FAILURE_WINDOW`].
-    auth_failures: std::sync::Mutex<std::collections::HashMap<IpAddr, (u32, Instant)>>,
+    auth_failures: parking_lot::Mutex<std::collections::HashMap<IpAddr, (u32, Instant)>>,
 }
 
 /// Failed authentications one peer may make before the inbound throttles it.
@@ -93,7 +93,7 @@ impl Admission {
                 permits: Arc::new(Semaphore::new(max)),
                 max,
                 rejected: std::sync::atomic::AtomicU64::new(0),
-                auth_failures: std::sync::Mutex::new(std::collections::HashMap::new()),
+                auth_failures: parking_lot::Mutex::new(std::collections::HashMap::new()),
             }),
         }
     }
@@ -122,11 +122,7 @@ impl Admission {
     /// window; the caller refuses without reading credentials.
     pub(crate) fn auth_locked(&self, peer: SocketAddr) -> bool {
         let key = peer.ip();
-        let mut failures = self
-            .inner
-            .auth_failures
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut failures = self.inner.auth_failures.lock();
         match failures.get(&key) {
             None => {
                 drop(failures);
@@ -148,11 +144,7 @@ impl Admission {
     /// Record one failed authentication for `peer`.
     pub(crate) fn record_auth_failure(&self, peer: SocketAddr) {
         let key = peer.ip();
-        let mut failures = self
-            .inner
-            .auth_failures
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut failures = self.inner.auth_failures.lock();
         if failures.len() >= AUTH_TRACKED_PEERS_MAX && !failures.contains_key(&key) {
             // Bounded state: drop expired peers first; if the table is still
             // full of live offenders, forget an arbitrary one.
@@ -171,11 +163,7 @@ impl Admission {
 
     /// Forget `peer`'s failures after a successful authentication.
     pub(crate) fn clear_auth_failures(&self, peer: SocketAddr) {
-        self.inner
-            .auth_failures
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&peer.ip());
+        self.inner.auth_failures.lock().remove(&peer.ip());
     }
 }
 

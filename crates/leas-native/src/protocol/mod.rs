@@ -94,13 +94,28 @@ pub enum AuthAck {
 /// target TLS wrap) that no downcast can cross back, and a plain cell would
 /// move the observation with the stream.
 #[derive(Debug, Clone, Default)]
-pub struct AuthAckSlot(std::sync::Arc<std::sync::Mutex<AuthAck>>);
+pub struct AuthAckSlot(std::sync::Arc<std::sync::atomic::AtomicU8>);
 
 impl AuthAckSlot {
+    const fn code(ack: AuthAck) -> u8 {
+        ack.as_i64() as u8
+    }
+
+    const fn from_code(code: u8) -> AuthAck {
+        match code {
+            1 => AuthAck::Ok,
+            2 => AuthAck::Failed,
+            4 => AuthAck::Unknown,
+            _ => AuthAck::NotApplicable,
+        }
+    }
+
     /// A slot seeded with the family's initial state.
     #[must_use]
     pub fn new(initial: AuthAck) -> Self {
-        Self(std::sync::Arc::new(std::sync::Mutex::new(initial)))
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+            Self::code(initial),
+        )))
     }
 
     /// Record an observation.
@@ -109,16 +124,28 @@ impl AuthAckSlot {
     /// alert is not credential evidence and must not downgrade the verdict the
     /// `cred` purge reads (spec amendment D10).
     pub fn set(&self, ack: AuthAck) {
-        let mut slot = self.0.lock().expect("auth-ack slot poisoned");
-        if *slot != AuthAck::Ok {
-            *slot = ack;
+        use std::sync::atomic::Ordering;
+        let next = Self::code(ack);
+        let ok = Self::code(AuthAck::Ok);
+        loop {
+            let current = self.0.load(Ordering::Acquire);
+            if current == ok {
+                return;
+            }
+            if self
+                .0
+                .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
         }
     }
 
     /// Read the observation.
     #[must_use]
     pub fn get(&self) -> AuthAck {
-        *self.0.lock().expect("auth-ack slot poisoned")
+        Self::from_code(self.0.load(std::sync::atomic::Ordering::Acquire))
     }
 }
 
@@ -762,5 +789,30 @@ mod tests {
         let slot = AuthAckSlot::new(AuthAck::Unknown);
         slot.set(AuthAck::Failed);
         assert_eq!(slot.get(), AuthAck::Failed);
+    }
+
+    #[test]
+    fn auth_ack_slot_is_sticky_under_concurrent_writers() {
+        let slot = AuthAckSlot::new(AuthAck::Unknown);
+        let writers: Vec<_> = (0..8)
+            .map(|i| {
+                let slot = slot.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..1000 {
+                        slot.set(if i % 2 == 0 {
+                            AuthAck::Failed
+                        } else {
+                            AuthAck::Ok
+                        });
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().expect("writer");
+        }
+        assert_eq!(slot.get(), AuthAck::Ok, "Ok remains terminal under races");
+        slot.set(AuthAck::Failed);
+        assert_eq!(slot.get(), AuthAck::Ok);
     }
 }

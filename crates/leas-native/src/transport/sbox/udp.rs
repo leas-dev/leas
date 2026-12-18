@@ -58,13 +58,18 @@ pub struct SboxUdpTunnel {
     /// The association's destination, when the caller could resolve it. A
     /// datagram naming another destination is refused.
     session: Option<SocketAddr>,
+    scratch: Vec<u8>,
 }
 
 impl SboxUdpTunnel {
     /// Wrap the UDP stream (`udp` flag already in its request).
     #[must_use]
     pub fn new(stream: BoxStream, session: Option<SocketAddr>) -> Self {
-        Self { stream, session }
+        Self {
+            stream,
+            session,
+            scratch: Vec::new(),
+        }
     }
 
     /// Send one datagram.
@@ -88,10 +93,10 @@ impl SboxUdpTunnel {
                 "sbox udp: datagram exceeds 65535 bytes",
             )
         })?;
-        let mut frame = Vec::with_capacity(2 + payload.len());
-        frame.extend_from_slice(&len.to_be_bytes());
-        frame.extend_from_slice(payload);
-        self.stream.write_all(&frame).await
+        self.scratch.clear();
+        self.scratch.extend_from_slice(&len.to_be_bytes());
+        self.scratch.extend_from_slice(payload);
+        self.stream.write_all(&self.scratch).await
     }
 
     /// Receive one datagram; `Ok(None)` on a clean end-of-stream.
@@ -114,6 +119,7 @@ impl SboxUdpTunnel {
             SboxUdpWriter {
                 stream: w,
                 session: self.session,
+                scratch: Vec::new(),
             },
         )
     }
@@ -137,6 +143,7 @@ impl SboxUdpReader {
 pub struct SboxUdpWriter {
     stream: WriteHalf<BoxStream>,
     session: Option<SocketAddr>,
+    scratch: Vec<u8>,
 }
 
 impl SboxUdpWriter {
@@ -160,10 +167,10 @@ impl SboxUdpWriter {
                 "sbox udp: datagram exceeds 65535 bytes",
             )
         })?;
-        let mut frame = Vec::with_capacity(2 + payload.len());
-        frame.extend_from_slice(&len.to_be_bytes());
-        frame.extend_from_slice(payload);
-        self.stream.write_all(&frame).await
+        self.scratch.clear();
+        self.scratch.extend_from_slice(&len.to_be_bytes());
+        self.scratch.extend_from_slice(payload);
+        self.stream.write_all(&self.scratch).await
     }
 }
 

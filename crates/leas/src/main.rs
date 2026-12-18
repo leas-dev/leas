@@ -22,7 +22,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 struct TuiLogLayer {
     core_event_tx: tokio::sync::mpsc::Sender<leas::CoreEvent>,
     log_sender: std::sync::mpsc::SyncSender<leas_core::log_heed::LogMessage>,
-    log_file: Option<std::sync::Mutex<std::fs::File>>,
+    log_file: Option<parking_lot::Mutex<std::fs::File>>,
     /// Messages dropped when the bounded log queue is full (writer stalled on
     /// LMDB resize). Folded into the writer's poll summary, never logged here
     /// (a warn! would re-enter this layer).
@@ -221,15 +221,14 @@ where
         .unwrap_or(u64::MAX);
 
         // Optional file log — write JSON line when enabled
-        if let Some(ref file_mutex) = self.log_file {
+        if let Some(file_mutex) = &self.log_file {
             use std::io::Write;
-            if let Ok(mut file) = file_mutex.lock() {
-                let escaped_msg = serde_json::to_string(&message).unwrap_or_else(|_| "null".into());
-                let _ = writeln!(
-                    file,
-                    r#"{{"ts":{timestamp_nanos},"level":"{level}","target":"{target}","msg":{escaped_msg}}}"#,
-                );
-            }
+            let mut file = file_mutex.lock();
+            let escaped_msg = serde_json::to_string(&message).unwrap_or_else(|_| "null".into());
+            let _ = writeln!(
+                file,
+                r#"{{"ts":{timestamp_nanos},"level":"{level}","target":"{target}","msg":{escaped_msg}}}"#,
+            );
         }
 
         // Bounded non-blocking send (never blocks under the tracing lock). On a
@@ -534,7 +533,7 @@ async fn run_app() -> Result<()> {
     // 4. Install tracing subscriber with TuiLogLayer (non-blocking channel send).
     //    Do not crash if global subscriber was already set (e.g., in tests)
     let log_file = if log_to_file {
-        Some(std::sync::Mutex::new(
+        Some(parking_lot::Mutex::new(
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)

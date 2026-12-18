@@ -18,7 +18,9 @@ use crate::fingerprints::error::FingerprintError;
 use crate::fingerprints::query::{Browser, Device, Fingerprint, Os};
 use crate::profiles::generated::{GENERATED, GenEntry};
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
+
+use parking_lot::Mutex;
 
 use crate::spec::ClientHelloSpec;
 use crate::spec::caps::HelloCaps;
@@ -247,9 +249,7 @@ impl Fingerprint {
     pub fn resolve_shared(&self) -> Result<ResolvedShared, FingerprintError> {
         let (row, fingerprint) = self.row_and_identity()?;
         let spec = {
-            let mut cache = SPEC_CACHE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut cache = SPEC_CACHE.lock();
             Arc::clone(
                 cache
                     .entry(row.name)

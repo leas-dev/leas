@@ -3,8 +3,10 @@
 //! Tickets arrive after the handshake on the record layer; the adapter stores
 //! them keyed by `(server_name, ALPN)` and the next connect may offer the PSK.
 
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 
 use zeroize::Zeroizing;
 
@@ -47,9 +49,7 @@ pub fn store(server: &str, alpn: &[u8], ticket: ReceivedTicket) {
         received: Instant::now(),
         expires: Instant::now() + lifetime,
     };
-    let mut cache = CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = CACHE.lock();
     cache.retain(|(host, _)| host != server);
     cache.push((server.to_string(), entry));
     if cache.len() > CAP {
@@ -59,9 +59,7 @@ pub fn store(server: &str, alpn: &[u8], ticket: ReceivedTicket) {
 
 /// Take `server`'s ticket when one of the offered ALPN protocols matches.
 pub fn take(server: &str, offered_alpn: &[&[u8]], allowed_suites: &[u16]) -> Option<CachedTicket> {
-    let mut cache = CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = CACHE.lock();
     let now = Instant::now();
     cache.retain(|(_, t)| t.expires > now);
     let pos = cache.iter().position(|(host, t)| {

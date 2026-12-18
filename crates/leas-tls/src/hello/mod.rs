@@ -72,7 +72,7 @@ const PADDING_TARGET: usize = 512;
 /// draw stream is what keeps those bytes identical across a retry.
 pub struct RecordingRng<'a> {
     inner: &'a dyn SecureRandom,
-    log: std::sync::Mutex<Vec<u8>>,
+    log: parking_lot::Mutex<Vec<u8>>,
 }
 
 impl<'a> RecordingRng<'a> {
@@ -81,23 +81,21 @@ impl<'a> RecordingRng<'a> {
     pub fn new(inner: &'a dyn SecureRandom) -> Self {
         Self {
             inner,
-            log: std::sync::Mutex::new(Vec::new()),
+            log: parking_lot::Mutex::new(Vec::new()),
         }
     }
 
     /// The bytes drawn so far, in draw order.
     #[must_use]
     pub fn recorded(&self) -> Vec<u8> {
-        self.log.lock().map_or_default(|l| l.clone())
+        self.log.lock().clone()
     }
 }
 
 impl SecureRandom for RecordingRng<'_> {
     fn fill(&self, dest: &mut [u8]) -> Result<(), ring::error::Unspecified> {
         self.inner.fill(dest)?;
-        if let Ok(mut log) = self.log.lock() {
-            log.extend_from_slice(dest);
-        }
+        self.log.lock().extend_from_slice(dest);
         Ok(())
     }
 }

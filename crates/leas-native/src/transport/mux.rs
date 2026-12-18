@@ -58,8 +58,10 @@ use std::io;
 use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use parking_lot::{Mutex, MutexGuard};
 use std::task::{Context as TaskCx, Poll};
 use std::time::Duration;
 
@@ -113,7 +115,7 @@ impl FramePool {
     }
 
     fn take_mut(&self, len: usize) -> BytesMut {
-        let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut spare = self.spare.lock();
         let mut buf = spare.pop().unwrap_or_default();
         drop(spare);
         buf.clear();
@@ -138,7 +140,7 @@ impl FramePool {
             return;
         }
         buf.clear();
-        let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut spare = self.spare.lock();
         if spare.len() < POOL_DEPTH {
             spare.push(buf);
         }
@@ -599,7 +601,7 @@ fn allocate_id(next: &AtomicU16, is_live: impl Fn(u16) -> bool) -> Option<u16> {
 fn lock_map(
     map: &Mutex<HashMap<u16, mpsc::Sender<SessionEvent>>>,
 ) -> MutexGuard<'_, HashMap<u16, mpsc::Sender<SessionEvent>>> {
-    map.lock().unwrap_or_else(PoisonError::into_inner)
+    map.lock()
 }
 
 /// Multiplexes app TCP streams and UDP datagram sessions over one

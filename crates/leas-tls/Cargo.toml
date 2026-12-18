@@ -73,6 +73,8 @@ flate2.workspace = true
 brotli = "9.1.5"
 zstd = "0.14.5"
 leas-hakari = { version = "0.1", path = "../leas-hakari" }
+# Small uncontended locks in the fingerprint/ticket/RNG caches.
+parking_lot.workspace = true
 [lints]
 workspace = true
 

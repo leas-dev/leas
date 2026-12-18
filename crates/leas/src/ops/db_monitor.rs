@@ -12,7 +12,9 @@
 //!
 //! See `docs/aegis/specs/2026-09-24-db-query-monitoring-design.md`.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::Mutex;
 
 use rapidhash::RapidHashMap;
 
@@ -212,30 +214,24 @@ impl DbMonitor {
         is_err: bool,
         statement: Option<&str>,
     ) {
-        if let Ok(mut reg) = self.0.lock() {
-            reg.fold_query(method, duration_ms, is_err, statement);
-        }
+        self.0
+            .lock()
+            .fold_query(method, duration_ms, is_err, statement);
     }
 
     pub fn fold_close(&self, method: &'static str, retries: u64) {
-        if let Ok(mut reg) = self.0.lock() {
-            reg.fold_close(method, retries);
-        }
+        self.0.lock().fold_close(method, retries);
     }
 
     /// Ranked dump lines (see [`Registry::ranked`]).
     #[must_use]
     pub fn dump(&self, top_n: usize) -> Vec<String> {
-        self.0.lock().map_or_else(
-            |_| vec!["db-monitor: registry lock poisoned".to_owned()],
-            |reg| {
-                if reg.is_empty() {
-                    vec!["db-monitor: no queries recorded this session".to_owned()]
-                } else {
-                    reg.ranked(top_n)
-                }
-            },
-        )
+        let reg = self.0.lock();
+        if reg.is_empty() {
+            vec!["db-monitor: no queries recorded this session".to_owned()]
+        } else {
+            reg.ranked(top_n)
+        }
     }
 }
 

@@ -10,8 +10,6 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::protocol::PAD_MAX;
-
 /// The reference's `kFirstPaddings`: frames after this many are unpadded.
 pub const FIRST_PADDINGS: u8 = 16;
 
@@ -48,7 +46,7 @@ impl<S> PaddingConn<S> {
         Self {
             inner,
             written_frames: 0,
-            pending: Vec::with_capacity(4 + 65535 + PAD_MAX),
+            pending: Vec::new(),
             pending_pos: 0,
             pending_data: 0,
             read_frames: 0,
