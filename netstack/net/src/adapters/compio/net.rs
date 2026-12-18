@@ -1,6 +1,8 @@
 //! Real compio TCP/UDP operations exposed through own adapter types.
 
+use std::io;
 use std::net::SocketAddr;
+use std::task::{Context, Poll};
 
 use compio::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -88,6 +90,14 @@ impl StreamConn {
         poll.read_ready().await.map_err(AdapterError::from)
     }
 
+    /// Create a persistent readiness poller for multi-connection shard loops.
+    pub(crate) fn readiness(&self) -> Result<StreamReadiness, AdapterError> {
+        let poll = self.inner.to_poll_fd().map_err(AdapterError::from)?;
+        Ok(StreamReadiness {
+            inner: Box::new(poll),
+        })
+    }
+
     /// Read into a pooled lease; the lease is returned exactly once.
     pub async fn read_from_lease(
         &mut self,
@@ -119,6 +129,28 @@ impl StreamConn {
     pub async fn reset(self) -> Result<(), AdapterError> {
         self.inner.set_zero_linger().map_err(AdapterError::from)?;
         self.inner.close().await.map_err(AdapterError::from)
+    }
+}
+
+/// Private readiness poller kept alive for each registered shard connection.
+trait ReadinessPoller {
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+}
+
+impl<T: compio::driver::AsFd + 'static> ReadinessPoller for compio::runtime::fd::PollFd<T> {
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Self::poll_read_ready(self, cx)
+    }
+}
+
+/// Readiness handle stored by a [`super::shard::CompioShard`].
+pub(crate) struct StreamReadiness {
+    inner: Box<dyn ReadinessPoller>,
+}
+
+impl StreamReadiness {
+    pub(crate) fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_read_ready(cx)
     }
 }
 

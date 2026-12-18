@@ -24,7 +24,7 @@ Run from `netstack/`:
 | `mbx test -p leas-net --no-default-features --doc` | 1 passed (compile-fail capability) |
 | `mbx nextest run -p leas-net-lab` | 18 passed, 0 failed (W0 regression) |
 | `mbx nextest run -p leas-net --features compio` | 23 passed, 0 failed |
-| `mbx nextest run -p leas-net-lab --features compio-tests` | 36 passed, 0 failed |
+| `mbx nextest run -p leas-net-lab --features compio-tests` | 37 passed, 0 failed |
 | `mbx nextest run -p leas-net --features compio allocation` | 1 passed, 0 failed |
 | `mbx clippy --workspace --all-targets --all-features -- -D warnings` | pass |
 | `mbx tree -p leas-net --no-default-features -e normal` | only `leas-net` (no std/runtime/pool dependency) |
@@ -45,8 +45,13 @@ Run from `netstack/`:
   without killing a leased buffer, passes the advanced explicit `now` into the
   timeout step, and receives `Disposition::LocalLimit`. Configs: idle deadline
   2,000,000 ns and 50,000,000 ns echo deadline in `lab/tests/w1_shard.rs`.
-  Current `run_stream` path owns one stream per invocation; concurrent
-  multi-connection fanout is not claimed yet.
+  `run_streams` drives many connections concurrently in one shard event loop
+  using one persistent `PollFd` readiness poller per connection, a shared
+  readiness/timer poll, per-connection slot/timer entries, and one shared
+  buffer pool. Three-connection real loopback test (`w1_shard`): two active
+  echo connections complete before an idle peer's 20 ms deadline expires; all
+  replies are received; per-connection reports show active EOF vs idle
+  `LocalLimit` timeout. A slow/idle connection does not block ready peers.
 - **Real compio TCP/UDP:** actual loopback listener/connect/accept, ordered
   read/write, half-close (`shutdown_write` -> peer EOF), reply after half-close,
   UDP send/recv source address check, pool leases returned exactly once.
@@ -100,9 +105,8 @@ Run from `netstack/`:
   adapter never reissues a lost slot.
 - Real compio IO is validated on loopback; WAN loss/recovery is kernel TCP or
   Lab UDP impairment, not a userspace TCP stack.
-- `CompioShard::run_stream` currently drives one stream at a time; multiple
-  shards are isolated, but concurrent multi-connection shard fanout is not
-  implemented yet.
+- `CompioShard` concurrent fanout is implemented for TCP streams; a datagram
+  shard loop and listener accept-loop integration remain future W1/W2 work.
 - W2+ protocols, crypto/TLS/QUIC/HTTP1-3, XDrive, Soar, scenario file
   serialization, strategy IR, external oracles, publication, and CI are not
   implemented.

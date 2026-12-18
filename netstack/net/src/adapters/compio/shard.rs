@@ -1,12 +1,16 @@
 //! Production shard execution path over compio.
 //!
 //! One shard owns its runtime, timer wheel, slot tables, and buffer pool. It
-//! drives a public [`Layer`] directly: waiting for compio socket readiness or
-//! a real deadline timer, loading input into a pooled lease, calling
-//! `step(now, ...)` with an explicit timestamp, executing returned
-//! [`Action`]s, and scheduling the layer's next deadline. No per-connection
-//! timer task or channel is created.
+//! drives a public [`Layer`] directly for one or many connections in one
+//! event loop: waiting on real compio readiness for all registered sockets or
+//! the next real deadline timer, loading readable input into pooled leases,
+//! calling `step(now, ...)` with an explicit timestamp, executing returned
+//! [`Action`]s, and scheduling per-connection deadlines. No per-connection
+//! task or channel is created.
 
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::contract::{
@@ -22,13 +26,15 @@ use crate::runtime::slot::{
 use crate::runtime::timer::TimerKey;
 
 use super::AdapterError;
-use super::net::StreamConn;
+use super::net::{StreamConn, StreamReadiness};
 use super::runtime::{RuntimeError, ShardRuntime};
 
 const READ_BUFFER: usize = 4096;
 const WRITE_BUFFER: usize = 4096;
 const MAX_ACTIONS: usize = 8;
 const MAX_EVENTS: usize = 4;
+
+type SleepFuture = Pin<Box<dyn Future<Output = ()>>>;
 
 /// Error returned by the production compio shard path.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,6 +114,22 @@ pub struct ShardStreamReport {
     pub last_step_at: Option<Timestamp>,
 }
 
+struct ConnRun {
+    conn_handle: ConnSlotHandle,
+    flow_handle: FlowSlotHandle,
+    timer_key: TimerKey,
+    readiness: StreamReadiness,
+    report: ShardStreamReport,
+    immediate: bool,
+    active: bool,
+}
+
+enum WaitEvent {
+    Ready(usize),
+    Reset(usize),
+    Timer,
+}
+
 /// Per-shard execution owner for one layer type.
 pub struct CompioShard<L>
 where
@@ -160,19 +182,48 @@ where
     }
 
     /// Drive one real compio stream through the shard loop.
-    ///
-    /// The shard allocates connection/flow slots, calls `step(now, ...)` with
-    /// an explicit injected timestamp, executes returned actions (writes,
-    /// close, deadline updates), and parks on real compio readiness or the
-    /// next deadline timer. It returns after the layer reports a terminal
-    /// disposition, a close/reset action, a step error, or `max_turns`.
     pub fn run_stream(
         &mut self,
         stream: &mut StreamConn,
         conn_state: L::ConnState,
         flow_state: L::FlowState,
         max_turns: u32,
-    ) -> Result<ShardStreamReport, ShardRunError> {
+    ) -> Result<ShardStreamReport, ShardRunError>
+    where
+        L::ConnState: Clone,
+        L::FlowState: Clone,
+    {
+        let mut reports = self.run_streams(
+            std::slice::from_mut(stream),
+            conn_state,
+            flow_state,
+            max_turns,
+        )?;
+        reports
+            .pop()
+            .ok_or(ShardRunError::Slot(SlotError::Exhausted))
+    }
+
+    /// Drive many real compio streams concurrently in one shard event loop.
+    ///
+    /// Each connection gets its own connection/flow slot, timer key, and
+    /// readiness poller; all share the shard's timer wheel, buffer pool, and
+    /// layer. Whenever any connection is readable or any deadline expires, the
+    /// loop reads the one ready stream (without holding a lease during the
+    /// readiness wait), calls `step(now, ...)`, executes returned actions, and
+    /// continues with the next ready connection or timer. A slow or idle
+    /// connection never blocks ready connections.
+    pub fn run_streams(
+        &mut self,
+        streams: &mut [StreamConn],
+        conn_state: L::ConnState,
+        flow_state: L::FlowState,
+        max_turns: u32,
+    ) -> Result<Vec<ShardStreamReport>, ShardRunError>
+    where
+        L::ConnState: Clone,
+        L::FlowState: Clone,
+    {
         let Self {
             runtime,
             layer,
@@ -182,64 +233,131 @@ where
             pool,
             counters,
         } = self;
-        let mut allocated_conn: Option<ConnSlotHandle> = None;
-        let mut allocated_flow: Option<FlowSlotHandle> = None;
+        let mut conns: Vec<ConnRun> = Vec::with_capacity(streams.len());
         let result = runtime.block_on(async {
             let layer_id = LayerId::new(1).ok_or(ShardRunError::Slot(SlotError::Overflow))?;
             let placeholder_action = Action::Flush { layer: layer_id };
-            let conn_handle = conn_slots.alloc(conn_state).map_err(ShardRunError::Slot)?;
-            allocated_conn = Some(conn_handle);
-            let conn_id = conn_handle.token().conn_id;
-            let started = runtime.now();
-            let flow_handle = flow_slots
-                .alloc(conn_id, started, flow_state)
-                .map_err(ShardRunError::Slot)?;
-            allocated_flow = Some(flow_handle);
-            let flow_id = flow_handle.token().flow_id;
-            let timer_key = TimerKey::new(conn_id, Some(flow_id), 0);
+            for stream in streams.iter() {
+                let conn_handle = conn_slots
+                    .alloc(conn_state.clone())
+                    .map_err(ShardRunError::Slot)?;
+                let conn_id = conn_handle.token().conn_id;
+                let started = runtime.now();
+                let flow_handle = match flow_slots.alloc(conn_id, started, flow_state.clone()) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        let _ = conn_slots.release(conn_handle);
+                        return Err(ShardRunError::Slot(error));
+                    }
+                };
+                let readiness = match stream.readiness() {
+                    Ok(readiness) => readiness,
+                    Err(error) => {
+                        let _ = flow_slots.release(flow_handle);
+                        let _ = conn_slots.release(conn_handle);
+                        return Err(ShardRunError::Adapter(error));
+                    }
+                };
+                let flow_id = flow_handle.token().flow_id;
+                conns.push(ConnRun {
+                    conn_handle,
+                    flow_handle,
+                    timer_key: TimerKey::new(conn_id, Some(flow_id), 0),
+                    readiness,
+                    report: ShardStreamReport {
+                        steps: 0,
+                        bytes_read: 0,
+                        bytes_written: 0,
+                        timeouts: 0,
+                        events: 0,
+                        last_disposition: None,
+                        first_step_at: None,
+                        last_step_at: None,
+                    },
+                    immediate: true,
+                    active: true,
+                });
+            }
 
-            let mut report = ShardStreamReport {
-                steps: 0,
-                bytes_read: 0,
-                bytes_written: 0,
-                timeouts: 0,
-                events: 0,
-                last_disposition: None,
-                first_step_at: None,
-                last_step_at: None,
-            };
-            let placeholder_event = HealthEvent::new(
-                layer_id,
-                conn_id,
-                0,
-                Timestamp::ZERO,
-                HealthKind::Progress,
-                0,
-            );
             let mut read_buf = [0_u8; READ_BUFFER];
-            let mut immediate = true;
+            let mut timer_future: Option<SleepFuture> = None;
+            let mut timer_deadline: Option<Deadline> = None;
             let mut layer_error = false;
 
-            while report.steps < u64::from(max_turns) {
-                let (flags, read_len, step_now) = if immediate {
-                    immediate = false;
-                    (StepFlags::empty(), 0_usize, runtime.now())
+            while max_turns > 0 && conns.iter().any(|conn| conn.active) {
+                let (index, flags, read_len, step_now) = if let Some(index) =
+                    conns.iter().position(|conn| conn.active && conn.immediate)
+                {
+                    conns[index].immediate = false;
+                    (index, StepFlags::empty(), 0_usize, runtime.now())
                 } else {
-                    inner_wait(
-                        runtime,
-                        shard,
-                        stream,
-                        pool,
-                        &mut read_buf,
-                        &mut report,
-                        timer_key,
-                    )
-                    .await?
+                    let now = runtime.now();
+                    let due = shard
+                        .next_deadline()
+                        .filter(|deadline| deadline.is_due(now));
+                    if due.is_some() {
+                        let Some(key) = shard.fire_due(now).map_err(ShardRunError::Shard)? else {
+                            continue;
+                        };
+                        let Some(index) = conns
+                            .iter()
+                            .position(|conn| conn.active && conn.timer_key == key)
+                        else {
+                            continue;
+                        };
+                        conns[index].report.timeouts =
+                            conns[index].report.timeouts.saturating_add(1);
+                        (
+                            index,
+                            StepFlags::from_bits(StepFlags::TIMEOUT),
+                            0_usize,
+                            runtime.now(),
+                        )
+                    } else {
+                        match wait_for_event(
+                            runtime,
+                            shard,
+                            &conns,
+                            &mut timer_future,
+                            &mut timer_deadline,
+                        )
+                        .await?
+                        {
+                            WaitEvent::Timer => continue,
+                            WaitEvent::Reset(index) => (
+                                index,
+                                StepFlags::from_bits(StepFlags::RESET),
+                                0_usize,
+                                runtime.now(),
+                            ),
+                            WaitEvent::Ready(index) => {
+                                let (read_flags, read_len) = read_ready_conn(
+                                    &mut streams[index],
+                                    pool,
+                                    &mut read_buf,
+                                    &mut conns[index].report,
+                                )
+                                .await?;
+                                (index, read_flags, read_len, runtime.now())
+                            }
+                        }
+                    }
                 };
 
+                let conn_handle = conns[index].conn_handle;
+                let flow_handle = conns[index].flow_handle;
+                let timer_key = conns[index].timer_key;
+                let conn_id = conn_handle.token().conn_id;
                 let mut out = [0_u8; WRITE_BUFFER];
                 let mut actions = [placeholder_action; MAX_ACTIONS];
-                let mut events = [placeholder_event; MAX_EVENTS];
+                let mut events = [HealthEvent::new(
+                    layer_id,
+                    conn_id,
+                    0,
+                    Timestamp::ZERO,
+                    HealthKind::Progress,
+                    0,
+                ); MAX_EVENTS];
                 let mut action_sink = ActionSink::new(&mut actions);
                 let mut event_sink = HealthSink::new(&mut events);
                 let input = StepInput::new(
@@ -265,15 +383,19 @@ where
                         counters,
                     )
                 };
-                report.steps = report.steps.saturating_add(1);
-                report.events = report
-                    .events
-                    .saturating_add(u64::try_from(event_sink.len()).unwrap_or(u64::MAX));
-                if report.first_step_at.is_none() {
-                    report.first_step_at = Some(step_now);
+                {
+                    let conn = &mut conns[index];
+                    conn.report.steps = conn.report.steps.saturating_add(1);
+                    conn.report.events = conn
+                        .report
+                        .events
+                        .saturating_add(u64::try_from(event_sink.len()).unwrap_or(u64::MAX));
+                    if conn.report.first_step_at.is_none() {
+                        conn.report.first_step_at = Some(step_now);
+                    }
+                    conn.report.last_step_at = Some(step_now);
+                    conn.report.last_disposition = Some(result.disposition);
                 }
-                report.last_step_at = Some(step_now);
-                report.last_disposition = Some(result.disposition);
                 if result.error.is_some() {
                     layer_error = true;
                 }
@@ -287,6 +409,7 @@ where
                 }
 
                 let mut stop = layer_error
+                    || conns[index].report.steps >= u64::from(max_turns)
                     || matches!(
                         result.disposition,
                         Disposition::Closed
@@ -307,16 +430,19 @@ where
                             }
                             let mut lease = pool.try_acquire(len).map_err(ShardRunError::Lease)?;
                             lease.with_mut(|bytes| bytes[..len].copy_from_slice(&out[..len]));
-                            let (write_result, lease) = stream.write_from_lease(lease, len).await;
+                            let (write_result, lease) =
+                                streams[index].write_from_lease(lease, len).await;
                             drop(lease);
                             let written = write_result.map_err(ShardRunError::Adapter)?;
-                            report.bytes_written = report
+                            let conn = &mut conns[index];
+                            conn.report.bytes_written = conn
+                                .report
                                 .bytes_written
                                 .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
                         }
                         Action::Close { .. } => {
                             stop = true;
-                            stream
+                            streams[index]
                                 .shutdown_write()
                                 .await
                                 .map_err(ShardRunError::Adapter)?;
@@ -336,96 +462,103 @@ where
                     }
                 }
                 if stop {
-                    break;
+                    conns[index].active = false;
+                    let _ = shard.reset_connection(conn_id);
                 }
             }
             if layer_error {
                 return Err(ShardRunError::LayerStep);
             }
-            Ok(report)
+            Ok(())
         });
-        if let Some(handle) = allocated_conn {
-            let _ = self.conn_slots.release(handle);
-            let _ = self.shard.reset_connection(handle.token().conn_id);
+
+        for conn in &conns {
+            let _ = self.flow_slots.release(conn.flow_handle);
+            let _ = self.conn_slots.release(conn.conn_handle);
+            let _ = self
+                .shard
+                .reset_connection(conn.conn_handle.token().conn_id);
         }
-        if let Some(handle) = allocated_flow {
-            let _ = self.flow_slots.release(handle);
-        }
-        result
+        result?;
+        Ok(conns.into_iter().map(|conn| conn.report).collect())
     }
 }
 
-async fn inner_wait(
+async fn wait_for_event(
     runtime: &ShardRuntime,
-    shard: &mut Shard,
+    shard: &Shard,
+    conns: &[ConnRun],
+    timer_future: &mut Option<SleepFuture>,
+    timer_deadline: &mut Option<Deadline>,
+) -> Result<WaitEvent, ShardRunError> {
+    let next = shard.next_deadline();
+    if next != *timer_deadline {
+        *timer_deadline = next;
+        *timer_future = next.map(|deadline| {
+            let remaining = deadline.remaining_ns(runtime.now());
+            let future: SleepFuture =
+                Box::pin(compio::time::sleep(Duration::from_nanos(remaining)));
+            future
+        });
+    }
+    let signal = poll_fn(|cx: &mut Context<'_>| {
+        for (index, conn) in conns.iter().enumerate() {
+            if !conn.active {
+                continue;
+            }
+            match conn.readiness.poll_read_ready(cx) {
+                Poll::Ready(Ok(())) => return Poll::Ready(WaitEvent::Ready(index)),
+                Poll::Ready(Err(_)) => return Poll::Ready(WaitEvent::Reset(index)),
+                Poll::Pending => {}
+            }
+        }
+        if let Some(sleep) = timer_future.as_mut()
+            && sleep.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(WaitEvent::Timer);
+        }
+        Poll::Pending
+    })
+    .await;
+    if matches!(signal, WaitEvent::Timer) {
+        *timer_future = None;
+        *timer_deadline = None;
+    }
+    Ok(signal)
+}
+
+async fn read_ready_conn(
     stream: &mut StreamConn,
     pool: &mut ShardBufferPool,
     read_buf: &mut [u8; READ_BUFFER],
     report: &mut ShardStreamReport,
-    timer_key: TimerKey,
-) -> Result<(StepFlags, usize, Timestamp), ShardRunError> {
-    loop {
-        let now = runtime.now();
-        if let Some(deadline) = shard.next_deadline() {
-            if deadline.is_due(now) {
-                let fired = shard.fire_due(now).map_err(ShardRunError::Shard)?;
-                if fired == Some(timer_key) {
-                    report.timeouts = report.timeouts.saturating_add(1);
-                    return Ok((StepFlags::from_bits(StepFlags::TIMEOUT), 0, now));
-                }
-                if fired.is_some() {
-                    continue;
-                }
-                continue;
-            }
-            let remaining = deadline.remaining_ns(now);
-            match compio::time::timeout(Duration::from_nanos(remaining), stream.read_ready()).await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
-                    return Ok((StepFlags::from_bits(StepFlags::RESET), 0, runtime.now()));
-                }
-                Err(_) => continue,
-            }
-        } else if stream.read_ready().await.is_err() {
-            return Ok((StepFlags::from_bits(StepFlags::RESET), 0, runtime.now()));
+) -> Result<(StepFlags, usize), ShardRunError> {
+    let lease = pool.try_acquire(1).map_err(ShardRunError::Lease)?;
+    let (read_result, lease) = stream.read_from_lease(lease).await;
+    match read_result {
+        Ok(0) => {
+            drop(lease);
+            Ok((StepFlags::from_bits(StepFlags::END_OF_STREAM), 0))
         }
-
-        let lease = pool.try_acquire(1).map_err(ShardRunError::Lease)?;
-        let (read_result, lease) = stream.read_from_lease(lease).await;
-        match read_result {
-            Ok(0) => {
+        Ok(read) => {
+            if read > read_buf.len() {
                 drop(lease);
-                return Ok((
-                    StepFlags::from_bits(StepFlags::END_OF_STREAM),
-                    0,
-                    runtime.now(),
-                ));
+                return Err(ShardRunError::BufferTooSmall);
             }
-            Ok(read) => {
-                if read > read_buf.len() {
-                    drop(lease);
-                    return Err(ShardRunError::BufferTooSmall);
-                }
-                lease.with_slice(|data| read_buf[..read].copy_from_slice(&data[..read]));
-                drop(lease);
-                report.bytes_read = report
-                    .bytes_read
-                    .saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
-                return Ok((
-                    StepFlags::from_bits(StepFlags::READABLE),
-                    read,
-                    runtime.now(),
-                ));
-            }
-            Err(AdapterError::Io(_)) => {
-                drop(lease);
-                return Ok((StepFlags::from_bits(StepFlags::RESET), 0, runtime.now()));
-            }
-            Err(error) => {
-                drop(lease);
-                return Err(ShardRunError::Adapter(error));
-            }
+            lease.with_slice(|data| read_buf[..read].copy_from_slice(&data[..read]));
+            drop(lease);
+            report.bytes_read = report
+                .bytes_read
+                .saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+            Ok((StepFlags::from_bits(StepFlags::READABLE), read))
+        }
+        Err(AdapterError::Io(_)) => {
+            drop(lease);
+            Ok((StepFlags::from_bits(StepFlags::RESET), 0))
+        }
+        Err(error) => {
+            drop(lease);
+            Err(ShardRunError::Adapter(error))
         }
     }
 }
