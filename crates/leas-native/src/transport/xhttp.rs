@@ -232,6 +232,7 @@ fn sweep_xhttp(now: Instant) {
     let mut entries = XHTTP_POOL.entries.lock();
     entries.retain(|_, entry| now.saturating_duration_since(entry.last_used) < XHTTP_POOL_IDLE);
     trim_xhttp_entries(&mut entries);
+    drop(entries);
 }
 
 /// The pool identity: the h2 connection's peer plus the TLS identity it
@@ -296,6 +297,7 @@ fn register(ctx: &LinkContext, sender: hyper::client::conn::http2::SendRequest<R
         },
     );
     trim_xhttp_entries(&mut entries);
+    drop(entries);
 }
 
 /// Evict a pooled connection whose session failed (the sender is likely dead).
@@ -1340,7 +1342,11 @@ pub struct XhttpStream<R> {
     write_scratch: super::WriteScratch,
     /// Stream-one/up h2 requests are the only handle on their connection;
     /// hold a sender clone so pool eviction cannot end an active session.
-    _h2_sender: Option<hyper::client::conn::http2::SendRequest<ReqBody>>,
+    #[allow(
+        dead_code,
+        reason = "held only to keep the h2 sender clone alive for the stream lifetime"
+    )]
+    h2_sender: Option<hyper::client::conn::http2::SendRequest<ReqBody>>,
 }
 
 impl<R> XhttpStream<R> {
@@ -1351,7 +1357,7 @@ impl<R> XhttpStream<R> {
             tx,
             flushing: None,
             write_scratch: super::WriteScratch::new(),
-            _h2_sender: None,
+            h2_sender: None,
         }
     }
 
@@ -1362,7 +1368,7 @@ impl<R> XhttpStream<R> {
         sender: hyper::client::conn::http2::SendRequest<ReqBody>,
     ) -> Self {
         let mut stream = Self::new(reader, tx);
-        stream._h2_sender = Some(sender);
+        stream.h2_sender = Some(sender);
         stream
     }
 
@@ -3178,7 +3184,9 @@ mod pool_tests {
             "the pool cap bounds retained h2 connections"
         );
         {
-            let old = Instant::now() - XHTTP_POOL_IDLE - Duration::from_secs(1);
+            let old = Instant::now()
+                .checked_sub(XHTTP_POOL_IDLE + Duration::from_secs(1))
+                .expect("clock");
             let mut entries = XHTTP_POOL.entries.lock();
             for entry in entries.values_mut() {
                 entry.last_used = old;

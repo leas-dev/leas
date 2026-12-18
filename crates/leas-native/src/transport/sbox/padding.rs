@@ -42,7 +42,7 @@ pub struct PaddingConn<S> {
 impl<S> PaddingConn<S> {
     /// Wrap `inner`.
     #[must_use]
-    pub fn new(inner: S) -> Self {
+    pub const fn new(inner: S) -> Self {
         Self {
             inner,
             written_frames: 0,

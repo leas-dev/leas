@@ -229,6 +229,7 @@ where
                 file,
                 r#"{{"ts":{timestamp_nanos},"level":"{level}","target":"{target}","msg":{escaped_msg}}}"#,
             );
+            drop(file);
         }
 
         // Bounded non-blocking send (never blocks under the tracing lock). On a

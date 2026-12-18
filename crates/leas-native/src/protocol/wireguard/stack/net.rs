@@ -932,7 +932,7 @@ mod outbound_tests {
         for i in 0..OUTBOUND_CAP {
             let token = TxTokenImpl(Arc::clone(&queue));
             TxToken::consume(token, 4, |buf| {
-                buf.copy_from_slice(&(i as u32).to_be_bytes());
+                buf.copy_from_slice(&u32::try_from(i).expect("fits").to_be_bytes());
             });
         }
         let token = TxTokenImpl(Arc::clone(&queue));
@@ -945,7 +945,10 @@ mod outbound_tests {
                 "full queue keeps old frames"
             );
             for (i, frame) in guard.frames.iter().enumerate() {
-                assert_eq!(frame.as_slice(), &(i as u32).to_be_bytes());
+                assert_eq!(
+                    frame.as_slice(),
+                    &u32::try_from(i).expect("fits").to_be_bytes()
+                );
             }
             assert_eq!(guard.spare.len(), 1, "overflow frame is recycled");
         }
@@ -966,5 +969,6 @@ mod outbound_tests {
             guard.spare.len() < spare_before,
             "new frame reused a returned spare buffer"
         );
+        drop(guard);
     }
 }

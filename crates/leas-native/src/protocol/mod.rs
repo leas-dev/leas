@@ -98,7 +98,12 @@ pub struct AuthAckSlot(std::sync::Arc<std::sync::atomic::AtomicU8>);
 
 impl AuthAckSlot {
     const fn code(ack: AuthAck) -> u8 {
-        ack.as_i64() as u8
+        match ack {
+            AuthAck::Ok => 1,
+            AuthAck::Failed => 2,
+            AuthAck::NotApplicable => 3,
+            AuthAck::Unknown => 4,
+        }
     }
 
     const fn from_code(code: u8) -> AuthAck {

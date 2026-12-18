@@ -1737,10 +1737,9 @@ impl Database {
             return Ok(Vec::new());
         }
         let mut conn = self.connection().await?;
-        let query = match after {
-            Some(id) => Protocol::filter(Protocol::fields().id().gt(id)),
-            None => Protocol::all(),
-        };
+        let query = after.map_or_else(Protocol::all, |id| {
+            Protocol::filter(Protocol::fields().id().gt(id))
+        });
         Ok(query
             .include(Protocol::fields().config())
             .order_by(Protocol::fields().id().asc())

@@ -17,6 +17,7 @@ use leas_proto::proto_spec::common::TransportConfig;
 use leas_proto::proto_spec::{
     ProtocolConfig, ProtocolKind, SecurityConfig, SecurityType, TransportType, VlessConfig,
 };
+use std::fmt::Write as _;
 use toasty::Deferred;
 
 /// Helper: create in-memory database.
@@ -3310,10 +3311,10 @@ async fn a_v23_file_rebuilds_the_domain_caches_on_open() {
 async fn capability_wrapper_collects_across_page_boundaries() {
     let db = test_db().await;
     let encoded = leas_db::codec::encode(&vless_config()).expect("encode");
-    let hex = encoded
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let mut hex = String::with_capacity(encoded.len() * 2);
+    for byte in encoded.iter() {
+        let _ = write!(hex, "{byte:02x}");
+    }
     let values = (1..=401)
         .map(|id| {
             format!("({id}, {id}, 'vless', 'tcp', 'none', NULL, NULL, NULL, X'{hex}', 0, 0, NULL)")

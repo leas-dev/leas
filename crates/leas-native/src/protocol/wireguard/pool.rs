@@ -181,7 +181,7 @@ async fn device_for(
     Ok(entry)
 }
 
-fn retained(now: u64, last_used: u64, active: bool) -> bool {
+const fn retained(now: u64, last_used: u64, active: bool) -> bool {
     active || now.saturating_sub(last_used) < IDLE_TEARDOWN.as_secs()
 }
 
@@ -224,6 +224,7 @@ fn sweep_at(now: u64, max_devices: usize) {
         retained(now, last_used, is_active(device))
     });
     evict_to_cap(&mut pool, max_devices, None);
+    drop(pool);
 }
 
 fn unix_secs() -> u64 {
@@ -490,6 +491,7 @@ mod tests {
     };
     use crate::protocol::wireguard::stack::{PacketLink, StackConfig, WgStack};
     use leas_proto::proto_spec::WireguardConfig;
+    use std::future::Future;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
@@ -503,8 +505,8 @@ mod tests {
             Ok(0)
         }
 
-        async fn send(&mut self, _packet: &[u8]) -> std::io::Result<()> {
-            Ok(())
+        fn send(&mut self, _packet: &[u8]) -> impl Future<Output = std::io::Result<()>> + Send {
+            std::future::ready(Ok(()))
         }
     }
 
@@ -558,12 +560,15 @@ mod tests {
                 !pool.contains_key(&test_key(2)),
                 "idle device with no flow is dropped"
             );
+            drop(pool);
         }
         {
             let mut pool = POOL.lock();
-            for id in 10..(10 + MAX_DEVICES as u8 + 2) {
+            let cap = u8::try_from(MAX_DEVICES).expect("fits u8") + 2;
+            for id in 10..10 + cap {
                 pool.insert(test_key(id), test_device(now));
             }
+            drop(pool);
         }
         sweep_at(now, MAX_DEVICES);
         {
@@ -573,6 +578,7 @@ mod tests {
                 pool.contains_key(&test_key(1)),
                 "cap eviction never cuts an active flow"
             );
+            drop(pool);
         }
         POOL.lock().clear();
         drop(active_guard);
