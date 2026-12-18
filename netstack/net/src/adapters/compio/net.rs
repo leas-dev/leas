@@ -81,6 +81,13 @@ impl StreamConn {
         self.inner.set_zero_linger().map_err(AdapterError::from)
     }
 
+    /// Wait until the stream is readable without moving a pooled lease into
+    /// the operation (safe to race against a deadline timer).
+    pub async fn read_ready(&self) -> Result<(), AdapterError> {
+        let poll = self.inner.to_poll_fd().map_err(AdapterError::from)?;
+        poll.read_ready().await.map_err(AdapterError::from)
+    }
+
     /// Read into a pooled lease; the lease is returned exactly once.
     pub async fn read_from_lease(
         &mut self,

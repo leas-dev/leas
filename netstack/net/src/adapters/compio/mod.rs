@@ -8,10 +8,12 @@
 pub mod buffer;
 pub mod net;
 pub mod runtime;
+pub mod shard;
 
 pub use buffer::{BufferClass, OwnedBufferPool, OwnedLease, OwnedLeaseToken, PoolLeaseError};
 pub use net::{DatagramConn, StreamConn, StreamListener};
 pub use runtime::{RuntimeError, ShardRuntime, TaskError, TaskHandle, sleep_ns};
+pub use shard::{CompioShard, ShardRunError, ShardStreamReport};
 
 use std::fmt;
 
