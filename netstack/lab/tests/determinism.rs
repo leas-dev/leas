@@ -61,6 +61,17 @@ fn identical_seed_and_config_produce_identical_trace_and_verdict() {
 }
 
 #[test]
+fn huge_scenario_step_limit_uses_bounded_trace_capacity() {
+    let mut scenario = Scenario::new(1);
+    scenario.max_steps = u32::MAX;
+    let runner = Runner::new(scenario).expect("scenario");
+    assert_eq!(
+        runner.trace().capacity(),
+        leas_net_lab::trace::MAX_TRACE_CAPACITY
+    );
+}
+
+#[test]
 fn changed_seed_changes_trace_hash() {
     let (left, _) = run(77, None);
     let (right, _) = run(78, None);

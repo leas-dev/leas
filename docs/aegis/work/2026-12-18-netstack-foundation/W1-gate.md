@@ -22,9 +22,9 @@ Run from `netstack/`:
 | `mbx check -p leas-net --no-default-features` | pass (`no_std` core unchanged) |
 | `mbx nextest run -p leas-net --no-default-features` | 14 passed, 0 failed |
 | `mbx test -p leas-net --no-default-features --doc` | 1 passed (compile-fail capability) |
-| `mbx nextest run -p leas-net-lab` | 18 passed, 0 failed (W0 regression) |
-| `mbx nextest run -p leas-net --features compio` | 23 passed, 0 failed |
-| `mbx nextest run -p leas-net-lab --features compio-tests` | 37 passed, 0 failed |
+| `mbx nextest run -p leas-net-lab` | 19 passed, 0 failed (W0 regression) |
+| `mbx nextest run -p leas-net --features compio` | 25 passed, 0 failed |
+| `mbx nextest run -p leas-net-lab --features compio-tests` | 47 passed, 0 failed |
 | `mbx nextest run -p leas-net --features compio allocation` | 1 passed, 0 failed |
 | `mbx clippy --workspace --all-targets --all-features -- -D warnings` | pass |
 | `mbx tree -p leas-net --no-default-features -e normal` | only `leas-net` (no std/runtime/pool dependency) |
@@ -52,6 +52,23 @@ Run from `netstack/`:
   echo connections complete before an idle peer's 20 ms deadline expires; all
   replies are received; per-connection reports show active EOF vs idle
   `LocalLimit` timeout. A slow/idle connection does not block ready peers.
+  Ready scanning uses a round-robin cursor across readiness, timer, and
+  immediate events. Continuous-peer starvation regression (`w1_shard`):
+  connection 0 receives a background multi-chunk writer while connection 1
+  sends one byte + EOF; connection 1 completes before connection 0 exhausts
+  its turn bound. Review fixes verified (`w1_shard`, `slot`): per-connection
+  pending input preserves partial consumption; writes use bounded
+  per-connection output buffers and single-shot nonblocking write readiness
+  (no inline write_all await); Close flushes pending writes and stops later
+  actions; Reset performs real in-place shutdown/close with zero linger;
+  relative SetDeadline actions arm timers; pool-size and per-connection
+  max_turns validation; typed IO error classification; event observer callback
+  and sink-drop accounting; slot handles have unique identities, reject
+  duplicate release, refuse last release while active/draining, and do not wedge
+  allocations. Per-connection pending/read buffers are sized from the pool max
+  class so a lease capacity above 4096 never loses over-read bytes; due timers
+  are selected before pending buffered input (regression tests cover 5000-byte
+  read with 8192-byte class and timer-vs-pending priority).
 - **Real compio TCP/UDP:** actual loopback listener/connect/accept, ordered
   read/write, half-close (`shutdown_write` -> peer EOF), reply after half-close,
   UDP send/recv source address check, pool leases returned exactly once.
@@ -107,6 +124,9 @@ Run from `netstack/`:
   Lab UDP impairment, not a userspace TCP stack.
 - `CompioShard` concurrent fanout is implemented for TCP streams; a datagram
   shard loop and listener accept-loop integration remain future W1/W2 work.
+- The per-connection shard timer wait currently boxes one compio sleep future
+  when a deadline changes; this is outside the counted allocation gate and is
+  recorded as an unverified steady-state timer-allocation limit.
 - W2+ protocols, crypto/TLS/QUIC/HTTP1-3, XDrive, Soar, scenario file
   serialization, strategy IR, external oracles, publication, and CI are not
   implemented.

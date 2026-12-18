@@ -3,19 +3,21 @@
 //! One shard owns its runtime, timer wheel, slot tables, and buffer pool. It
 //! drives a public [`Layer`] directly for one or many connections in one
 //! event loop: waiting on real compio readiness for all registered sockets or
-//! the next real deadline timer, loading readable input into pooled leases,
-//! calling `step(now, ...)` with an explicit timestamp, executing returned
-//! [`Action`]s, and scheduling per-connection deadlines. No per-connection
-//! task or channel is created.
+//! the next real deadline timer, preserving unconsumed input per connection,
+//! performing nonblocking write attempts from per-connection output buffers
+//! driven by write readiness, calling `step(now, ...)` with an explicit
+//! timestamp, executing returned [`Action`]s, and scheduling per-connection
+//! deadlines. No per-connection task or channel is created.
 
 use std::future::{Future, poll_fn};
+use std::io::ErrorKind;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::contract::{
     Action, ActionSink, BufferView, Credits, Deadline, Disposition, Layer, LayerId, Lease,
-    LeaseSource, OutputSpan, StepFlags, StepInput, Timestamp,
+    LeaseError, LeaseSource, OutputSpan, StepFlags, StepInput, Timestamp,
 };
 use crate::health::{HealthCounters, HealthEvent, HealthKind, HealthSink};
 use crate::runtime::pool::{BufferClass, ShardBufferPool};
@@ -46,13 +48,15 @@ pub enum ShardRunError {
     /// Connection/flow slot operation failed.
     Slot(SlotError),
     /// Buffer lease operation failed.
-    Lease(crate::contract::LeaseError),
+    Lease(LeaseError),
     /// Shard timer operation failed.
     Shard(ShardError),
     /// The layer reported a typed step error.
     LayerStep,
     /// Output exceeded the fixed shard write buffer.
     BufferTooSmall,
+    /// A relative deadline action overflowed the timestamp space.
+    DeadlineOverflow,
 }
 
 impl std::fmt::Display for ShardRunError {
@@ -81,8 +85,8 @@ impl From<SlotError> for ShardRunError {
     }
 }
 
-impl From<crate::contract::LeaseError> for ShardRunError {
-    fn from(error: crate::contract::LeaseError) -> Self {
+impl From<LeaseError> for ShardRunError {
+    fn from(error: LeaseError) -> Self {
         Self::Lease(error)
     }
 }
@@ -106,6 +110,8 @@ pub struct ShardStreamReport {
     pub timeouts: u64,
     /// Health events emitted by the layer.
     pub events: u64,
+    /// Health events rejected because the per-step sink was full.
+    pub events_dropped: u64,
     /// Disposition of the last step.
     pub last_disposition: Option<Disposition>,
     /// Timestamp passed to the first step.
@@ -118,16 +124,66 @@ struct ConnRun {
     conn_handle: ConnSlotHandle,
     flow_handle: FlowSlotHandle,
     timer_key: TimerKey,
-    readiness: StreamReadiness,
+    readiness: Option<StreamReadiness>,
     report: ShardStreamReport,
     immediate: bool,
     active: bool,
+    pending_input: Vec<u8>,
+    pending_input_len: usize,
+    write_buf: Vec<u8>,
+    write_offset: usize,
+    write_len: usize,
+    finish: PendingFinish,
+}
+
+impl ConnRun {
+    const fn has_pending_write(&self) -> bool {
+        self.write_offset < self.write_len
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingFinish {
+    None,
+    Close,
+    Finish,
 }
 
 enum WaitEvent {
     Ready(usize),
+    WriteReady(usize),
     Reset(usize),
+    IoError(ErrorKind),
     Timer,
+}
+
+enum ReadAttempt {
+    Retry,
+    Input(StepFlags, usize),
+}
+
+enum WriteAttempt {
+    Pending,
+    Drained,
+    PeerReset,
+}
+
+enum IoClass {
+    Retry,
+    Reset,
+    Error,
+}
+
+const fn classify_io(kind: ErrorKind) -> IoClass {
+    match kind {
+        ErrorKind::WouldBlock | ErrorKind::Interrupted => IoClass::Retry,
+        ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::BrokenPipe
+        | ErrorKind::UnexpectedEof
+        | ErrorKind::NotConnected => IoClass::Reset,
+        _ => IoClass::Error,
+    }
 }
 
 /// Per-shard execution owner for one layer type.
@@ -149,6 +205,8 @@ where
     L: Layer<Action = Action>,
 {
     /// Construct a shard with bounded timers, slots, and buffer classes.
+    ///
+    /// The largest pool class must cover the shard read/write buffer span.
     pub fn new(
         layer: L,
         timer_capacity: usize,
@@ -156,6 +214,14 @@ where
         flow_capacity: usize,
         pool_classes: &[BufferClass],
     ) -> Result<Self, ShardRunError> {
+        let max_capacity = pool_classes
+            .iter()
+            .map(|class| class.capacity)
+            .max()
+            .unwrap_or(0);
+        if max_capacity < READ_BUFFER.max(WRITE_BUFFER) {
+            return Err(ShardRunError::Lease(LeaseError::InvalidRange));
+        }
         let runtime = ShardRuntime::new()?;
         let pool = ShardBufferPool::new(pool_classes)?;
         Ok(Self {
@@ -206,13 +272,13 @@ where
 
     /// Drive many real compio streams concurrently in one shard event loop.
     ///
-    /// Each connection gets its own connection/flow slot, timer key, and
-    /// readiness poller; all share the shard's timer wheel, buffer pool, and
-    /// layer. Whenever any connection is readable or any deadline expires, the
-    /// loop reads the one ready stream (without holding a lease during the
-    /// readiness wait), calls `step(now, ...)`, executes returned actions, and
-    /// continues with the next ready connection or timer. A slow or idle
-    /// connection never blocks ready connections.
+    /// Each connection gets its own connection/flow slot, timer key, pending
+    /// input and output buffers, and readiness poller; all share the shard's
+    /// timer wheel, buffer pool, and layer. Readiness and write readiness are
+    /// scanned round-robin. Unconsumed input stays queued per connection;
+    /// writes are nonblocking single-shot attempts driven by write readiness,
+    /// so a slow peer cannot block other connections or timers. `max_turns` is
+    /// a per-connection step cap; zero performs no steps.
     pub fn run_streams(
         &mut self,
         streams: &mut [StreamConn],
@@ -221,6 +287,24 @@ where
         max_turns: u32,
     ) -> Result<Vec<ShardStreamReport>, ShardRunError>
     where
+        L::ConnState: Clone,
+        L::FlowState: Clone,
+    {
+        self.run_streams_observing(streams, conn_state, flow_state, max_turns, |_, _| {})
+    }
+
+    /// Like [`run_streams`](Self::run_streams), and drains emitted typed health
+    /// events to `on_event(connection_index, event)` before each step returns.
+    pub fn run_streams_observing<F>(
+        &mut self,
+        streams: &mut [StreamConn],
+        conn_state: L::ConnState,
+        flow_state: L::FlowState,
+        max_turns: u32,
+        mut on_event: F,
+    ) -> Result<Vec<ShardStreamReport>, ShardRunError>
+    where
+        F: FnMut(usize, HealthEvent),
         L::ConnState: Clone,
         L::FlowState: Clone,
     {
@@ -233,6 +317,7 @@ where
             pool,
             counters,
         } = self;
+        let read_capacity = pool.max_capacity().max(READ_BUFFER);
         let mut conns: Vec<ConnRun> = Vec::with_capacity(streams.len());
         let result = runtime.block_on(async {
             let layer_id = LayerId::new(1).ok_or(ShardRunError::Slot(SlotError::Overflow))?;
@@ -263,32 +348,46 @@ where
                     conn_handle,
                     flow_handle,
                     timer_key: TimerKey::new(conn_id, Some(flow_id), 0),
-                    readiness,
+                    readiness: Some(readiness),
                     report: ShardStreamReport {
                         steps: 0,
                         bytes_read: 0,
                         bytes_written: 0,
                         timeouts: 0,
                         events: 0,
+                        events_dropped: 0,
                         last_disposition: None,
                         first_step_at: None,
                         last_step_at: None,
                     },
                     immediate: true,
                     active: true,
+                    pending_input: vec![0_u8; read_capacity],
+                    pending_input_len: 0,
+                    write_buf: vec![0_u8; WRITE_BUFFER],
+                    write_offset: 0,
+                    write_len: 0,
+                    finish: PendingFinish::None,
                 });
             }
 
-            let mut read_buf = [0_u8; READ_BUFFER];
+            if max_turns == 0 {
+                for conn in &mut conns {
+                    conn.active = false;
+                }
+            }
+
+            let mut read_buf = vec![0_u8; read_capacity];
             let mut timer_future: Option<SleepFuture> = None;
             let mut timer_deadline: Option<Deadline> = None;
-            let mut layer_error = false;
+            let mut next_start = 0_usize;
 
-            while max_turns > 0 && conns.iter().any(|conn| conn.active) {
+            while conns.iter().any(|conn| conn.active) {
                 let (index, flags, read_len, step_now) = if let Some(index) =
-                    conns.iter().position(|conn| conn.active && conn.immediate)
+                    next_immediate(&conns, next_start)
                 {
                     conns[index].immediate = false;
+                    next_start = next_index(conns.len(), index);
                     (index, StepFlags::empty(), 0_usize, runtime.now())
                 } else {
                     let now = runtime.now();
@@ -307,10 +406,21 @@ where
                         };
                         conns[index].report.timeouts =
                             conns[index].report.timeouts.saturating_add(1);
+                        next_start = next_index(conns.len(), index);
                         (
                             index,
                             StepFlags::from_bits(StepFlags::TIMEOUT),
                             0_usize,
+                            runtime.now(),
+                        )
+                    } else if let Some(index) = next_pending(&conns, next_start) {
+                        next_start = next_index(conns.len(), index);
+                        let len = conns[index].pending_input_len;
+                        read_buf[..len].copy_from_slice(&conns[index].pending_input[..len]);
+                        (
+                            index,
+                            StepFlags::from_bits(StepFlags::READABLE),
+                            len,
                             runtime.now(),
                         )
                     } else {
@@ -318,27 +428,82 @@ where
                             runtime,
                             shard,
                             &conns,
+                            next_start,
                             &mut timer_future,
                             &mut timer_deadline,
                         )
                         .await?
                         {
                             WaitEvent::Timer => continue,
-                            WaitEvent::Reset(index) => (
-                                index,
-                                StepFlags::from_bits(StepFlags::RESET),
-                                0_usize,
-                                runtime.now(),
-                            ),
+                            WaitEvent::IoError(kind) => {
+                                return Err(ShardRunError::Adapter(AdapterError::Io(kind)));
+                            }
+                            WaitEvent::Reset(index) => {
+                                next_start = next_index(conns.len(), index);
+                                (
+                                    index,
+                                    StepFlags::from_bits(StepFlags::RESET),
+                                    0_usize,
+                                    runtime.now(),
+                                )
+                            }
+                            WaitEvent::WriteReady(index) => {
+                                next_start = next_index(conns.len(), index);
+                                match attempt_pending_write(&mut conns[index])? {
+                                    WriteAttempt::Pending => {}
+                                    WriteAttempt::PeerReset => {
+                                        let conn = &mut conns[index];
+                                        conn.write_offset = 0;
+                                        conn.write_len = 0;
+                                        conn.active = false;
+                                        conn.finish = PendingFinish::None;
+                                        let _ = shard.reset_connection(conn.timer_key.conn);
+                                    }
+                                    WriteAttempt::Drained => {
+                                        let conn = &mut conns[index];
+                                        conn.write_offset = 0;
+                                        conn.write_len = 0;
+                                        let finish = conn.finish;
+                                        conn.finish = PendingFinish::None;
+                                        match finish {
+                                            PendingFinish::None => {}
+                                            PendingFinish::Close => {
+                                                finish_connection(
+                                                    conn,
+                                                    &mut streams[index],
+                                                    false,
+                                                )?;
+                                                let _ = shard.reset_connection(conn.timer_key.conn);
+                                            }
+                                            PendingFinish::Finish => {
+                                                conn.active = false;
+                                                let _ = shard.reset_connection(conn.timer_key.conn);
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             WaitEvent::Ready(index) => {
-                                let (read_flags, read_len) = read_ready_conn(
+                                next_start = next_index(conns.len(), index);
+                                match read_ready_conn(
                                     &mut streams[index],
                                     pool,
                                     &mut read_buf,
                                     &mut conns[index].report,
                                 )
-                                .await?;
-                                (index, read_flags, read_len, runtime.now())
+                                .await?
+                                {
+                                    ReadAttempt::Retry => continue,
+                                    ReadAttempt::Input(read_flags, len) => {
+                                        if read_flags.contains(StepFlags::READABLE) && len > 0 {
+                                            conns[index].pending_input[..len]
+                                                .copy_from_slice(&read_buf[..len]);
+                                            conns[index].pending_input_len = len;
+                                        }
+                                        (index, read_flags, len, runtime.now())
+                                    }
+                                }
                             }
                         }
                     }
@@ -362,7 +527,7 @@ where
                 let mut event_sink = HealthSink::new(&mut events);
                 let input = StepInput::new(
                     BufferView::new(&read_buf[..read_len]),
-                    Credits::new(u32::try_from(READ_BUFFER).unwrap_or(u32::MAX)),
+                    Credits::new(u32::try_from(read_capacity).unwrap_or(u32::MAX)),
                     flags,
                 );
                 let result = {
@@ -383,13 +548,28 @@ where
                         counters,
                     )
                 };
+                let emitted_events = event_sink.as_slice().len();
+                let dropped_events = event_sink.dropped();
+                for event in event_sink.as_slice() {
+                    on_event(index, *event);
+                }
+                if dropped_events > 0 {
+                    let dropped_event =
+                        HealthEvent::new(layer_id, conn_id, 0, step_now, HealthKind::LocalLimit, 1)
+                            .with_count(dropped_events);
+                    counters.record_event(&dropped_event);
+                }
                 {
                     let conn = &mut conns[index];
                     conn.report.steps = conn.report.steps.saturating_add(1);
                     conn.report.events = conn
                         .report
                         .events
-                        .saturating_add(u64::try_from(event_sink.len()).unwrap_or(u64::MAX));
+                        .saturating_add(u64::try_from(emitted_events).unwrap_or(u64::MAX));
+                    conn.report.events_dropped = conn
+                        .report
+                        .events_dropped
+                        .saturating_add(u64::from(dropped_events));
                     if conn.report.first_step_at.is_none() {
                         conn.report.first_step_at = Some(step_now);
                     }
@@ -397,7 +577,21 @@ where
                     conn.report.last_disposition = Some(result.disposition);
                 }
                 if result.error.is_some() {
-                    layer_error = true;
+                    conns[index].active = false;
+                    let _ = shard.reset_connection(conn_id);
+                    return Err(ShardRunError::LayerStep);
+                }
+
+                let consumed = result.consumed.min(read_len);
+                {
+                    let conn = &mut conns[index];
+                    if conn.pending_input_len > 0 && consumed > 0 {
+                        if consumed < conn.pending_input_len {
+                            conn.pending_input
+                                .copy_within(consumed..conn.pending_input_len, 0);
+                        }
+                        conn.pending_input_len -= consumed;
+                    }
                 }
 
                 if let Some(deadline) = result.next_deadline {
@@ -408,16 +602,8 @@ where
                     let _ = shard.cancel_timer(timer_key);
                 }
 
-                let mut stop = layer_error
-                    || conns[index].report.steps >= u64::from(max_turns)
-                    || matches!(
-                        result.disposition,
-                        Disposition::Closed
-                            | Disposition::EndOfStream
-                            | Disposition::Reset
-                            | Disposition::ProtocolError
-                            | Disposition::LocalLimit
-                    );
+                let mut reset_requested = false;
+                let mut action_stop = false;
                 for action in action_sink.as_slice() {
                     match *action {
                         Action::Write { len, .. } => {
@@ -425,34 +611,31 @@ where
                             if len > out.len() {
                                 return Err(ShardRunError::BufferTooSmall);
                             }
-                            if len == 0 {
-                                continue;
+                            if len > 0 {
+                                let conn = &mut conns[index];
+                                let start = conn.write_len;
+                                let end = start
+                                    .checked_add(len)
+                                    .ok_or(ShardRunError::BufferTooSmall)?;
+                                if end > conn.write_buf.len() {
+                                    return Err(ShardRunError::BufferTooSmall);
+                                }
+                                conn.write_buf[start..end].copy_from_slice(&out[..len]);
+                                conn.write_len = end;
                             }
-                            let mut lease = pool.try_acquire(len).map_err(ShardRunError::Lease)?;
-                            lease.with_mut(|bytes| bytes[..len].copy_from_slice(&out[..len]));
-                            let (write_result, lease) =
-                                streams[index].write_from_lease(lease, len).await;
-                            drop(lease);
-                            let written = write_result.map_err(ShardRunError::Adapter)?;
-                            let conn = &mut conns[index];
-                            conn.report.bytes_written = conn
-                                .report
-                                .bytes_written
-                                .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
                         }
                         Action::Close { .. } => {
-                            stop = true;
-                            streams[index]
-                                .shutdown_write()
-                                .await
-                                .map_err(ShardRunError::Adapter)?;
+                            action_stop = true;
                         }
                         Action::Reset { .. } => {
-                            stop = true;
+                            reset_requested = true;
+                            action_stop = true;
                         }
                         Action::SetDeadline { at_ns, .. } => {
+                            let deadline = Deadline::after(step_now, at_ns)
+                                .ok_or(ShardRunError::DeadlineOverflow)?;
                             shard
-                                .arm_timer(timer_key, Deadline::new(Timestamp::new(at_ns)))
+                                .arm_timer(timer_key, deadline)
                                 .map_err(ShardRunError::Shard)?;
                         }
                         Action::ClearDeadline { .. } => {
@@ -460,14 +643,59 @@ where
                         }
                         Action::Flush { .. } | Action::Drop { .. } | Action::Retry { .. } => {}
                     }
+                    if action_stop {
+                        break;
+                    }
                 }
-                if stop {
-                    conns[index].active = false;
+
+                let close_requested = action_sink
+                    .as_slice()
+                    .iter()
+                    .any(|action| matches!(action, Action::Close { .. }));
+                let max_reached = conns[index].report.steps >= u64::from(max_turns);
+                let terminal = matches!(
+                    result.disposition,
+                    Disposition::Closed
+                        | Disposition::EndOfStream
+                        | Disposition::Reset
+                        | Disposition::ProtocolError
+                        | Disposition::LocalLimit
+                );
+
+                if reset_requested {
+                    finish_connection(&mut conns[index], &mut streams[index], true)?;
                     let _ = shard.reset_connection(conn_id);
+                } else if close_requested {
+                    if conns[index].has_pending_write() {
+                        if max_reached {
+                            conns[index].active = false;
+                            conns[index].write_offset = 0;
+                            conns[index].write_len = 0;
+                            conns[index].finish = PendingFinish::None;
+                            let _ = shard.reset_connection(conn_id);
+                        } else {
+                            conns[index].finish = PendingFinish::Close;
+                        }
+                    } else {
+                        finish_connection(&mut conns[index], &mut streams[index], false)?;
+                        let _ = shard.reset_connection(conn_id);
+                    }
+                } else if max_reached {
+                    conns[index].active = false;
+                    conns[index].write_offset = 0;
+                    conns[index].write_len = 0;
+                    conns[index].finish = PendingFinish::None;
+                    let _ = shard.reset_connection(conn_id);
+                } else if terminal {
+                    if conns[index].has_pending_write() {
+                        if conns[index].finish == PendingFinish::None {
+                            conns[index].finish = PendingFinish::Finish;
+                        }
+                    } else {
+                        conns[index].active = false;
+                        let _ = shard.reset_connection(conn_id);
+                    }
                 }
-            }
-            if layer_error {
-                return Err(ShardRunError::LayerStep);
             }
             Ok(())
         });
@@ -484,10 +712,41 @@ where
     }
 }
 
+const fn next_index(count: usize, index: usize) -> usize {
+    if count == 0 { 0 } else { (index + 1) % count }
+}
+
+fn next_immediate(conns: &[ConnRun], start: usize) -> Option<usize> {
+    let count = conns.len();
+    if count == 0 {
+        return None;
+    }
+    (0..count)
+        .map(|offset| (start + offset) % count)
+        .find(|&index| conns[index].active && conns[index].immediate)
+}
+
+fn next_pending(conns: &[ConnRun], start: usize) -> Option<usize> {
+    let count = conns.len();
+    if count == 0 {
+        return None;
+    }
+    (0..count)
+        .map(|offset| (start + offset) % count)
+        .find(|&index| {
+            let conn = &conns[index];
+            conn.active
+                && !conn.has_pending_write()
+                && conn.pending_input_len > 0
+                && conn.finish == PendingFinish::None
+        })
+}
+
 async fn wait_for_event(
     runtime: &ShardRuntime,
     shard: &Shard,
     conns: &[ConnRun],
+    start_index: usize,
     timer_future: &mut Option<SleepFuture>,
     timer_deadline: &mut Option<Deadline>,
 ) -> Result<WaitEvent, ShardRunError> {
@@ -501,15 +760,40 @@ async fn wait_for_event(
             future
         });
     }
+    let count = conns.len();
     let signal = poll_fn(|cx: &mut Context<'_>| {
-        for (index, conn) in conns.iter().enumerate() {
-            if !conn.active {
-                continue;
-            }
-            match conn.readiness.poll_read_ready(cx) {
-                Poll::Ready(Ok(())) => return Poll::Ready(WaitEvent::Ready(index)),
-                Poll::Ready(Err(_)) => return Poll::Ready(WaitEvent::Reset(index)),
-                Poll::Pending => {}
+        if count > 0 {
+            for offset in 0..count {
+                let index = (start_index + offset) % count;
+                let conn = &conns[index];
+                if !conn.active {
+                    continue;
+                }
+                let Some(readiness) = conn.readiness.as_ref() else {
+                    continue;
+                };
+                let poll = if conn.has_pending_write() {
+                    readiness.poll_write_ready(cx)
+                } else {
+                    readiness.poll_read_ready(cx)
+                };
+                match poll {
+                    Poll::Ready(Ok(())) => {
+                        return Poll::Ready(if conn.has_pending_write() {
+                            WaitEvent::WriteReady(index)
+                        } else {
+                            WaitEvent::Ready(index)
+                        });
+                    }
+                    Poll::Ready(Err(error)) => match classify_io(error.kind()) {
+                        IoClass::Retry => {}
+                        IoClass::Reset => return Poll::Ready(WaitEvent::Reset(index)),
+                        IoClass::Error => {
+                            return Poll::Ready(WaitEvent::IoError(error.kind()));
+                        }
+                    },
+                    Poll::Pending => {}
+                }
             }
         }
         if let Some(sleep) = timer_future.as_mut()
@@ -530,15 +814,20 @@ async fn wait_for_event(
 async fn read_ready_conn(
     stream: &mut StreamConn,
     pool: &mut ShardBufferPool,
-    read_buf: &mut [u8; READ_BUFFER],
+    read_buf: &mut [u8],
     report: &mut ShardStreamReport,
-) -> Result<(StepFlags, usize), ShardRunError> {
-    let lease = pool.try_acquire(1).map_err(ShardRunError::Lease)?;
+) -> Result<ReadAttempt, ShardRunError> {
+    let lease = pool
+        .try_acquire(READ_BUFFER)
+        .map_err(ShardRunError::Lease)?;
     let (read_result, lease) = stream.read_from_lease(lease).await;
     match read_result {
         Ok(0) => {
             drop(lease);
-            Ok((StepFlags::from_bits(StepFlags::END_OF_STREAM), 0))
+            Ok(ReadAttempt::Input(
+                StepFlags::from_bits(StepFlags::END_OF_STREAM),
+                0,
+            ))
         }
         Ok(read) => {
             if read > read_buf.len() {
@@ -550,15 +839,91 @@ async fn read_ready_conn(
             report.bytes_read = report
                 .bytes_read
                 .saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
-            Ok((StepFlags::from_bits(StepFlags::READABLE), read))
+            Ok(ReadAttempt::Input(
+                StepFlags::from_bits(StepFlags::READABLE),
+                read,
+            ))
         }
-        Err(AdapterError::Io(_)) => {
+        Err(AdapterError::Io(kind)) => {
             drop(lease);
-            Ok((StepFlags::from_bits(StepFlags::RESET), 0))
+            match classify_io(kind) {
+                IoClass::Retry => Ok(ReadAttempt::Retry),
+                IoClass::Reset => Ok(ReadAttempt::Input(
+                    StepFlags::from_bits(StepFlags::RESET),
+                    0,
+                )),
+                IoClass::Error => Err(ShardRunError::Adapter(AdapterError::Io(kind))),
+            }
         }
         Err(error) => {
             drop(lease);
             Err(ShardRunError::Adapter(error))
         }
     }
+}
+
+fn attempt_pending_write(conn: &mut ConnRun) -> Result<WriteAttempt, ShardRunError> {
+    if !conn.has_pending_write() {
+        return Ok(WriteAttempt::Drained);
+    }
+    let Some(readiness) = conn.readiness.as_ref() else {
+        return Err(ShardRunError::Adapter(AdapterError::Closed));
+    };
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let poll_result =
+        readiness.poll_write(&mut cx, &conn.write_buf[conn.write_offset..conn.write_len]);
+    match poll_result {
+        Poll::Pending => Ok(WriteAttempt::Pending),
+        Poll::Ready(Ok(0)) => Err(ShardRunError::Adapter(AdapterError::Io(
+            ErrorKind::WriteZero,
+        ))),
+        Poll::Ready(Ok(written)) => {
+            let remaining = conn.write_len.saturating_sub(conn.write_offset);
+            let written = written.min(remaining);
+            conn.write_offset = conn.write_offset.saturating_add(written);
+            conn.report.bytes_written = conn
+                .report
+                .bytes_written
+                .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
+            if conn.write_offset >= conn.write_len {
+                Ok(WriteAttempt::Drained)
+            } else {
+                Ok(WriteAttempt::Pending)
+            }
+        }
+        Poll::Ready(Err(error)) => match classify_io(error.kind()) {
+            IoClass::Retry => Ok(WriteAttempt::Pending),
+            IoClass::Reset => Ok(WriteAttempt::PeerReset),
+            IoClass::Error => Err(ShardRunError::Adapter(AdapterError::Io(error.kind()))),
+        },
+    }
+}
+
+fn finish_connection(
+    conn: &mut ConnRun,
+    stream: &mut StreamConn,
+    reset: bool,
+) -> Result<(), ShardRunError> {
+    if reset {
+        if let Some(readiness) = conn.readiness.as_ref() {
+            readiness
+                .set_zero_linger()
+                .map_err(ShardRunError::Adapter)?;
+            let _ = readiness.shutdown_both();
+        }
+    } else if let Some(readiness) = conn.readiness.as_ref() {
+        let _ = readiness.shutdown_both();
+    }
+    conn.readiness.take();
+    stream
+        .close_in_place(reset)
+        .map_err(ShardRunError::Adapter)?;
+    conn.active = false;
+    conn.immediate = false;
+    conn.pending_input_len = 0;
+    conn.write_offset = 0;
+    conn.write_len = 0;
+    conn.finish = PendingFinish::None;
+    Ok(())
 }

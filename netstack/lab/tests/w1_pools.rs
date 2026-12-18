@@ -64,6 +64,18 @@ fn pool_tokens_are_generation_guarded_and_cancellation_is_lost_not_reissued() {
 }
 
 #[test]
+fn pool_tokens_are_scoped_to_their_own_pool() {
+    let mut left = ShardBufferPool::new(&[BufferClass::new(16, 1)]).expect("left");
+    let mut right = ShardBufferPool::new(&[BufferClass::new(16, 1)]).expect("right");
+    let left_lease = left.try_acquire(8).expect("left lease");
+    let right_lease = right.try_acquire(8).expect("right lease");
+    assert!(left.is_current(left_lease.token()));
+    assert!(right.is_current(right_lease.token()));
+    assert!(!left.is_current(right_lease.token()));
+    assert!(!right.is_current(left_lease.token()));
+}
+
+#[test]
 fn separate_shard_pools_are_independent_and_token_slots_do_not_alias() {
     let left = std::thread::spawn(|| {
         let mut pool = ShardBufferPool::new(&[BufferClass::new(16, 1)]).expect("left");

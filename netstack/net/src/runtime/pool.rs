@@ -35,6 +35,7 @@ pub struct PoolToken {
     pub slot: u16,
     /// Slot generation at acquisition.
     pub generation: u32,
+    owner: usize,
 }
 
 struct PoolSlot {
@@ -121,9 +122,18 @@ impl ShardBufferPool {
         self.inner.borrow().lost
     }
 
+    /// Largest configured buffer class capacity.
+    #[must_use]
+    pub fn max_capacity(&self) -> usize {
+        self.inner.borrow().max_capacity
+    }
+
     /// Whether a token still names the active generation of its slot.
     #[must_use]
     pub fn is_current(&self, token: PoolToken) -> bool {
+        if token.owner != Rc::as_ptr(&self.inner) as usize {
+            return false;
+        }
         let inner = self.inner.borrow();
         inner
             .slots
@@ -311,6 +321,7 @@ impl LeaseSource for ShardBufferPool {
         let generation = slot.generation;
         inner.active = inner.active.saturating_add(1);
         drop(inner);
+        let owner = Rc::as_ptr(&self.inner) as usize;
         Ok(PoolLease {
             inner: Rc::clone(&self.inner),
             slot: slot_index,
@@ -318,6 +329,7 @@ impl LeaseSource for ShardBufferPool {
                 id,
                 slot: u16::try_from(slot_index).map_err(|_| LeaseError::InvalidRange)?,
                 generation,
+                owner,
             },
             capacity,
             range,

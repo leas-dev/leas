@@ -112,7 +112,9 @@ impl Runner {
     /// Construct a runner for a validated scenario.
     pub fn new(scenario: Scenario) -> Result<Self, ScenarioError> {
         scenario.validate()?;
-        let capacity = usize::try_from(scenario.max_steps).unwrap_or(usize::MAX);
+        let capacity = usize::try_from(scenario.max_steps)
+            .unwrap_or(usize::MAX)
+            .min(crate::trace::MAX_TRACE_CAPACITY);
         let trace = Trace::new(scenario.seed, scenario.config_hash(), capacity);
         Ok(Self {
             scenario,

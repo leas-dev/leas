@@ -218,7 +218,10 @@ impl PathModel {
             }
             _ => len,
         };
-        self.stats.delivered = self.stats.delivered.saturating_add(1);
+        self.stats.delivered = self
+            .stats
+            .delivered
+            .saturating_add(if duplicate_at.is_some() { 2 } else { 1 });
         PathDecision::Deliver {
             at,
             duplicate_at,
@@ -287,6 +290,7 @@ mod tests {
             }
         );
         assert_eq!(model.stats().duplicated, 1);
+        assert_eq!(model.stats().delivered, 2);
         assert_eq!(model.stats().reordered, 1);
         assert_eq!(model.stats().truncated, 1);
         assert_eq!(

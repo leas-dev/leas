@@ -158,6 +158,18 @@ impl<S> ConnCtx<S> {
         self.last_progress = now;
     }
 
+    /// Whether a step is currently active.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Whether the context is draining.
+    #[must_use]
+    pub const fn is_draining(&self) -> bool {
+        self.draining
+    }
+
     /// Record a step at `now`.
     pub const fn mark_step(&mut self, now: Timestamp) {
         self.last_step = Some(now);
@@ -346,6 +358,18 @@ impl<F> FlowCtx<F> {
         let seq = self.health_seq;
         self.health_seq = self.health_seq.saturating_add(1);
         seq
+    }
+
+    /// Whether a step is currently active.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Whether the context is draining.
+    #[must_use]
+    pub const fn is_draining(&self) -> bool {
+        self.draining
     }
 
     /// Enter a step; fails if a step is already active or draining.

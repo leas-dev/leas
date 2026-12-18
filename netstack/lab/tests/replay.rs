@@ -85,5 +85,17 @@ fn trace_overflow_is_explicit_and_unfinalized_replay_errors() {
     assert_eq!(finalized.recorded_hash(), Some(hash));
     let result = replay(&finalized);
     assert!(result.verified);
+    assert!(!result.overflowed);
     assert_eq!(result.verdict, Verdict::Inconclusive);
+
+    let mut overflowed = Trace::new(3, 9, 1);
+    overflowed.record(trace_entry(0)).expect("record");
+    assert_eq!(overflowed.record(trace_entry(1)), Err(TraceFull));
+    let hash = overflowed.finalize(Verdict::Pass);
+    assert_eq!(overflowed.verdict(), Some(Verdict::Error));
+    let result = replay(&overflowed);
+    assert!(result.verified);
+    assert!(result.overflowed);
+    assert_eq!(result.verdict, Verdict::Error);
+    assert_eq!(result.trace_hash, hash);
 }

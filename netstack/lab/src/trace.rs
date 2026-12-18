@@ -12,6 +12,10 @@ pub const MAX_TRACE_EVENTS: usize = 4;
 /// Current trace format version.
 pub const TRACE_FORMAT_VERSION: u32 = 1;
 
+/// Maximum entries retained by a bounded trace, even when a scenario allows
+/// more steps.
+pub const MAX_TRACE_CAPACITY: usize = 4096;
+
 /// Trace storage is full.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TraceFull;
@@ -134,8 +138,16 @@ impl Trace {
     }
 
     /// Finalize the trace with a verdict and store its hash.
+    ///
+    /// A trace that rejected entries because its capacity was full is always
+    /// finalized as `Error` so overflow cannot masquerade as `Pass`.
     pub fn finalize(&mut self, verdict: Verdict) -> u64 {
-        self.verdict = Some(verdict);
+        let stored = if self.dropped > 0 {
+            Verdict::Error
+        } else {
+            verdict
+        };
+        self.verdict = Some(stored);
         let hash = self.hash();
         self.recorded_hash = Some(hash);
         hash
@@ -148,6 +160,8 @@ impl Trace {
         hash.u32(self.format_version);
         hash.u64(self.seed);
         hash.u64(self.config_hash);
+        hash.u64(u64::try_from(self.capacity).unwrap_or(u64::MAX));
+        hash.u32(self.dropped);
         hash.bytes(self.net_version.as_bytes());
         hash.u8(0);
         hash.bytes(self.lab_version.as_bytes());
@@ -246,13 +260,18 @@ pub struct ReplayResult {
     pub trace_hash: u64,
     /// Whether the recorded hash matched the recomputed hash.
     pub verified: bool,
+    /// Whether the trace rejected entries after reaching its capacity.
+    pub overflowed: bool,
 }
 
 /// Verify a trace and reproduce its recorded verdict.
 #[must_use]
 pub fn replay(trace: &Trace) -> ReplayResult {
     let trace_hash = trace.hash();
-    let verified = trace.recorded_hash == Some(trace_hash) && trace.verdict.is_some();
+    let overflowed = trace.dropped > 0;
+    let verified = trace.recorded_hash == Some(trace_hash)
+        && trace.verdict.is_some()
+        && (!overflowed || trace.verdict == Some(Verdict::Error));
     let verdict = if verified {
         trace.verdict.unwrap_or(Verdict::Error)
     } else {
@@ -262,5 +281,6 @@ pub fn replay(trace: &Trace) -> ReplayResult {
         verdict,
         trace_hash,
         verified,
+        overflowed,
     }
 }

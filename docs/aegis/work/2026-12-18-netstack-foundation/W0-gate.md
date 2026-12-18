@@ -29,7 +29,7 @@ Run from `netstack/`:
   token rejection, counter/state/deadline reset tested.
 - Capability markers: sealed static stream capability; compile-fail doctest
   proves `Capability<Datagram>` cannot call the stream-only entry point.
-- Leases: Lab fixed pool preallocates slots; exhaustion, in-flight
+- Leases: Lab fixed pool preallocates slots; exhaustion, active-slot
   non-reissue, stale token invalidation, slot generation cycle tested; pool
   acquire/release operations measured allocation-free in the warmed Lab test.
 - Health: per-layer counters/deltas, explicit sink-full error and dropped
