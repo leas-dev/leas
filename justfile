@@ -50,6 +50,44 @@ quality-gate target='all':
 quality-gate-ci target='all':
     @just _gate ci "{{target}}"
 
+# Watch the ci workflow run for HEAD until it finishes (auth: GH_LEAS_ACTIONS).
+# Exit 0 only when the run succeeded; prints each job's conclusion.
+ci-watch:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${GH_LEAS_ACTIONS:?set GH_LEAS_ACTIONS to a GitHub token with actions:read}"
+    sha="$(git rev-parse HEAD)"
+    api="https://api.github.com/repos/leas-dev/leas/actions"
+    auth=(-H "Authorization: Bearer $GH_LEAS_ACTIONS" -H "Accept: application/vnd.github+json")
+    id=""
+    waits=0
+    while [ -z "$id" ]; do
+        # A freshly pushed commit can lag behind the API; retry until the run appears.
+        json="$(curl -fsS --retry 3 "${auth[@]}" "$api/runs?event=push&head_sha=$sha&per_page=1")"
+        id="$(jq -r '.workflow_runs[0].id // empty' <<<"$json")"
+        [ -n "$id" ] && break
+        [ "$waits" -gt 0 ] || echo "waiting for a push run for $sha (push the commit first)"
+        waits=$((waits + 1))
+        if [ "$waits" -ge 60 ]; then
+            echo "no push run appeared for $sha after 5 min; push the commit first" >&2
+            exit 1
+        fi
+        sleep 5
+    done
+    echo "CI run for $sha: https://github.com/leas-dev/leas/actions/runs/$id"
+    while :; do
+        run="$(curl -fsS --retry 3 "${auth[@]}" "$api/runs/$id")"
+        status="$(jq -r '.status' <<<"$run")"
+        echo "status: $status"
+        [ "$status" = completed ] && break
+        sleep 15
+    done
+    conclusion="$(jq -r '.conclusion' <<<"$run")"
+    curl -fsS --retry 3 "${auth[@]}" "$api/runs/$id/jobs" \
+        | jq -r '.jobs[] | "\(.conclusion)\t\(.name)"'
+    echo "conclusion: $conclusion"
+    [ "$conclusion" = success ]
+
 # ─── Individual checks ────────────────────────────────────────────
 
 # Formatting check (rustfmt.toml pins edition/max_width/newline_style)

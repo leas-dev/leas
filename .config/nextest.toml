@@ -1,10 +1,18 @@
 # Repository configuration for cargo-nextest (https://nexte.st/docs/configuration/)
 
+# Local default: stop at the first failure, print failures only, and allow a
+# slow test up to 120s (2 x 60s) before killing it. Local runs are scoped with
+# `-p <crate>` / filters; the full suite is CI-owned.
+[profile.default]
+fail-fast = true
+status-level = "fail"
+final-status-level = "fail"
+failure-output = "immediate-final"
+success-output = "never"
+slow-timeout = { period = "60s", terminate-after = 2 }
+
 # CI profile: run every test, report all failures, minimal output.
 # Launched via `cargo nextest run --profile ci` (the `just quality-gate-ci` test step).
 [profile.ci]
 inherits = "default"
 fail-fast = false
-status-level = "fail"
-final-status-level = "fail"
-slow-timeout = { period = "60s", terminate-after = 2 }

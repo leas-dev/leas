@@ -14,9 +14,9 @@ tests, and the docs named in External References below.
 
 - Run `git status` first; preserve unrelated changes, never clean or reset
   work you did not make.
-- Start with the narrowest relevant test, then the workspace form: a
-  per-crate green is not evidence until `mbx nextest run --workspace`
-  prints its Summary line.
+- Start with the narrowest relevant test (`mbx nextest run -p <crate>
+  [filter]`), then the tests of callers whose output changed. Do NOT run the
+  full suite locally as routine; see [Testing](#testing).
 - A bug fix includes a test that fails without the fix. A differential
   (oracle) failure is minimized into a small regression test in the same
   commit; large dirty captured corpora stay offline, never committed.
@@ -40,7 +40,8 @@ tests, and the docs named in External References below.
 | Run | `mbx run` |
 | Release build | `mbx build --release` |
 | One test | `mbx nextest run -p <crate> <filter>` |
-| Full test suite | `mbx nextest run` (default members; `--workspace` adds the dev-only oracles) |
+| Full test suite (CI-owned; avoid locally) | `mbx nextest run` (default members; `--workspace` adds the dev-only oracles) |
+| Watch CI for HEAD | `just ci-watch` (uses `GH_LEAS_ACTIONS`) |
 | Lint (authoritative) | `mbx clippy --workspace --exclude leas-oracles --all-targets --all-features -- -D warnings` |
 | Format | `mbx fmt` |
 | Full gate (verbose) | `just quality-gate` |
@@ -54,7 +55,31 @@ tests, and the docs named in External References below.
 | Compare two profiles | `just memtrace-compare a.json b.json [--force]` |
 | SIP003 plugin oracle bins | `just plugin-bins` |
 
-`mbx clippy -p <crate>` is a TRAP: if the crate fails to compile, clippy never lints, so a clean grep proves nothing. Use the workspace form. A per-crate green is not evidence until `mbx nextest run --workspace` prints its Summary line.
+`mbx clippy -p <crate>` is a TRAP: if the crate fails to compile, clippy never lints, so a clean grep proves nothing. Use the workspace form.
+
+## Testing
+
+The full default-member suite is ~4000 tests and takes minutes; CI runs it
+(`just quality-gate-ci code` = fmt + workspace clippy + nextest) on every
+push. Split the work:
+
+- **Locally**: run only the tests covering the change — `mbx nextest run -p
+  <crate> [filter]`, plus the test files of callers whose output changed.
+  `mbx fmt` and the workspace clippy are cheap enough to run locally.
+- **Do not** run `mbx nextest run`, `mbx nextest run --workspace`, or `just
+  quality-gate code` locally unless the user asks or CI is unavailable: they
+  run the whole suite (Windows CI takes ~7 min for the gate step alone).
+- **CI is the full-suite authority.** After pushing, run `just ci-watch`
+  (uses `GH_LEAS_ACTIONS` for the GitHub API) and report its verdict; a red
+  run is fixed before the task is called done. `GH_LEAS_ACTIONS` holds a
+  GitHub token with Actions read access; the recipe uses curl + jq (no `gh`).
+- **`leas-oracles`** is not in `default-members` and is never part of CI's
+  nextest. Run it (`mbx nextest run -p leas-oracles`) only when the change
+  touches the oracle crate or e2e rows, and say so in the summary.
+- `.config/nextest.toml` default profile stops at the first failure and
+  prints failures only; `--profile ci` runs all tests and reports every
+  failure. Pass `--no-fail-fast` locally when you need the full failure list
+  of one crate.
 
 ## Tool Restrictions
 - Use dedicated code-search/read/edit tools; never shell `grep`/`rg`/`awk`/`cat` for code search or display. Prefer scoped, exact edits over broad rewrites; never run destructive git commands on work you did not make.
@@ -106,7 +131,7 @@ tests, and the docs named in External References below.
 - Tests identical modulo literals are ONE `#[rstest]` table with named `#[case::…]` rows — never N near-identical `#[test]` fns. Every `#[case]`-supplied parameter must carry `#[case]` (a missing one makes rstest report "Wrong case signature" and silently drop the whole fn).
 - Perf labs and planner/timing probes are not tests: they live behind the crate's `perf-lab` feature as `#[cfg(all(test, feature = "perf-lab"))]` (the `test` term is required — a lab that drives test-only helpers and `tempfile` cannot compile in the lib unit), stay `#[ignore]`d, and print tables. Run one with `cargo nextest run -p <crate> --features perf-lab --run-ignored all <name>`.
 - Every hand-written crate opts into `[lints] workspace = true`. A crate without it is silently outside `pedantic`+`nursery`, generated code included (prost's `PartialEq`-without-`Eq` needs a scoped allow at the `include_proto!`).
-- `cargo nextest run` is the suite (default members; the dev-only `leas-oracles` is skipped). `--all-features` is clippy's surface, with `--exclude leas-oracles`. The real-core e2e rows live in `leas-oracles`: `cargo nextest run -p leas-oracles`; its `build.rs` fetches the pinned cores (override `$LEAS_CORE_BIN_DIR`, or `LEAS_ORACLES_SKIP_DOWNLOAD=1` for a compile check). The pins track each project's **newest release tag** (sing-box may be a pre-release); bumping them is `crates/leas-oracles/src/pins.rs` plus `just oracles-pins <xray> <singbox> <mihomo>`, then triage the reds — an upstream default change can red a whole transport (a `freedom` egress policy, a key-share requirement, a renamed config type), so read the core's own log (`LEAS_CORE_LOG=1`) before assuming the client is wrong. A red row whose scenario no pinned server can serve is a wrong expectation, not a client bug: check the upstream config surface first, then delete or `#[ignore]` the row with the upstream evidence in the reason, and move the client claim to a hermetic test.
+- `cargo nextest run` is the suite (default members; the dev-only `leas-oracles` is skipped) and is CI-owned — see [Testing](#testing). `--all-features` is clippy's surface, with `--exclude leas-oracles`. The real-core e2e rows live in `leas-oracles`: `cargo nextest run -p leas-oracles`; its `build.rs` fetches the pinned cores (override `$LEAS_CORE_BIN_DIR`, or `LEAS_ORACLES_SKIP_DOWNLOAD=1` for a compile check). The pins track each project's **newest release tag** (sing-box may be a pre-release); bumping them is `crates/leas-oracles/src/pins.rs` plus `just oracles-pins <xray> <singbox> <mihomo>`, then triage the reds — an upstream default change can red a whole transport (a `freedom` egress policy, a key-share requirement, a renamed config type), so read the core's own log (`LEAS_CORE_LOG=1`) before assuming the client is wrong. A red row whose scenario no pinned server can serve is a wrong expectation, not a client bug: check the upstream config surface first, then delete or `#[ignore]` the row with the upstream evidence in the reason, and move the client claim to a hermetic test.
 - The toolchain is pinned (`rust-toolchain.toml` = `1.100.1`); bump it deliberately (toolchain + lock + gates in one commit), never float. CI (`.github/workflows/`, mr-boxington action owns build caching): `code-linux` inside an `ubuntu:22.04` container (glibc 2.35 floor, the only glibc-targeted job) with mold via install-action selected by exact path (`MBX_LINKER=path:$(command -v ld.mold)`), `code-windows` on windows-2022 (system linker), `deps` on ubuntu-24.04 (hakari/deny/shear/outdated/audit + thirdparty INDEX freshness + tree scan). No proof-only builds, no MSRV job: workspace `rust-version` is declarative, the pinned gate is the real check.
 
 ## External References
