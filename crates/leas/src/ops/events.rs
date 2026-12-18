@@ -865,6 +865,11 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                     "tui::ops::compact",
                     &format!("DNS retry: {count} endpoint(s) dispatched"),
                 );
+                // The target Vec was allocated by the scan worker but dropped
+                // here on the UI thread; mi_collect is per-thread, so this
+                // releases only the UI-thread residual. The worker drops its
+                // scan-sized keys before sending (see spawn_dns_retry).
+                crate::alloc::job_boundary("maintenance-dns-retry");
             }
             CoreEvent::MaintenanceDone => {
                 state.log_trace("info", "tui::ops::compact", "DNS retry: complete");
@@ -874,6 +879,7 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                     state,
                     crate::ops::job_scheduler::TerminalEvent::MaintenanceDone,
                 );
+                crate::alloc::job_boundary("maintenance-done");
             }
             CoreEvent::TestTypeUpdate {
                 endpoint_id,

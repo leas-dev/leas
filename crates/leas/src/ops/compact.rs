@@ -542,8 +542,11 @@ pub fn spawn_compact(state: &mut AppState) {
                     return;
                 }
             };
-            let plan = plan_components(&db, &rows, live_endpoint).await;
+            let mut plan = plan_components(&db, &rows, live_endpoint).await;
             if plan.components.is_empty() {
+                drop(plan);
+                drop(rows);
+                crate::alloc::job_boundary("compact");
                 break;
             }
 
@@ -593,8 +596,12 @@ pub fn spawn_compact(state: &mut AppState) {
             }
             // The live row only ever lands in `skipped_live` — record the
             // refusals from every pass.
-            skipped_live.extend(plan.skipped_live);
+            let pass_skipped = std::mem::take(&mut plan.skipped_live);
+            skipped_live.extend(pass_skipped);
             total_merged += pass_merges;
+            drop(plan);
+            drop(rows);
+            crate::alloc::job_boundary("compact");
             if pass_merges == 0 {
                 break;
             }
@@ -694,6 +701,8 @@ pub fn spawn_dns_retry(state: &mut AppState) {
             }
         }
         name.total.store((keys.len() + solo) as u32, Relaxed);
+        drop(keys);
+        crate::alloc::job_boundary("maintenance-dns-retry");
         if let Some(tx) = &tx {
             let _ = tx.try_send(crate::types::CoreEvent::DnsRetryTargets { targets });
         }

@@ -177,13 +177,62 @@ struct XhttpEntry {
 
 #[derive(Default)]
 struct XhttpPool {
-    entries: std::sync::Mutex<std::collections::HashMap<String, XhttpEntry>>,
+    entries: parking_lot::Mutex<std::collections::HashMap<String, XhttpEntry>>,
 }
 
 /// Idle window for a pooled h2 connection (same order as the mux pool's).
 const XHTTP_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(16);
+const XHTTP_POOL_MAX_ENTRIES: usize = 64;
+const XHTTP_POOL_SWEEP: std::time::Duration = std::time::Duration::from_secs(60);
 
 static XHTTP_POOL: std::sync::LazyLock<XhttpPool> = std::sync::LazyLock::new(XhttpPool::default);
+static XHTTP_SWEEPER_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn ensure_xhttp_sweeper() {
+    if XHTTP_SWEEPER_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        XHTTP_SWEEPER_STARTED.store(false, std::sync::atomic::Ordering::Release);
+        return;
+    };
+    handle.spawn(async move {
+        struct SweeperGuard;
+        impl Drop for SweeperGuard {
+            fn drop(&mut self) {
+                XHTTP_SWEEPER_STARTED.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _guard = SweeperGuard;
+        let mut ticker = tokio::time::interval(XHTTP_POOL_SWEEP);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            sweep_xhttp(Instant::now());
+        }
+    });
+}
+
+fn trim_xhttp_entries(entries: &mut std::collections::HashMap<String, XhttpEntry>) {
+    while entries.len() > XHTTP_POOL_MAX_ENTRIES {
+        let Some(oldest) = entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        entries.remove(&oldest);
+    }
+}
+
+fn sweep_xhttp(now: Instant) {
+    let mut entries = XHTTP_POOL.entries.lock();
+    entries.retain(|_, entry| now.saturating_duration_since(entry.last_used) < XHTTP_POOL_IDLE);
+    trim_xhttp_entries(&mut entries);
+}
 
 /// The pool identity: the h2 connection's peer plus the TLS identity it
 /// authenticated (a different SNI/fingerprint is a different connection).
@@ -206,11 +255,9 @@ pub(crate) fn pooled(
     }
     let key = pool_key(ctx);
     let now = std::time::Instant::now();
-    let mut entries = XHTTP_POOL
-        .entries
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    entries.retain(|_, entry| now.duration_since(entry.last_used) < XHTTP_POOL_IDLE);
+    let mut entries = XHTTP_POOL.entries.lock();
+    entries.retain(|_, entry| now.saturating_duration_since(entry.last_used) < XHTTP_POOL_IDLE);
+    trim_xhttp_entries(&mut entries);
     let leased = if entries
         .get(&key)
         .is_some_and(|entry| entry.sender.is_closed())
@@ -237,26 +284,23 @@ fn register(ctx: &LinkContext, sender: hyper::client::conn::http2::SendRequest<R
     if !ctx.direct_hop || http_version(ctx.security()) != "2" {
         return;
     }
-    XHTTP_POOL
-        .entries
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            pool_key(ctx),
-            XhttpEntry {
-                sender,
-                last_used: std::time::Instant::now(),
-            },
-        );
+    ensure_xhttp_sweeper();
+    let now = std::time::Instant::now();
+    let mut entries = XHTTP_POOL.entries.lock();
+    entries.retain(|_, entry| now.saturating_duration_since(entry.last_used) < XHTTP_POOL_IDLE);
+    entries.insert(
+        pool_key(ctx),
+        XhttpEntry {
+            sender,
+            last_used: now,
+        },
+    );
+    trim_xhttp_entries(&mut entries);
 }
 
 /// Evict a pooled connection whose session failed (the sender is likely dead).
 fn forget(ctx: &LinkContext) {
-    XHTTP_POOL
-        .entries
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&pool_key(ctx));
+    XHTTP_POOL.entries.lock().remove(&pool_key(ctx));
 }
 
 /// Build one xhttp tunnel on a leased h2 sender.
@@ -1180,7 +1224,7 @@ async fn stream_up_h2_with(
         http::HeaderValue::from_static("application/grpc"),
     );
     let _resp = send_200(&mut sender, req, "xhttp stream-up POST").await?;
-    Ok(Box::new(XhttpStream::new(reader, wt)))
+    Ok(Box::new(XhttpStream::new_with_h2(reader, wt, sender)))
 }
 
 /// stream-up over h3: GET + POST streams on the one QUIC conn (the pipe
@@ -1251,7 +1295,7 @@ async fn stream_one_h2_with(
         http::HeaderValue::from_static("application/grpc"),
     );
     let resp = send_200(&mut sender, req, "xhttp stream-one").await?;
-    Ok(Box::new(XhttpStream::new(resp.reader, wt)))
+    Ok(Box::new(XhttpStream::new_with_h2(resp.reader, wt, sender)))
 }
 
 /// stream-one over h3: the single full-duplex request on one QUIC stream
@@ -1294,6 +1338,9 @@ pub struct XhttpStream<R> {
     /// An in-flight channel send (the channel was full when kicked).
     flushing: Option<PendingSend>,
     write_scratch: super::WriteScratch,
+    /// Stream-one/up h2 requests are the only handle on their connection;
+    /// hold a sender clone so pool eviction cannot end an active session.
+    _h2_sender: Option<hyper::client::conn::http2::SendRequest<ReqBody>>,
 }
 
 impl<R> XhttpStream<R> {
@@ -1304,7 +1351,19 @@ impl<R> XhttpStream<R> {
             tx,
             flushing: None,
             write_scratch: super::WriteScratch::new(),
+            _h2_sender: None,
         }
+    }
+
+    #[must_use]
+    fn new_with_h2(
+        reader: R,
+        tx: mpsc::Sender<Bytes>,
+        sender: hyper::client::conn::http2::SendRequest<ReqBody>,
+    ) -> Self {
+        let mut stream = Self::new(reader, tx);
+        stream._h2_sender = Some(sender);
+        stream
     }
 
     /// Drive the in-flight send to completion. `Pending` = the channel is
@@ -3097,6 +3156,43 @@ mod pool_tests {
         forget(&ctx);
         server.abort();
         dummy.abort();
+    }
+
+    #[tokio::test]
+    async fn pool_caps_entries_and_sweeps_idle_without_lease() {
+        const BASE: u16 = 45900;
+        let (client, server) = duplex(1 << 20);
+        let handshakes = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn(serve(server, Arc::clone(&handshakes)));
+        let sender = h2_client_with(Box::new(client), None)
+            .await
+            .expect("h2 sender");
+        for port in BASE..BASE + 65 {
+            forget(&ctx(port));
+        }
+        for port in BASE..BASE + 65 {
+            register(&ctx(port), sender.clone());
+        }
+        assert!(
+            XHTTP_POOL.entries.lock().len() <= XHTTP_POOL_MAX_ENTRIES,
+            "the pool cap bounds retained h2 connections"
+        );
+        {
+            let old = Instant::now() - XHTTP_POOL_IDLE - Duration::from_secs(1);
+            let mut entries = XHTTP_POOL.entries.lock();
+            for entry in entries.values_mut() {
+                entry.last_used = old;
+            }
+        }
+        sweep_xhttp(Instant::now());
+        assert!(
+            XHTTP_POOL.entries.lock().is_empty(),
+            "the idle sweeper removes entries without waiting for a later lease"
+        );
+        for port in BASE..BASE + 65 {
+            forget(&ctx(port));
+        }
+        server.abort();
     }
 
     #[tokio::test]

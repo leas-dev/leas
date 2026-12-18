@@ -11,8 +11,8 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use leas_proto::proto_spec::{ProtocolConfig, WireguardConfig};
@@ -30,6 +30,9 @@ use blake2::Digest as _;
 
 /// A device with no flow and no use for this long is dropped.
 const IDLE_TEARDOWN: Duration = Duration::from_secs(300);
+/// Maximum retained devices; inactive entries above this are evicted first.
+const MAX_DEVICES: usize = 32;
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// The default inner MTU when the config names none (`inject_singbox`'s value).
 const DEFAULT_MTU: usize = 1420;
 /// The tunnel MTU floor (IPv6 minimum, what WARP paths survive).
@@ -59,8 +62,35 @@ struct WgDevice {
     last_used: AtomicU64,
 }
 
-static POOL: LazyLock<Mutex<HashMap<WgKey, Arc<WgDevice>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static POOL: LazyLock<parking_lot::Mutex<HashMap<WgKey, Arc<WgDevice>>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+static SWEEPER_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn ensure_sweeper() {
+    if SWEEPER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        SWEEPER_STARTED.store(false, Ordering::Release);
+        return;
+    };
+    handle.spawn(async move {
+        struct SweeperGuard;
+        impl Drop for SweeperGuard {
+            fn drop(&mut self) {
+                SWEEPER_STARTED.store(false, Ordering::Release);
+            }
+        }
+        let _guard = SweeperGuard;
+        let mut ticker = tokio::time::interval(SWEEP_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            sweep_at(unix_secs(), MAX_DEVICES);
+        }
+    });
+}
 
 /// Dial `target` through the profile's `WireGuard` device.
 pub async fn open(
@@ -116,9 +146,10 @@ async fn device_for(
 ) -> Result<Arc<WgDevice>, NativeError> {
     let server = server_addr(proxy).await?;
     let key = pool_key(server, config)?;
+    ensure_sweeper();
     sweep();
     let existing = {
-        let mut pool = POOL.lock().expect("wireguard pool lock");
+        let mut pool = POOL.lock();
         match pool.get(&key) {
             Some(device) if device.stack.handle.cmd.is_closed() => {
                 // The driver exited (fatal handshake / link error): keeping it
@@ -138,7 +169,10 @@ async fn device_for(
     }
     let device = Arc::new(build(server, config).await?);
     let entry = {
-        let mut pool = POOL.lock().expect("wireguard pool lock");
+        let mut pool = POOL.lock();
+        if !pool.contains_key(&key) {
+            evict_to_cap(&mut pool, MAX_DEVICES.saturating_sub(1), Some(&key));
+        }
         pool.entry(key)
             .or_insert_with(|| Arc::clone(&device))
             .clone()
@@ -147,16 +181,49 @@ async fn device_for(
     Ok(entry)
 }
 
+fn retained(now: u64, last_used: u64, active: bool) -> bool {
+    active || now.saturating_sub(last_used) < IDLE_TEARDOWN.as_secs()
+}
+
+fn is_active(device: &Arc<WgDevice>) -> bool {
+    Arc::strong_count(&device.stack) > 1 || Arc::strong_count(device) > 1
+}
+
+/// Remove oldest inactive entries until the map is within `cap`, never
+/// evicting active flows or `keep`.
+fn evict_to_cap(pool: &mut HashMap<WgKey, Arc<WgDevice>>, cap: usize, keep: Option<&WgKey>) {
+    while pool.len() > cap {
+        let victim = pool
+            .iter()
+            .filter_map(|(key, device)| {
+                if keep.is_some_and(|keep| keep == key) || is_active(device) {
+                    return None;
+                }
+                Some((device.last_used.load(Ordering::Relaxed), key.clone()))
+            })
+            .min_by_key(|(last_used, _)| *last_used)
+            .map(|(_, key)| key);
+        let Some(victim) = victim else {
+            break;
+        };
+        pool.remove(&victim);
+    }
+}
+
 /// Drop every device no flow holds and nobody used recently.
 fn sweep() {
-    let now = unix_secs();
-    let mut pool = POOL.lock().expect("wireguard pool lock");
+    sweep_at(unix_secs(), MAX_DEVICES);
+}
+
+fn sweep_at(now: u64, max_devices: usize) {
+    let mut pool = POOL.lock();
     pool.retain(|_, device| {
-        let idle = now.saturating_sub(device.last_used.load(Ordering::Relaxed));
+        let last_used = device.last_used.load(Ordering::Relaxed);
         // One strong reference means only the pool (a live flow's guard adds
         // one, and the device's own field is inside the counted value).
-        Arc::strong_count(&device.stack) > 1 || idle < IDLE_TEARDOWN.as_secs()
+        retained(now, last_used, is_active(device))
     });
+    evict_to_cap(&mut pool, max_devices, None);
 }
 
 fn unix_secs() -> u64 {
@@ -417,9 +484,99 @@ fn pick_family(ips: &[IpAddr], families: (bool, bool)) -> Option<IpAddr> {
 
 #[cfg(test)]
 mod tests {
-    use super::{mtu_of, parse_addresses, pick_family, reserved_of};
+    use super::{
+        IDLE_TEARDOWN, MAX_DEVICES, POOL, WgDevice, WgKey, mtu_of, parse_addresses, pick_family,
+        reserved_of, sweep_at,
+    };
+    use crate::protocol::wireguard::stack::{PacketLink, StackConfig, WgStack};
     use leas_proto::proto_spec::WireguardConfig;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
+
+    struct IdleLink;
+
+    impl PacketLink for IdleLink {
+        async fn recv(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            Ok(0)
+        }
+
+        async fn send(&mut self, _packet: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_key(id: u8) -> WgKey {
+        WgKey {
+            server: SocketAddr::from(([127, 0, 0, 1], 1)),
+            peer: [id; 32],
+            secret_hash: [id; 32],
+            psk_hash: [0; 32],
+            address: format!("172.16.0.{id}"),
+            mtu: 1420,
+            reserved: [0; 3],
+            dns: String::new(),
+        }
+    }
+
+    fn test_device(last_used: u64) -> Arc<WgDevice> {
+        let stack = Arc::new(
+            WgStack::start(
+                IdleLink,
+                StackConfig::new(vec!["10.66.0.2/32".parse().expect("cidr")], 1420),
+            )
+            .expect("stack"),
+        );
+        Arc::new(WgDevice {
+            stack,
+            dns: None,
+            families: (true, true),
+            last_used: AtomicU64::new(last_used),
+        })
+    }
+
+    #[tokio::test]
+    async fn sweep_drops_idle_retains_active_and_enforces_cap() {
+        let now = 1_000_000u64;
+        let old = now.saturating_sub(IDLE_TEARDOWN.as_secs() + 1);
+        let active = test_device(old);
+        let active_guard = Arc::clone(&active.stack);
+        let idle = test_device(old);
+        {
+            let mut pool = POOL.lock();
+            pool.clear();
+            pool.insert(test_key(1), active);
+            pool.insert(test_key(2), idle);
+        }
+        sweep_at(now, MAX_DEVICES);
+        {
+            let pool = POOL.lock();
+            assert!(pool.contains_key(&test_key(1)), "active flow is retained");
+            assert!(
+                !pool.contains_key(&test_key(2)),
+                "idle device with no flow is dropped"
+            );
+        }
+        {
+            let mut pool = POOL.lock();
+            for id in 10..(10 + MAX_DEVICES as u8 + 2) {
+                pool.insert(test_key(id), test_device(now));
+            }
+        }
+        sweep_at(now, MAX_DEVICES);
+        {
+            let pool = POOL.lock();
+            assert!(pool.len() <= MAX_DEVICES, "cap is enforced");
+            assert!(
+                pool.contains_key(&test_key(1)),
+                "cap eviction never cuts an active flow"
+            );
+        }
+        POOL.lock().clear();
+        drop(active_guard);
+    }
 
     fn config() -> WireguardConfig {
         WireguardConfig {
