@@ -15,20 +15,36 @@ pub struct SysStats {
     pub uptime: u32,      // seconds since core start
 }
 
+/// Zero-allocation `Display` form of [`format_bytes`] for render buffers.
+#[derive(Debug, Clone, Copy)]
+pub struct BytesDisplay(pub i64);
+
+impl std::fmt::Display for BytesDisplay {
+    // Display only: lossy above 2^53 bytes (8 PiB) is acceptable for a human-readable size.
+    #[allow(clippy::cast_precision_loss)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
+        let mut b = self.0 as f64;
+        for unit in UNITS {
+            if b < 1024.0 {
+                return write!(f, "{b:.1} {unit}");
+            }
+            b /= 1024.0;
+        }
+        write!(f, "{b:.1} PB")
+    }
+}
+
+/// Allocation-free formatter for `format_bytes`.
+#[must_use]
+pub const fn format_bytes_display(bytes: i64) -> BytesDisplay {
+    BytesDisplay(bytes)
+}
+
 /// Format bytes to human-readable string (B/KB/MB/GB/TB/PB).
 #[must_use]
-// Display only: lossy above 2^53 bytes (8 PiB) is acceptable for a human-readable size.
-#[allow(clippy::cast_precision_loss)]
 pub fn format_bytes(bytes: i64) -> String {
-    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
-    let mut b = bytes as f64;
-    for unit in UNITS {
-        if b < 1024.0 {
-            return format!("{b:.1} {unit}");
-        }
-        b /= 1024.0;
-    }
-    format!("{b:.1} PB")
+    format!("{}", BytesDisplay(bytes))
 }
 
 /// Format uptime seconds to human-readable string.

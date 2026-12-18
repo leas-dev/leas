@@ -10,7 +10,7 @@
 //! DISPLAY cache that lags (spec D24) — and renders `—` when the entry is
 //! absent. It never triggers a background fill.
 
-use leas_core::format_bytes;
+use leas_core::format_bytes_display;
 use leas_db::models::LinkDomain;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -155,7 +155,7 @@ fn render_facts_stacked(frame: &mut Frame, area: Rect, state: &AppState, theme: 
 /// The left column: the `Server` group.
 fn render_server(frame: &mut Frame, area: Rect, state: &AppState, theme: &opaline::Theme) {
     let row = state.filtered_profiles().nth(state.selected_index);
-    let mut lines: Vec<Line> = Vec::new();
+    let mut lines: Vec<Line> = Vec::with_capacity(5);
 
     lines.push(group_header("Server", theme));
     // Hoisted above the match: the pushed lines borrow these buffers and the
@@ -200,7 +200,7 @@ fn render_server(frame: &mut Frame, area: Rect, state: &AppState, theme: &opalin
 /// and the last error when one is stored.
 fn render_link(frame: &mut Frame, area: Rect, state: &AppState, theme: &opaline::Theme) {
     let row = state.filtered_profiles().nth(state.selected_index);
-    let mut lines: Vec<Line> = Vec::new();
+    let mut lines: Vec<Line> = Vec::with_capacity(20);
 
     lines.push(group_header("Link", theme));
     let Some(row) = row else {
@@ -297,8 +297,8 @@ fn render_link(frame: &mut Frame, area: Rect, state: &AppState, theme: &opaline:
     let mut traffic_buf = FmtBuf::<48>::default();
     let traffic = traffic_buf.put(format_args!(
         "↑{} ↓{}",
-        format_bytes(link.traffic.today_up),
-        format_bytes(link.traffic.today_down),
+        format_bytes_display(link.traffic.today_up),
+        format_bytes_display(link.traffic.today_down),
     ));
     lines.push(field("Traffic", traffic, theme));
 
@@ -438,7 +438,7 @@ fn write_epoch(secs: i64, buf: &mut FmtBuf<24>) -> &str {
 /// subset) are separated so the reader cannot add the second into the first
 /// (spec D28).
 fn render_aggregates(frame: &mut Frame, area: Rect, state: &AppState, theme: &opaline::Theme) {
-    let mut lines: Vec<Line> = Vec::new();
+    let mut lines: Vec<Line> = Vec::with_capacity(12);
 
     let Some(cache) = &state.aggregates else {
         lines.push(Line::from(Span::styled(
@@ -520,16 +520,16 @@ fn render_aggregates(frame: &mut Frame, area: Rect, state: &AppState, theme: &op
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn view_label(state: &AppState) -> String {
+fn view_label(state: &AppState) -> std::borrow::Cow<'_, str> {
     let view = match state.purgatory_view {
         LinkDomain::Active => "Active",
         LinkDomain::Purgatory => "Purgatory",
         LinkDomain::All => "All",
     };
     if state.search_query.is_empty() {
-        view.to_string()
+        std::borrow::Cow::Borrowed(view)
     } else {
-        format!("{view} / {}", state.search_query)
+        std::borrow::Cow::Owned(format!("{view} / {}", state.search_query))
     }
 }
 

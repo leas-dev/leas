@@ -22,6 +22,7 @@ use leas_db::models::{EndpointId, EndpointRow, LinkDomain, Protocol, ProtocolId}
 use leas_db::profiles_query::PageSort;
 use leas_proto::proto_spec::common::TransportConfig;
 use leas_proto::proto_spec::{ProtocolConfig, SecurityType};
+use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -47,6 +48,73 @@ const MAX_PASSES: usize = 5;
 /// arrive instead of collecting the page — `load_all_rows` below keeps the
 /// whole table for the merge planner, while the DNS retry filters page by page
 /// (holding all 80k+ rows for its whole lookup wait measured ~197 MB live).
+struct AllRowsScan<'a> {
+    db: &'a Arc<leas_db::Database>,
+    load: crate::ops::profiles::ProfilesLoad,
+    scan: Option<&'a crate::types::PhaseMeters>,
+    offset: usize,
+    finished: bool,
+}
+
+impl<'a> AllRowsScan<'a> {
+    async fn new(
+        db: &'a Arc<leas_db::Database>,
+        purgatory_ttl_secs: i64,
+        error_ttl_hours: Option<i64>,
+        scan: Option<&'a crate::types::PhaseMeters>,
+    ) -> Result<Self, leas_db::DatabaseError> {
+        let load = crate::ops::profiles::ProfilesLoad {
+            // The command walks the WHOLE table regardless of the tab's view or
+            // the user's search — unfiltered by definition.
+            view: LinkDomain::All,
+            purgatory_ttl_secs,
+            error_ttl_hours,
+            search: None,
+            sort: PageSort::Test,
+            ascending: true,
+            offset: 0,
+            limit: SCAN_PAGE_SIZE,
+            group_id: None,
+            state: leas_linkstate::StateMask::ALL,
+        };
+        // The error-TTL sweep runs ONCE per walk, not once per page (issue 127):
+        // a page loop over an 80k table repeated the two scans 16 times, and a
+        // maintenance scan renders nothing the sweep protects.
+        crate::ops::profiles::clear_expired_errors(db, load.error_ttl_hours).await;
+        Ok(Self {
+            db,
+            load,
+            scan,
+            offset: 0,
+            finished: false,
+        })
+    }
+
+    async fn next_page(&mut self) -> Result<Option<Vec<EndpointRow>>, leas_db::DatabaseError> {
+        if self.finished {
+            return Ok(None);
+        }
+        self.load.offset = self.offset;
+        let (page, meta) =
+            crate::ops::profiles::load_profiles_page_only(self.db, &self.load).await?;
+        let count = page.len();
+        if count == 0 {
+            self.finished = true;
+            return Ok(None);
+        }
+        if let Some(scan) = self.scan {
+            scan.total.store(meta.total as u32, Ordering::Relaxed);
+            scan.done
+                .store((self.offset + count) as u32, Ordering::Relaxed);
+        }
+        self.offset += count;
+        if self.offset >= meta.total as usize {
+            self.finished = true;
+        }
+        Ok(Some(page))
+    }
+}
+
 async fn walk_all_rows<F>(
     db: &Arc<leas_db::Database>,
     purgatory_ttl_secs: i64,
@@ -57,43 +125,9 @@ async fn walk_all_rows<F>(
 where
     F: FnMut(Vec<EndpointRow>),
 {
-    let mut load = crate::ops::profiles::ProfilesLoad {
-        // The command walks the WHOLE table regardless of the tab's view or
-        // the user's search — unfiltered by definition.
-        view: LinkDomain::All,
-        purgatory_ttl_secs,
-        error_ttl_hours,
-        search: None,
-        sort: PageSort::Test,
-        ascending: true,
-        offset: 0,
-        limit: SCAN_PAGE_SIZE,
-        group_id: None,
-        state: leas_linkstate::StateMask::ALL,
-    };
-
-    // The error-TTL sweep runs ONCE per walk, not once per page (issue 127):
-    // a page loop over an 80k table repeated the two scans 16 times, and a
-    // maintenance scan renders nothing the sweep protects.
-    crate::ops::profiles::clear_expired_errors(db, load.error_ttl_hours).await;
-    let mut offset = 0usize;
-    loop {
-        load.offset = offset;
-        let (page, meta) = crate::ops::profiles::load_profiles_page_only(db, &load).await?;
-        let count = page.len();
-        if count == 0 {
-            break;
-        }
-        if let Some(scan) = scan {
-            scan.total.store(meta.total as u32, Ordering::Relaxed);
-            scan.done.store((offset + count) as u32, Ordering::Relaxed);
-        }
-        let done = offset + count >= meta.total as usize;
+    let mut scan = AllRowsScan::new(db, purgatory_ttl_secs, error_ttl_hours, scan).await?;
+    while let Some(page) = scan.next_page().await? {
         sink(page);
-        offset += count;
-        if done {
-            break;
-        }
     }
     Ok(())
 }
@@ -137,23 +171,254 @@ fn compact_row_from_endpoint_row(row: EndpointRow) -> CompactRow {
     }
 }
 
-async fn load_compact_rows(
-    db: &Arc<leas_db::Database>,
-    purgatory_ttl_secs: i64,
-    error_ttl_hours: Option<i64>,
-    scan: Option<&crate::types::PhaseMeters>,
-) -> Result<Vec<CompactRow>, leas_db::DatabaseError> {
-    let mut rows = Vec::new();
-    walk_all_rows(db, purgatory_ttl_secs, error_ttl_hours, scan, |page| {
-        for row in page {
-            if row.resolved_ips.is_empty() {
-                continue;
-            }
-            rows.push(compact_row_from_endpoint_row(row));
+/// The minimal identity facts retained for a row that actually overlaps
+/// another candidate. The scan page itself is dropped after each page, so the
+/// planner never holds the whole table's hosts/addresses/link lists.
+#[derive(Clone)]
+struct CandidateRow {
+    is_dns: bool,
+    host: String,
+    loaded_protocols: Option<Vec<(i64, Protocol)>>,
+}
+
+impl CandidateRow {
+    fn from_compact(row: CompactRow) -> Self {
+        Self {
+            is_dns: row.is_dns,
+            host: row.host,
+            loaded_protocols: row.loaded_protocols,
         }
-    })
-    .await?;
-    Ok(rows)
+    }
+}
+
+/// Incremental union-find over scanned rows. It indexes only
+/// `(protocol_id, port, ip)` addresses; a row's full fields are discarded after
+/// its page unless it becomes a collision candidate (or the in-memory test
+/// fixture already carries loaded configs).
+struct ComponentPlanner<'a> {
+    db: &'a Arc<leas_db::Database>,
+    live_endpoint: Option<i64>,
+    parent: Vec<usize>,
+    ids: Vec<EndpointId>,
+    is_dns: Vec<bool>,
+    index_by_id: HashMap<EndpointId, usize>,
+    groups: HashMap<(i64, u16, std::net::IpAddr), SmallVec<[usize; 1]>>,
+    candidates: HashMap<EndpointId, CandidateRow>,
+    identities: HashMap<(EndpointId, i64), Option<WireId>>,
+}
+
+impl<'a> ComponentPlanner<'a> {
+    fn new(db: &'a Arc<leas_db::Database>, live_endpoint: Option<i64>) -> Self {
+        Self {
+            db,
+            live_endpoint,
+            parent: Vec::new(),
+            ids: Vec::new(),
+            is_dns: Vec::new(),
+            index_by_id: HashMap::new(),
+            groups: HashMap::new(),
+            candidates: HashMap::new(),
+            identities: HashMap::new(),
+        }
+    }
+
+    fn intern(&mut self, id: EndpointId, is_dns: bool) -> usize {
+        if let Some(&idx) = self.index_by_id.get(&id) {
+            return idx;
+        }
+        let idx = self.ids.len();
+        self.ids.push(id);
+        self.is_dns.push(is_dns);
+        self.parent.push(idx);
+        self.index_by_id.insert(id, idx);
+        idx
+    }
+
+    fn find(&mut self, mut idx: usize) -> usize {
+        while self.parent[idx] != idx {
+            self.parent[idx] = self.parent[self.parent[idx]];
+            idx = self.parent[idx];
+        }
+        idx
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra != rb {
+            self.parent[rb.max(ra)] = ra.min(rb);
+        }
+    }
+
+    async fn candidate_for(&mut self, idx: usize) -> Option<CandidateRow> {
+        let id = self.ids[idx];
+        if let Some(candidate) = self.candidates.get(&id) {
+            return Some(candidate.clone());
+        }
+        let row = self
+            .db
+            .load_page_rows(&[id], LinkDomain::All)
+            .await
+            .ok()?
+            .into_iter()
+            .next()?;
+        let candidate = CandidateRow::from_compact(compact_row_from_endpoint_row(row));
+        self.candidates.insert(id, candidate.clone());
+        Some(candidate)
+    }
+
+    async fn identity_for(
+        &mut self,
+        idx: usize,
+        pid: i64,
+        configs: &mut HashMap<i64, Option<Arc<Protocol>>>,
+    ) -> Option<WireId> {
+        let id = self.ids[idx];
+        if let Some(identity) = self.identities.get(&(id, pid)) {
+            return identity.clone();
+        }
+        let Some(candidate) = self.candidate_for(idx).await else {
+            self.identities.insert((id, pid), None);
+            return None;
+        };
+        let db = self.db;
+        let identity = wire_identity_candidate(db, &candidate, pid, configs).await;
+        self.identities.insert((id, pid), identity.clone());
+        identity
+    }
+
+    async fn add_row(
+        &mut self,
+        row: CompactRow,
+        configs: &mut HashMap<i64, Option<Arc<Protocol>>>,
+    ) {
+        if row.resolved_ips.is_empty() || row.protocol_ids.is_empty() {
+            return;
+        }
+        let CompactRow {
+            id,
+            is_dns,
+            port,
+            host,
+            resolved_ips,
+            mut protocol_ids,
+            loaded_protocols,
+        } = row;
+        protocol_ids.sort_unstable();
+        protocol_ids.dedup();
+        let idx = self.intern(id, is_dns);
+        let candidate = CandidateRow {
+            is_dns,
+            host,
+            loaded_protocols,
+        };
+        let load_candidate = candidate.loaded_protocols.is_some();
+        for pid in protocol_ids {
+            let mut has_prior = false;
+            for ip in &resolved_ips {
+                if self
+                    .groups
+                    .get(&(pid, port, *ip))
+                    .is_some_and(|members| members.iter().any(|&member| member != idx))
+                {
+                    has_prior = true;
+                    break;
+                }
+            }
+            let current_identity = if has_prior {
+                let identity = wire_identity_candidate(self.db, &candidate, pid, configs).await;
+                self.identities.insert((id, pid), identity.clone());
+                identity
+            } else {
+                None
+            };
+            for ip in &resolved_ips {
+                let prior: SmallVec<[usize; 1]> = self
+                    .groups
+                    .get(&(pid, port, *ip))
+                    .cloned()
+                    .unwrap_or_default();
+                for prior_idx in prior {
+                    if prior_idx == idx {
+                        continue;
+                    }
+                    if current_identity.is_some() {
+                        let prior_identity = self.identity_for(prior_idx, pid, configs).await;
+                        if current_identity == prior_identity {
+                            self.union(idx, prior_idx);
+                        }
+                    }
+                }
+                let members = self.groups.entry((pid, port, *ip)).or_default();
+                if !members.contains(&idx) {
+                    members.push(idx);
+                }
+            }
+        }
+        if load_candidate {
+            self.candidates.insert(id, candidate);
+        }
+    }
+
+    fn finish(self) -> Plan {
+        let n = self.ids.len();
+        let mut counts = vec![0u32; n];
+        for idx in 0..n {
+            let mut root = idx;
+            while self.parent[root] != root {
+                root = self.parent[root];
+            }
+            counts[root] += 1;
+        }
+        let mut by_root: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (root, &count) in counts.iter().enumerate() {
+            if count >= 2 {
+                by_root.insert(root, Vec::with_capacity(count as usize));
+            }
+        }
+        for idx in 0..n {
+            let mut root = idx;
+            while self.parent[root] != root {
+                root = self.parent[root];
+            }
+            if let Some(members) = by_root.get_mut(&root) {
+                members.push(idx);
+            }
+        }
+        let mut plan = Plan {
+            components: Vec::new(),
+            skipped_live: Vec::new(),
+        };
+        for members in by_root.values() {
+            let mut survivor = members[0];
+            for &m in &members[1..] {
+                let picked = leas_db::merge::pick_survivor(
+                    self.ids[survivor],
+                    self.is_dns[survivor],
+                    self.ids[m],
+                    self.is_dns[m],
+                );
+                if picked == leas_db::merge::Survivor::Right {
+                    survivor = m;
+                }
+            }
+            let mut absorbed = Vec::new();
+            for &m in members.iter().filter(|&&m| m != survivor) {
+                let id = self.ids[m];
+                if Some(id.get()) == self.live_endpoint {
+                    plan.skipped_live.push(id);
+                } else {
+                    absorbed.push(id);
+                }
+            }
+            if !absorbed.is_empty() {
+                plan.components.push(Component {
+                    survivor: self.ids[survivor],
+                    absorbed,
+                });
+            }
+        }
+        plan
+    }
 }
 
 /// The active protocol's SNI for a row, for the resolve dispatch.
@@ -254,9 +519,9 @@ fn transport_wire_host(config: &ProtocolConfig, endpoint_host: &str) -> Option<S
 
 /// Derive one link's wire identity, loading the protocol config only for the
 /// candidate members the planner is actually comparing.
-async fn wire_identity(
+async fn wire_identity_candidate(
     db: &Arc<leas_db::Database>,
-    row: &CompactRow,
+    candidate: &CandidateRow,
     pid: i64,
     configs: &mut HashMap<i64, Option<Arc<Protocol>>>,
 ) -> Option<WireId> {
@@ -264,7 +529,7 @@ async fn wire_identity(
     let loaded = match configs.entry(pid) {
         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut().clone(),
         std::collections::hash_map::Entry::Vacant(entry) => {
-            let in_row = row.loaded_protocols.as_ref().and_then(|loaded| {
+            let in_row = candidate.loaded_protocols.as_ref().and_then(|loaded| {
                 loaded
                     .iter()
                     .find(|(id, _)| *id == pid)
@@ -288,7 +553,7 @@ async fn wire_identity(
         return None;
     }
     let config = &protocol.config.get().0;
-    let endpoint_host = &row.host;
+    let endpoint_host = &candidate.host;
     // TLS: the stated SNI, else a DNS endpoint's own name (an IP literal sends
     // no SNI extension). A plugin owns its own rule through the same
     // `extract_sni` owner, and returns nothing when it has no TLS session.
@@ -306,7 +571,7 @@ async fn wire_identity(
             // own name, an IP literal presents none (no SNI extension). A
             // STATED SNI survives on both, so an IP row with `sni=edge.example`
             // keeps the same wire identity as the DNS row stating it.
-            .filter(|s| row.is_dns || s != endpoint_host)
+            .filter(|s| candidate.is_dns || s != endpoint_host)
     } else {
         None
     };
@@ -323,114 +588,18 @@ async fn wire_identity(
 /// matches (issue 126) into a connected component, so a chain of aliases
 /// (A≈B, B≈C) collapses in one run instead of leaving C behind after B was
 /// absorbed.
+#[cfg(test)]
 async fn plan_components(
     db: &Arc<leas_db::Database>,
-    rows: &[CompactRow],
+    rows: Vec<CompactRow>,
     live_endpoint: Option<i64>,
 ) -> Plan {
-    // Union-find over row indexes; edges are address overlaps.
-    const fn find(parent: &[usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            x = parent[x];
-        }
-        x
-    }
-    let mut groups: HashMap<(i64, u16), Vec<usize>> = HashMap::new();
-    for (idx, row) in rows.iter().enumerate() {
-        for pid in row.protocol_ids.iter().copied() {
-            groups.entry((pid, row.port)).or_default().push(idx);
-        }
-    }
-
-    let mut parent: Vec<usize> = (0..rows.len()).collect();
-    // Config/identity cache for the candidate pairs only: a group of one row
-    // costs nothing, and an identity is computed once per (row, protocol).
+    let mut planner = ComponentPlanner::new(db, live_endpoint);
     let mut configs: HashMap<i64, Option<Arc<Protocol>>> = HashMap::new();
-    let mut identities: HashMap<(usize, i64), Option<WireId>> = HashMap::new();
-    for (&(pid, _port), members) in &groups {
-        for (a_pos, &i) in members.iter().enumerate() {
-            for &j in &members[a_pos + 1..] {
-                let (row_i, row_j) = (&rows[i], &rows[j]);
-                if !row_i
-                    .resolved_ips
-                    .iter()
-                    .any(|ip| row_j.resolved_ips.contains(ip))
-                {
-                    continue;
-                }
-                for row_idx in [i, j] {
-                    match identities.entry((row_idx, pid)) {
-                        std::collections::hash_map::Entry::Occupied(entry) => {
-                            entry.into_mut();
-                        }
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            let id = wire_identity(db, &rows[row_idx], pid, &mut configs).await;
-                            entry.insert(id);
-                        }
-                    }
-                }
-                let id_i = identities.get(&(i, pid)).cloned().flatten();
-                let id_j = identities.get(&(j, pid)).cloned().flatten();
-                // Equal wire identity (including "both nameless") merges; an
-                // unknown side or a differing name never does (issue 126).
-                if id_i.is_none() || id_i != id_j {
-                    continue;
-                }
-                let (ra, rb) = (find(&parent, i), find(&parent, j));
-                if ra != rb {
-                    parent[rb.max(ra)] = ra.min(rb);
-                }
-            }
-        }
+    for row in rows {
+        planner.add_row(row, &mut configs).await;
     }
-
-    // Assemble components: per root, pick the survivor and collect absorbed.
-    let mut by_root: HashMap<usize, Vec<usize>> = HashMap::new();
-    for idx in 0..rows.len() {
-        by_root.entry(find(&parent, idx)).or_default().push(idx);
-    }
-
-    let mut plan = Plan {
-        components: Vec::new(),
-        skipped_live: Vec::new(),
-    };
-    for members in by_root.values() {
-        if members.len() < 2 {
-            continue;
-        }
-        // Survivor: DNS host over IP-literal, else the lower endpoint id —
-        // `pick_survivor` folded over the members.
-        let mut survivor = members[0];
-        for &m in &members[1..] {
-            let picked = leas_db::merge::pick_survivor(
-                rows[survivor].id,
-                rows[survivor].is_dns,
-                rows[m].id,
-                rows[m].is_dns,
-            );
-            if picked == leas_db::merge::Survivor::Right {
-                survivor = m;
-            }
-        }
-        let mut absorbed = Vec::new();
-        for m in members.iter().copied().filter(|&m| m != survivor) {
-            let id = rows[m].id;
-            // The endpoint the user is CONNECTED through must never be
-            // absorbed: its row is live traffic.
-            if Some(id.get()) == live_endpoint {
-                plan.skipped_live.push(id);
-            } else {
-                absorbed.push(id);
-            }
-        }
-        if !absorbed.is_empty() {
-            plan.components.push(Component {
-                survivor: rows[survivor].id,
-                absorbed,
-            });
-        }
-    }
-    plan
+    planner.finish()
 }
 
 /// Flush the write-behind drivers, then drain everything staged for the
@@ -528,24 +697,39 @@ pub fn spawn_compact(state: &mut AppState) {
         let mut skipped_live: Vec<EndpointId> = Vec::new();
         let mut pass_merges;
         for _ in 0..MAX_PASSES {
-            let rows = match load_compact_rows(
-                &db,
-                purgatory_ttl_secs,
-                error_ttl_hours,
-                Some(scan.as_ref()),
-            )
+            let plan = match async {
+                let mut rows_scan = AllRowsScan::new(
+                    &db,
+                    purgatory_ttl_secs,
+                    error_ttl_hours,
+                    Some(scan.as_ref()),
+                )
+                .await?;
+                let mut planner = ComponentPlanner::new(&db, live_endpoint);
+                let mut configs: HashMap<i64, Option<Arc<Protocol>>> = HashMap::new();
+                while let Some(page) = rows_scan.next_page().await? {
+                    for row in page {
+                        if row.resolved_ips.is_empty() {
+                            continue;
+                        }
+                        planner
+                            .add_row(compact_row_from_endpoint_row(row), &mut configs)
+                            .await;
+                    }
+                }
+                Ok::<Plan, leas_db::DatabaseError>(planner.finish())
+            }
             .await
             {
-                Ok(rows) => rows,
+                Ok(plan) => plan,
                 Err(e) => {
                     send(0, format!("Compact scan failed: {e}"));
                     return;
                 }
             };
-            let mut plan = plan_components(&db, &rows, live_endpoint).await;
+            let mut plan = plan;
             if plan.components.is_empty() {
                 drop(plan);
-                drop(rows);
                 crate::alloc::job_boundary("compact");
                 break;
             }
@@ -600,7 +784,6 @@ pub fn spawn_compact(state: &mut AppState) {
             skipped_live.extend(pass_skipped);
             total_merged += pass_merges;
             drop(plan);
-            drop(rows);
             crate::alloc::job_boundary("compact");
             if pass_merges == 0 {
                 break;
@@ -910,6 +1093,83 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn streaming_planner_merges_rows_added_separately() {
+        let state = test_state(vec![]).await;
+        let mut planner = ComponentPlanner::new(&state.db, None);
+        let mut configs = HashMap::new();
+        let rows = [
+            wire_row(
+                1,
+                1001,
+                "a.example",
+                Some("edge.example"),
+                tls_vless(Some("edge.example")),
+                true,
+            ),
+            wire_row(
+                2,
+                1001,
+                "b.example",
+                Some("edge.example"),
+                tls_vless(Some("edge.example")),
+                true,
+            ),
+        ];
+        let mut rows = rows.into_iter().map(compact_row_from_endpoint_row);
+        planner
+            .add_row(rows.next().expect("row 1"), &mut configs)
+            .await;
+        planner
+            .add_row(rows.next().expect("row 2"), &mut configs)
+            .await;
+        let plan = planner.finish();
+        assert_eq!(plan.components.len(), 1, "separate add batches union");
+        assert_eq!(plan.components[0].absorbed, vec![EndpointId::new(2)]);
+    }
+
+    #[tokio::test]
+    async fn streaming_planner_loads_deferred_candidate_from_db() {
+        let state = test_state(vec![]).await;
+        let rows = [
+            wire_row(
+                1,
+                1001,
+                "a.example",
+                Some("edge.example"),
+                tls_vless(Some("edge.example")),
+                true,
+            ),
+            wire_row(
+                2,
+                1001,
+                "b.example",
+                Some("edge.example"),
+                tls_vless(Some("edge.example")),
+                true,
+            ),
+        ];
+        for row in &rows {
+            let protocol = row.protocols.get(&ProtocolId::new(1001)).expect("protocol");
+            state.db.upsert_protocol(protocol).await.expect("protocol");
+            state
+                .db
+                .upsert_endpoint(&row.endpoint)
+                .await
+                .expect("endpoint");
+            state.db.upsert_link(&row.links[0]).await.expect("link");
+        }
+        let mut planner = ComponentPlanner::new(&state.db, None);
+        let mut configs = HashMap::new();
+        for row in rows {
+            let mut compact = compact_row_from_endpoint_row(row);
+            compact.loaded_protocols = None;
+            planner.add_row(compact, &mut configs).await;
+        }
+        let plan = planner.finish();
+        assert_eq!(plan.components.len(), 1, "deferred DB candidate unions");
+    }
+
     /// Issue 126: two vhosts behind one CDN address with the same link config
     /// present DIFFERENT SNI (each its own name), so the planner must not
     /// merge — the absorbed row would be deleted.
@@ -924,7 +1184,7 @@ mod tests {
             .into_iter()
             .map(compact_row_from_endpoint_row)
             .collect();
-        let plan = plan_components(&state.db, &compact_rows, None).await;
+        let plan = plan_components(&state.db, compact_rows, None).await;
         assert!(
             plan.components.is_empty(),
             "distinct SNI must not merge: {:?}",
@@ -959,7 +1219,7 @@ mod tests {
             .into_iter()
             .map(compact_row_from_endpoint_row)
             .collect();
-        let plan = plan_components(&state.db, &compact_rows, None).await;
+        let plan = plan_components(&state.db, compact_rows, None).await;
         assert_eq!(
             plan.components.len(),
             1,
@@ -995,7 +1255,7 @@ mod tests {
             .into_iter()
             .map(compact_row_from_endpoint_row)
             .collect();
-        let plan = plan_components(&state.db, &compact_rows, None).await;
+        let plan = plan_components(&state.db, compact_rows, None).await;
         assert_eq!(plan.components.len(), 1, "a nameless dial is one identity");
     }
 
@@ -1015,7 +1275,7 @@ mod tests {
             .into_iter()
             .map(compact_row_from_endpoint_row)
             .collect();
-        let plan = plan_components(&state.db, &compact_rows, None).await;
+        let plan = plan_components(&state.db, compact_rows, None).await;
         assert!(
             plan.components.is_empty(),
             "an unloadable config must fail safe"
@@ -1042,7 +1302,7 @@ mod tests {
             .into_iter()
             .map(compact_row_from_endpoint_row)
             .collect();
-        let plan = plan_components(&state.db, &compact_rows, None).await;
+        let plan = plan_components(&state.db, compact_rows, None).await;
         assert!(
             plan.components.is_empty(),
             "AnyTLS server_name is the endpoint host"
@@ -1082,7 +1342,7 @@ mod tests {
             .into_iter()
             .map(compact_row_from_endpoint_row)
             .collect();
-        let plan = plan_components(&state.db, &compact_rows, None).await;
+        let plan = plan_components(&state.db, compact_rows, None).await;
         assert!(
             plan.components.is_empty(),
             "the plugin Host falls back to the endpoint name"
@@ -1119,7 +1379,7 @@ mod tests {
             .into_iter()
             .map(compact_row_from_endpoint_row)
             .collect();
-        let plan = plan_components(&state.db, &compact_rows, None).await;
+        let plan = plan_components(&state.db, compact_rows, None).await;
         assert_eq!(
             plan.components.len(),
             1,

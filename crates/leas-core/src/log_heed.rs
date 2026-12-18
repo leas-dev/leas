@@ -30,9 +30,9 @@ type U64BE = heed::types::U64<BE>;
 /// A single log entry stored in LMDB.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogMessage {
-    pub level: String,
-    pub target: String,
-    pub message: String,
+    pub level: Arc<str>,
+    pub target: Arc<str>,
+    pub message: Arc<str>,
     /// Timestamp in nanoseconds since UNIX epoch — used as storage key,
     /// not serialized inside the value. Stored here so `LogMessage` can
     /// be returned standalone from read queries.
@@ -120,9 +120,9 @@ impl HeedLogStorage {
         message: &str,
     ) -> Result<()> {
         let msg = LogMessage {
-            level: level.to_owned(),
-            target: target.to_owned(),
-            message: message.to_owned(),
+            level: Arc::from(level),
+            target: Arc::from(target),
+            message: Arc::from(message),
             timestamp_nanos,
         };
         self.write_log_batch(&[msg])
@@ -507,9 +507,9 @@ mod tests {
 
     fn make_msg(ts: u64, i: usize) -> LogMessage {
         LogMessage {
-            level: "info".to_string(),
-            target: format!("target_{i}"),
-            message: format!("message_{i}"),
+            level: "info".into(),
+            target: format!("target_{i}").into(),
+            message: format!("message_{i}").into(),
             timestamp_nanos: ts,
         }
     }
@@ -526,7 +526,7 @@ mod tests {
             let worker = std::thread::spawn(move || {
                 let recent = worker_storage.read_recent(1).unwrap();
                 assert_eq!(recent.len(), 1);
-                assert_eq!(recent[0].message, "message");
+                assert_eq!(recent[0].message.as_ref(), "message");
             });
             worker.join().unwrap();
         }
@@ -570,8 +570,8 @@ mod tests {
         // read_recent returns newest-first
         assert_eq!(recent.len(), 10);
         for (i, msg) in recent.iter().enumerate() {
-            assert_eq!(msg.message, format!("message_{}", 9 - i));
-            assert_eq!(msg.target, format!("target_{}", 9 - i));
+            assert_eq!(msg.message.as_ref(), format!("message_{}", 9 - i));
+            assert_eq!(msg.target.as_ref(), format!("target_{}", 9 - i));
         }
     }
 
@@ -586,9 +586,9 @@ mod tests {
 
         let recent = storage.read_recent(10).unwrap();
         assert_eq!(recent.len(), 1);
-        assert_eq!(recent[0].level, "error");
-        assert_eq!(recent[0].target, "my_target");
-        assert_eq!(recent[0].message, "test error");
+        assert_eq!(recent[0].level.as_ref(), "error");
+        assert_eq!(recent[0].target.as_ref(), "my_target");
+        assert_eq!(recent[0].message.as_ref(), "test error");
         assert_eq!(recent[0].timestamp_nanos, 500);
     }
 
@@ -774,9 +774,9 @@ mod tests {
         let msgs: Vec<_> = (0..5)
             .map(|i| {
                 LogMessage {
-                    level: "info".to_string(),
-                    target: format!("target_{}", i % 3), // 3 unique targets
-                    message: format!("msg_{i}"),
+                    level: "info".into(),
+                    target: format!("target_{}", i % 3).into(), // 3 unique targets
+                    message: format!("msg_{i}").into(),
                     timestamp_nanos: 1000 + u64::try_from(i).expect("i fits u64"),
                 }
             })
@@ -873,7 +873,7 @@ mod tests {
         let recent = storage.read_recent(10).unwrap();
         // LMDB put with same key overwrites — we should only see the latest
         assert_eq!(recent.len(), 1);
-        assert_eq!(recent[0].level, "error");
-        assert_eq!(recent[0].message, "second");
+        assert_eq!(recent[0].level.as_ref(), "error");
+        assert_eq!(recent[0].message.as_ref(), "second");
     }
 }

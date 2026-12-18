@@ -4,6 +4,7 @@ use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 
@@ -26,7 +27,7 @@ struct LogRow<'a> {
     level_style: Style,
     /// The message split into display lines, each fitting the Message column.
     /// Index 0 is the first line; the rest are wrapped continuations.
-    msg_lines: Vec<Cow<'a, str>>,
+    msg_lines: SmallVec<[Cow<'a, str>; MAX_LOG_LINES]>,
 }
 
 impl LogRow<'_> {
@@ -106,9 +107,9 @@ const MAX_LOG_LINES: usize = 3;
 /// At most [`MAX_LOG_LINES`] lines are produced. When the text overflows, the
 /// final line is truncated to fit and ends with `...` so the elision is
 /// visible rather than looking like the message simply ended.
-fn wrap_text(text: &str, width: usize) -> Vec<Cow<'_, str>> {
+fn wrap_text(text: &str, width: usize) -> SmallVec<[Cow<'_, str>; MAX_LOG_LINES]> {
     let width = width.max(1);
-    let mut lines: Vec<Cow<'_, str>> = Vec::new();
+    let mut lines: SmallVec<[Cow<'_, str>; MAX_LOG_LINES]> = SmallVec::new();
     let mut start = 0usize;
     let mut cur_w = 0usize;
     for (idx, ch) in text.char_indices() {
@@ -188,12 +189,12 @@ fn build_window<'a>(
     content_width: u16,
     theme: &'a opaline::Theme,
     selected_targets: &std::collections::HashSet<String>,
-) -> (Vec<LogRow<'a>>, usize) {
+) -> (SmallVec<[LogRow<'a>; 32]>, usize) {
     let no_filter = selected_targets.is_empty();
     let matches = |l: &crate::LogLine| no_filter || selected_targets.contains(l.target.as_str());
     let filtered = cache.iter().filter(|l| matches(l)).count();
     if filtered == 0 || line_budget == 0 {
-        return (Vec::new(), 0);
+        return (SmallVec::new(), 0);
     }
 
     // `log_scroll` is offset from the bottom, so the window's exclusive end
@@ -205,7 +206,7 @@ fn build_window<'a>(
     // pane's bottom edge: sizing the window in ROWS (the old `filtered -
     // viewport` offset) started too early once messages wrapped, clipping the
     // tail and leaving the lower half of the pane blank.
-    let mut rows_rev: Vec<LogRow> = Vec::new();
+    let mut rows_rev: SmallVec<[LogRow<'a>; 32]> = SmallVec::new();
     let mut used = 0usize;
     let mut idx = filtered;
     for log in cache.iter().rev() {
@@ -300,19 +301,20 @@ pub fn render_inner(frame: &mut Frame, area: Rect, state: &AppState) {
 
     let active_count = state.selected_targets.len();
     let sel_active = state.log_select_anchor.is_some();
-    let filter_label = if active_count > 0 {
-        format!("({active_count} active)")
-    } else {
-        "(all)".into()
-    };
-    let filter_text = if sel_active {
-        format!(
-            " [T] Filter {filter_label}  \u{2191}\u{2193} Select  y Copy  Y All  PgUp/PgDn  Home/End  Esc done",
-        )
-    } else {
-        format!(
-            " [T] Filter {filter_label}  \u{2191}\u{2193} Scroll  y Copy  Shift+\u{2191}\u{2193} Select  PgUp/PgDn  Home/End",
-        )
+    let mut filter_buf = crate::ui::FmtBuf::<160>::default();
+    let filter_text = match (active_count > 0, sel_active) {
+        (true, true) => filter_buf.put(format_args!(
+            " [T] Filter ({active_count} active)  \u{2191}\u{2193} Select  y Copy  Y All  PgUp/PgDn  Home/End  Esc done",
+        )),
+        (false, true) => filter_buf.put(format_args!(
+            " [T] Filter (all)  \u{2191}\u{2193} Select  y Copy  Y All  PgUp/PgDn  Home/End  Esc done",
+        )),
+        (true, false) => filter_buf.put(format_args!(
+            " [T] Filter ({active_count} active)  \u{2191}\u{2193} Scroll  y Copy  Shift+\u{2191}\u{2193} Select  PgUp/PgDn  Home/End",
+        )),
+        (false, false) => filter_buf.put(format_args!(
+            " [T] Filter (all)  \u{2191}\u{2193} Scroll  y Copy  Shift+\u{2191}\u{2193} Select  PgUp/PgDn  Home/End",
+        )),
     };
     let bar = Line::from(Span::styled(filter_text, ThemeStyles::hint(theme)));
     frame.render_widget(Paragraph::new(bar), filter_area);
@@ -348,7 +350,7 @@ pub fn render_inner(frame: &mut Frame, area: Rect, state: &AppState) {
         return;
     }
 
-    let columns = vec![
+    let columns = [
         Column::new("Time", ColumnWidth::Fixed(25)),
         Column::new("Target", ColumnWidth::Ratio(1)),
         Column::new("Lvl", ColumnWidth::Fixed(5)),
@@ -590,8 +592,8 @@ pub(super) async fn try_load_older(state: &mut AppState) {
                 .into_iter()
                 .rev()
                 .map(|e| crate::LogLine {
-                    level: e.level.into(),
-                    target: e.target.into(),
+                    level: compact_str::CompactString::new(e.level.as_ref()),
+                    target: compact_str::CompactString::new(e.target.as_ref()),
                     message: e.message,
                     // Recovered from heed, so there is no `detail`: it is
                     // session-only and was never persisted.
@@ -692,8 +694,8 @@ pub(super) async fn poll_new_logs(state: &mut AppState) {
     let new_count = drained.len();
     for entry in drained.into_iter().rev() {
         state.log_cache.push_back(crate::LogLine {
-            level: entry.level.into(),
-            target: entry.target.into(),
+            level: compact_str::CompactString::new(entry.level.as_ref()),
+            target: compact_str::CompactString::new(entry.target.as_ref()),
             message: entry.message,
             // Poll-recovered from heed: no `detail`.
             detail: None,
@@ -977,8 +979,9 @@ async fn copy_all_filtered(state: &mut AppState) {
         return;
     };
     let targets = state.selected_targets.clone();
-    let keep =
-        |l: &leas_core::log_heed::LogMessage| targets.is_empty() || targets.contains(&l.target);
+    let keep = |l: &leas_core::log_heed::LogMessage| {
+        targets.is_empty() || targets.contains(l.target.as_ref())
+    };
     let lines: Vec<String> = match heed
         .read_all_older_than_async(u64::MAX, EXPORT_PAGE, EXPORT_MAX_LINES)
         .await
@@ -1054,7 +1057,7 @@ mod tests {
         crate::LogLine {
             level: "info".into(),
             target: "tui".into(),
-            message: s.to_string(),
+            message: s.into(),
             detail: None,
             timestamp_nanos: 0,
         }
@@ -1207,7 +1210,7 @@ mod tests {
         let log_line = crate::LogLine {
             level: "info".into(),
             target: "tui".into(),
-            message: long,
+            message: long.into(),
             detail: None,
             timestamp_nanos: 1_700_000_000_000_000_000,
         };
@@ -1275,7 +1278,7 @@ mod tests {
             .map(|i| crate::LogLine {
                 level: "info".into(),
                 target: "tui".into(),
-                message: format!("{} {}", "y".repeat(120), i),
+                message: format!("{} {}", "y".repeat(120), i).into(),
                 detail: None,
                 timestamp_nanos: 1_700_000_000_000_000_000 + i64::from(i),
             })
@@ -1404,7 +1407,7 @@ mod tests {
     #[test]
     fn clipboard_line_strips_control_bytes() {
         let mut log = make_line("plain");
-        log.message = "before\u{1b}[201~after\u{7}\u{9b}31m".to_string();
+        log.message = "before\u{1b}[201~after\u{7}\u{9b}31m".into();
         let out = clipboard_line(&log);
         assert!(
             !out.chars().any(char::is_control),
@@ -1413,7 +1416,7 @@ mod tests {
         assert!(out.ends_with("before[201~after31m"), "text kept: {out:?}");
         // A newline is preserved (entries are joined with it).
         let mut multi = make_line("a");
-        multi.message = "line1\nline2".to_string();
+        multi.message = "line1\nline2".into();
         assert!(clipboard_line(&multi).contains("line1\nline2"));
     }
 }

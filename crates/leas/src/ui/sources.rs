@@ -12,9 +12,13 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
+use smallvec::SmallVec;
+use std::borrow::Cow;
+use std::fmt::Write as _;
 
 use crate::ui::theme::ThemeStyles;
 use crate::ui::widgets::{Column, ColumnWidth, DataTable, DataTableRow, DataTableState};
+use compact_str::CompactString;
 use leas_db::models::GroupStatus;
 
 use crate::{AppMode, AppState};
@@ -22,17 +26,18 @@ use crate::{AppMode, AppState};
 /// Group table columns, widest set first: `Name · Enabled · Status ·
 /// Updated · Endpoints · URL`. Narrow panes shed whole columns from the
 /// right (never half-drawn) at the thresholds in [`columns_for`].
-fn columns_for(width: u16) -> Vec<Column<'static>> {
+fn columns_for(width: u16) -> SmallVec<[Column<'static>; 7]> {
     // Name shares two tenths of the pane, clamped so a narrow table keeps at
     // least a usable name column.
-    let mut cols = vec![
+    let mut cols: SmallVec<[Column<'static>; 7]> = SmallVec::new();
+    cols.extend([
         Column::new("Kind", ColumnWidth::Fixed(6)),
         Column::new(
             "Name",
             ColumnWidth::Fixed((width.saturating_sub(4) as usize * 2 / 10).clamp(8, 20) as u16),
         ),
         Column::new("Enabled", ColumnWidth::Fixed(7)),
-    ];
+    ]);
     if width >= 52 {
         // An error row puts its REASON here (`error: <reason>`), and 20 cells
         // shows about a twelfth of one. 40 fits only once the fixed columns
@@ -63,12 +68,12 @@ fn columns_for(width: u16) -> Vec<Column<'static>> {
 /// is available (`render`); the [`DataTableRow`] impl only draws.
 struct SourceRow<'a> {
     kind: &'static str,
-    name: std::borrow::Cow<'a, str>,
+    name: Cow<'a, str>,
     enabled: bool,
-    status: String,
-    updated: String,
+    status: CompactString,
+    updated: CompactString,
     endpoints: usize,
-    url: String,
+    url: Cow<'a, str>,
     updating: bool,
     name_style: Style,
     enabled_style: Style,
@@ -93,11 +98,11 @@ impl DataTableRow for SourceRow<'_> {
             return;
         }
         let enabled = if self.enabled { "✓" } else { "✗" };
-        let enabled_suffix = if self.updating { " ⟳" } else { "" };
+        let mut enabled_buf = crate::ui::FmtBuf::<16>::default();
         let enabled_text = if self.updating {
-            format!("{enabled}{enabled_suffix}")
+            enabled_buf.put(format_args!("{enabled} ⟳"))
         } else {
-            enabled.to_owned()
+            enabled
         };
         let mut endpoints_buf = crate::ui::FmtBuf::<24>::default();
         for (i, &x) in col_xs.iter().enumerate() {
@@ -109,32 +114,18 @@ impl DataTableRow for SourceRow<'_> {
             if max_w == 0 {
                 continue;
             }
-            let (text, style): (std::borrow::Cow<'_, str>, Style) = match logical {
-                0 => (std::borrow::Cow::Borrowed(self.kind), self.url_style),
+            let (text, style): (Cow<'_, str>, Style) = match logical {
+                0 => (Cow::Borrowed(self.kind), self.url_style),
                 1 => (self.name.clone(), self.name_style),
-                2 => (
-                    std::borrow::Cow::Borrowed(enabled_text.as_str()),
-                    self.enabled_style,
-                ),
-                3 => (
-                    std::borrow::Cow::Borrowed(self.status.as_str()),
-                    self.status_style,
-                ),
-                4 => (
-                    std::borrow::Cow::Borrowed(self.updated.as_str()),
-                    self.updated_style,
-                ),
+                2 => (Cow::Borrowed(enabled_text), self.enabled_style),
+                3 => (Cow::Borrowed(self.status.as_str()), self.status_style),
+                4 => (Cow::Borrowed(self.updated.as_str()), self.updated_style),
                 5 => (
-                    std::borrow::Cow::Borrowed(
-                        endpoints_buf.put(format_args!("{}", self.endpoints)),
-                    ),
+                    Cow::Borrowed(endpoints_buf.put(format_args!("{}", self.endpoints))),
                     self.name_style,
                 ),
-                6 => (
-                    std::borrow::Cow::Borrowed(self.url.as_str()),
-                    self.url_style,
-                ),
-                _ => (std::borrow::Cow::Borrowed(""), self.name_style),
+                6 => (Cow::Borrowed(self.url.as_ref()), self.url_style),
+                _ => (Cow::Borrowed(""), self.name_style),
             };
             buf.set_stringn(
                 x,
@@ -155,29 +146,28 @@ impl DataTableRow for SourceRow<'_> {
 ///
 /// A rough "days ago" is what a table cell can afford (the Details pane holds
 /// the precise facts). A future timestamp clamps to `today`.
-fn format_updated(last_refreshed: Option<i64>, now: i64) -> String {
-    last_refreshed.map_or_else(
-        || "—".to_string(),
-        |secs| {
-            if secs <= 0 {
-                return "—".to_string();
-            }
-            let days = now.saturating_sub(secs).max(0) as u64 / 86_400;
-            if days == 0 {
-                "today".to_string()
-            } else {
-                format!("{days}d ago")
-            }
-        },
-    )
+fn format_updated(last_refreshed: Option<i64>, now: i64) -> CompactString {
+    let Some(secs) = last_refreshed else {
+        return CompactString::new("—");
+    };
+    if secs <= 0 {
+        return CompactString::new("—");
+    }
+    let days = now.saturating_sub(secs).max(0) as u64 / 86_400;
+    if days == 0 {
+        return CompactString::new("today");
+    }
+    let mut out = CompactString::new("");
+    let _ = write!(out, "{days}d ago");
+    out
 }
 
 struct SourceRowFields<'a> {
     kind: &'static str,
-    name: std::borrow::Cow<'a, str>,
+    name: Cow<'a, str>,
     enabled: bool,
-    status_text: String,
-    updated: String,
+    status_text: CompactString,
+    updated: CompactString,
     endpoints: usize,
     url: &'a str,
     updating: bool,
@@ -196,6 +186,11 @@ fn build_row<'a>(theme: &opaline::Theme, selected: bool, f: SourceRowFields<'a>)
     } else {
         ThemeStyles::hint(theme)
     };
+    let url = if crate::ui::textfit::width(f.url) <= url_width {
+        Cow::Borrowed(f.url)
+    } else {
+        Cow::Owned(crate::ui::textfit::truncate(f.url, url_width))
+    };
     SourceRow {
         kind: f.kind,
         name: f.name,
@@ -203,7 +198,7 @@ fn build_row<'a>(theme: &opaline::Theme, selected: bool, f: SourceRowFields<'a>)
         status: f.status_text,
         updated: f.updated,
         endpoints: f.endpoints,
-        url: crate::ui::textfit::truncate(f.url, url_width),
+        url,
         updating: f.updating,
         name_style: base,
         enabled_style: if f.enabled {
@@ -217,20 +212,25 @@ fn build_row<'a>(theme: &opaline::Theme, selected: bool, f: SourceRowFields<'a>)
     }
 }
 
-fn group_status_text(status: Option<GroupStatus>, error: Option<&str>) -> String {
+fn group_status_text(status: Option<GroupStatus>, error: Option<&str>) -> CompactString {
     let name = match status {
         Some(GroupStatus::Ok) => "ok",
         Some(GroupStatus::Error) => "error",
         Some(GroupStatus::Never) | None => "never",
     };
-    let reason = error
-        .map(str::trim)
-        .filter(|reason| !reason.is_empty())
-        .map_or_default(|reason| crate::ui::textfit::truncate(reason, 60));
-    if name == "error" && !reason.is_empty() {
-        format!("error: {reason}")
+    let reason = error.map(str::trim).filter(|reason| !reason.is_empty());
+    if name == "error"
+        && let Some(reason) = reason
+    {
+        let mut out = CompactString::new("error: ");
+        if crate::ui::textfit::width(reason) <= 60 {
+            out.push_str(reason);
+        } else {
+            out.push_str(&crate::ui::textfit::truncate(reason, 60));
+        }
+        out
     } else {
-        name.to_string()
+        CompactString::new(name)
     }
 }
 
@@ -238,7 +238,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     let theme = state.theme();
     let selected_index = state.sources_selected;
     let now = leas_db::models::now_epoch();
-    let mut rows: Vec<SourceRow> = Vec::with_capacity(state.groups.len() + state.dns_sources.len());
+    let mut rows: SmallVec<[SourceRow<'_>; 8]> = SmallVec::new();
     for (index, group) in state.groups.iter().enumerate() {
         let selected = index == selected_index || state.sources_selected_mask.contains(&group.id);
         rows.push(build_row(

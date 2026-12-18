@@ -124,9 +124,9 @@ pub async fn run_native_session(
                     Some(NativeEvent::Log { level, target, message }) => {
                         if let Some(sender) = log_sender {
                             let _ = sender.try_send(LogMessage {
-                                level: level.to_string(),
-                                target: target.to_string(),
-                                message,
+                                level: level.into(),
+                                target: target.into(),
+                                message: message.into(),
                                 timestamp_nanos: now_nanos(),
                             });
                         }

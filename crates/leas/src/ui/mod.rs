@@ -1978,7 +1978,7 @@ fn render(frame: &mut Frame, state: &AppState) {
             Span::raw(" ["),
             Span::styled(entry.target.as_str(), ThemeStyles::footer_value(theme)),
             Span::raw("] "),
-            Span::styled(entry.message.as_str(), ThemeStyles::footer_value(theme)),
+            Span::styled(&*entry.message, ThemeStyles::footer_value(theme)),
         ]);
         frame.render_widget(Paragraph::new(line), chunks[status_index - 1]);
     }

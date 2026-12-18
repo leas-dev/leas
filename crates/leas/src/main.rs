@@ -232,15 +232,22 @@ where
             drop(file);
         }
 
+        // Share one allocation per field across the heed writer and the TUI
+        // event; cloning the `Arc` keeps both deliveries identical without
+        // copying the message for each consumer.
+        let message: Arc<str> = Arc::from(message);
+        let level: Arc<str> = Arc::from(level);
+        let target: Arc<str> = Arc::from(target);
+
         // Bounded non-blocking send (never blocks under the tracing lock). On a
         // full queue the message is dropped and counted — the writer folds the
         // count into its poll summary instead of warn!-ing (which re-enters).
         if self
             .log_sender
             .try_send(leas_core::log_heed::LogMessage {
-                level: level.to_owned(),
-                target: target.to_owned(),
-                message: message.clone(),
+                level: Arc::clone(&level),
+                target: Arc::clone(&target),
+                message: Arc::clone(&message),
                 timestamp_nanos,
             })
             .is_err()
@@ -254,8 +261,8 @@ where
         // heed copy is keyed by, because the Logs tab reconciles the two
         // deliveries through a single watermark (`last_seen_log_ns`).
         let _ = self.core_event_tx.try_send(leas::CoreEvent::TuiLog {
-            target: target.to_owned(),
-            level: level.to_owned(),
+            target,
+            level,
             message,
             // `i64` nanos, saturating: a clock past 2262 would otherwise wrap
             // to a negative stamp and sort ahead of every real line.

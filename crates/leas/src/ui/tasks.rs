@@ -16,9 +16,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     if area.height < 4 || area.width < 20 {
         // Too small for a bar + a queue: show the bar's state as a hint.
         let theme = state.theme();
+        let mut buffer = crate::ui::FmtBuf::<160>::default();
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                bar_idle_label(state),
+                bar_idle_label(state, &mut buffer),
                 ThemeStyles::hint(theme),
             ))),
             area,
@@ -42,7 +43,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
 /// Metrics line: task name, counters, ETA — full width, never overlapped by
 /// the gauge below it.
 fn render_metrics(frame: &mut Frame, area: Rect, state: &AppState, theme: &opaline::Theme) {
-    let text = metrics_text(state);
+    let mut buffer = crate::ui::FmtBuf::<160>::default();
+    let text = metrics_text(state, &mut buffer);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             text,
@@ -78,27 +80,37 @@ fn render_gauge(frame: &mut Frame, area: Rect, state: &AppState, theme: &opaline
 }
 
 /// The metrics line text: `<label> <done>/<total> <eta>` or the idle/paused hint.
-fn metrics_text(state: &AppState) -> String {
-    let Some(spec) = &state.running_task else {
-        return bar_idle_label(state);
-    };
-    let (done, total, rate_milli) = running_meters(state);
-    let eta = match (total, done, rate_milli) {
-        (0, _, _) => String::new(),
-        (_, d, _) if d >= total => String::new(),
-        (_, _, 0) => String::new(),
-        _ => {
-            let remaining = u64::from(total - done) * 1000 / u64::from(rate_milli);
-            format!(
-                " {}",
-                crate::ui::widgets::progress::format_eta(Some(remaining))
-            )
-        }
-    };
-    match total {
-        0 => format!("{} …", spec.label),
-        _ => format!("{} {done}/{total}{eta}", spec.label),
+fn metrics_text<'a>(state: &AppState, buffer: &'a mut crate::ui::FmtBuf<160>) -> &'a str {
+    let idle = state.running_task.is_none();
+    let metrics = running_meters(state);
+    metrics_text_inner(state, idle, metrics, buffer)
+}
+
+fn metrics_text_inner<'a>(
+    state: &AppState,
+    idle: bool,
+    (done, total, rate_milli): (u32, u32, u32),
+    buffer: &'a mut crate::ui::FmtBuf<160>,
+) -> &'a str {
+    if idle {
+        return bar_idle_label(state, buffer);
     }
+    let Some(spec) = &state.running_task else {
+        return buffer.put(format_args!(""));
+    };
+    if total == 0 {
+        return buffer.put(format_args!("{} …", spec.label));
+    }
+    if done >= total || rate_milli == 0 {
+        return buffer.put(format_args!("{} {done}/{total}", spec.label));
+    }
+    let remaining = u64::from(total - done) * 1000 / u64::from(rate_milli);
+    let mut eta_buf = crate::ui::FmtBuf::<32>::default();
+    let eta = eta_buf.put(format_args!(
+        "{}",
+        crate::ui::widgets::progress::format_eta(Some(remaining))
+    ));
+    buffer.put(format_args!("{} {done}/{total} {eta}", spec.label))
 }
 
 /// Fill ratio for the gauge (0.0–1.0).
@@ -115,16 +127,16 @@ fn gauge_ratio(state: &AppState) -> f64 {
 }
 
 /// The bar's label when nothing is running (spec D47).
-fn bar_idle_label(state: &AppState) -> String {
+fn bar_idle_label<'a>(state: &AppState, buffer: &'a mut crate::ui::FmtBuf<160>) -> &'a str {
     if state.scheduler_paused {
-        format!(
+        buffer.put(format_args!(
             "paused — {} queued, press r to resume",
             state.task_queue.len()
-        )
+        ))
     } else if state.task_queue.is_empty() {
-        "no tasks — pick one from the Tests menu".to_string()
+        "no tasks — pick one from the Tests menu"
     } else {
-        "queued: ".to_string()
+        "queued: "
     }
 }
 
@@ -187,7 +199,8 @@ fn render_queue(frame: &mut Frame, area: Rect, state: &AppState, theme: &opaline
         0
     };
 
-    let mut lines: Vec<Line> = Vec::new();
+    let mut footer_buf = crate::ui::FmtBuf::<64>::default();
+    let mut lines: Vec<Line<'_>> = Vec::with_capacity(visible_rows + usize::from(footer));
     if total == 0 {
         lines.push(Line::from(Span::styled(
             "  queue empty",
@@ -213,12 +226,13 @@ fn render_queue(frame: &mut Frame, area: Rect, state: &AppState, theme: &opaline
         )));
     }
     if footer {
+        let footer_text = footer_buf.put(format_args!(
+            "  ↑↓ scroll — rows {}-{} of {total}",
+            offset + 1,
+            (offset + visible_rows).min(total)
+        ));
         lines.push(Line::from(Span::styled(
-            format!(
-                "  ↑↓ scroll — rows {}-{} of {total}",
-                offset + 1,
-                (offset + visible_rows).min(total)
-            ),
+            footer_text,
             ThemeStyles::hint(theme),
         )));
     }

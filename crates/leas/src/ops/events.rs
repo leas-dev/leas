@@ -365,7 +365,7 @@ pub fn render_route_event(ev: &leas_route::RouteEvent) -> crate::LogLine {
     crate::LogLine {
         level: "info".into(),
         target: "route".into(),
-        message: msg,
+        message: msg.into(),
         detail: None,
         timestamp_nanos: at.as_second() * 1_000_000_000 + i64::from(at.subsec_nanosecond()),
     }
@@ -714,13 +714,13 @@ pub async fn poll_core_events(state: &mut AppState) -> bool {
                         state.last_seen_log_ns.max(timestamp_nanos.max(0) as u64);
                 }
                 let level = if level.chars().any(char::is_uppercase) {
-                    level.to_lowercase()
+                    compact_str::CompactString::from(level.to_lowercase())
                 } else {
-                    level
+                    compact_str::CompactString::new(level.as_ref())
                 };
                 state.log_cache.push_back(crate::LogLine {
-                    level: level.into(),
-                    target: target.into(),
+                    level,
+                    target: compact_str::CompactString::new(target.as_ref()),
                     message,
                     // The live line keeps its structured fields; the heed copy
                     // deliberately does not.
@@ -4276,7 +4276,7 @@ mod tests {
         assert_eq!(line.target, "route");
         assert_eq!(line.level, "info");
         assert_eq!(
-            line.message,
+            line.message.as_ref(),
             "route: ads → proxy sni=example.com (2023-11-14T22:13:20Z)"
         );
         assert_eq!(line.timestamp_nanos, 1_700_000_000_000_000_000);
@@ -4289,7 +4289,7 @@ mod tests {
             at: jiff::Timestamp::from_second(1).expect("ts"),
         });
         assert_eq!(
-            line.message,
+            line.message.as_ref(),
             "route: <rule> → <default> (1970-01-01T00:00:01Z)"
         );
 
@@ -4303,7 +4303,7 @@ mod tests {
         });
         assert_eq!(line.target, "route");
         assert_eq!(
-            line.message,
+            line.message.as_ref(),
             "route: resolved example.com → [1.2.3.4, ::1] (1970-01-01T00:00:02Z)"
         );
 
@@ -4312,7 +4312,7 @@ mod tests {
             at: jiff::Timestamp::from_second(3).expect("ts"),
         });
         assert_eq!(
-            line.message,
+            line.message.as_ref(),
             "route: NETWORK BREAKDOWN probe gstatic (1970-01-01T00:00:03Z)"
         );
 
@@ -4321,7 +4321,7 @@ mod tests {
             at: jiff::Timestamp::from_second(4).expect("ts"),
         });
         assert_eq!(
-            line.message,
+            line.message.as_ref(),
             "route: probe recovered gstatic (1970-01-01T00:00:04Z)"
         );
 
@@ -4329,7 +4329,10 @@ mod tests {
             rule_index: 7,
             message: "unknown key".into(),
         });
-        assert_eq!(line.message, "route: compile warning rule#7: unknown key");
+        assert_eq!(
+            line.message.as_ref(),
+            "route: compile warning rule#7: unknown key"
+        );
         assert_eq!(line.timestamp_nanos, 0);
     }
 
@@ -4348,7 +4351,7 @@ mod tests {
         let back = state.log_cache.back().expect("route line cached");
         assert_eq!(back.target, "route");
         assert_eq!(
-            back.message,
+            back.message.as_ref(),
             "route: probe recovered gstatic (1970-01-01T00:00:05Z)"
         );
         assert_eq!(back.timestamp_nanos, 5_000_000_000);

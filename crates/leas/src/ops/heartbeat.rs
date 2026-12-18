@@ -1197,9 +1197,9 @@ async fn wait_switch_active(
 
 fn log(events: &tokio::sync::mpsc::Sender<crate::CoreEvent>, level: &str, message: String) {
     let _ = events.try_send(crate::CoreEvent::TuiLog {
-        target: "tui::ops::heartbeat".to_string(),
-        level: level.to_string(),
-        message,
+        target: "tui::ops::heartbeat".into(),
+        level: level.into(),
+        message: message.into(),
         detail: None,
         timestamp_nanos: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -125,8 +125,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     // Reserve the left segment first so the state word is never clipped.
     let left_cells = crate::ui::textfit::width(mode_prefix) + crate::ui::textfit::width(left_text);
     let budget = (area.width as usize).saturating_sub(left_cells);
-    let hints = build_hints(state);
-    let right_text = fit_hints(&hints, budget);
+    let mut hints_buf = FmtBuf::<256>::default();
+    let hints = build_hints(state, &mut hints_buf);
+    let right_text = fit_hints(hints.as_ref(), budget);
     let right_style = ThemeStyles::status_bar_hint(theme);
 
     // Split the row in CELLS into a left and a right rect: the hint block is
@@ -170,13 +171,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
 /// list still offered `Expand`, and the Settings tree never mentioned that `Tab`
 /// leaves the screen. All four are asserted by
 /// `docs/guides/tui/2026-10-14-132534-scenario-profiles-menus-states.md`.
-fn build_hints(state: &AppState) -> Cow<'static, str> {
+fn build_hints<'a>(state: &AppState, buffer: &'a mut FmtBuf<256>) -> Cow<'a, str> {
     // A modal owns the keyboard: its own keys, nothing else.
     if state.confirmation.is_some() {
-        return " [y] Confirm  [n/Esc] Cancel ".into();
+        return Cow::Borrowed(" [y] Confirm  [n/Esc] Cancel ");
     }
     if matches!(&state.mode, crate::AppMode::Help) {
-        return " [Esc] Close help ".into();
+        return Cow::Borrowed(" [Esc] Close help ");
     }
     match &state.mode {
         // Form modes own the keyboard: their field keys, not the pane's.
@@ -184,23 +185,22 @@ fn build_hints(state: &AppState) -> Cow<'static, str> {
         | crate::AppMode::EditServer { .. }
         | crate::AppMode::ImportUrl { .. }
         | crate::AppMode::BatchImport { .. } => {
-            " [Tab/Shift+Tab] Focus  [Enter] Save  [Esc] Cancel  [q/Ctrl+C] Quit ".into()
+            Cow::Borrowed(" [Tab/Shift+Tab] Focus  [Enter] Save  [Esc] Cancel  [q/Ctrl+C] Quit ")
         }
         // One string for every list-shaped overlay: the keys are the same, so
         // splitting them into arms only invites the two copies to drift.
-        crate::AppMode::SpeedTestMenu { .. } | crate::AppMode::FilterPopup { .. } => {
-            Cow::Borrowed("")
-        }
+        // The Settings popup carries its own hints in its bottom border
+        // (spec D9), so the app status bar does not repeat them.
+        crate::AppMode::SpeedTestMenu { .. }
+        | crate::AppMode::FilterPopup { .. }
+        | crate::AppMode::Settings { .. } => Cow::Borrowed(""),
         crate::AppMode::ExportScope { .. } | crate::AppMode::ExportDestination { .. } => {
-            " [↑↓] Navigate  [Enter] Select  [Esc] Close ".into()
+            Cow::Borrowed(" [↑↓] Navigate  [Enter] Select  [Esc] Close ")
         }
         crate::AppMode::ExportPath {
             overwrite: true, ..
-        } => " [Y] Overwrite  [N] Cancel ".into(),
-        crate::AppMode::ExportPath { .. } => " [Enter] Write  [Esc] Cancel ".into(),
-        // The Settings popup carries its own hints in its bottom border
-        // (spec D9), so the app status bar does not repeat them.
-        crate::AppMode::Settings { .. } => Cow::Borrowed(""),
+        } => Cow::Borrowed(" [Y] Overwrite  [N] Cancel "),
+        crate::AppMode::ExportPath { .. } => Cow::Borrowed(" [Enter] Write  [Esc] Cancel "),
 
         _ => {
             // Pane-shell hints (spec D2): keys are pane-scoped.
@@ -215,80 +215,79 @@ fn build_hints(state: &AppState) -> Cow<'static, str> {
                     };
                     if state.connected {
                         if state.search_focused {
-                            Cow::Owned(format!(
+                            Cow::Borrowed(buffer.put(format_args!(
                                 " [Enter] Apply  [Esc] Clear  [Ctrl+D] Disconnect  [,] Settings  [?] Help  {quit} "
-                            ))
+                            )))
                         } else {
-                            " [Ctrl+D] Disconnect  [,] Settings  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit "
-                                .into()
+                            Cow::Borrowed(
+                                " [Ctrl+D] Disconnect  [,] Settings  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit ",
+                            )
                         }
                     } else if state.connecting {
                         if state.search_focused {
-                            Cow::Owned(format!(
+                            Cow::Borrowed(buffer.put(format_args!(
                                 " [Enter] Apply  [Esc] Clear  [,] Settings  [?] Help  {quit} "
-                            ))
+                            )))
                         } else {
-                            " [,] Settings  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit ".into()
+                            Cow::Borrowed(" [,] Settings  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit ")
                         }
                     } else if state.search_focused {
-                        Cow::Owned(format!(
+                        Cow::Borrowed(buffer.put(format_args!(
                             " [Enter] Apply  [Esc] Clear  [Ctrl+U] Clear  {quit} "
-                        ))
+                        )))
                     } else if !state.search_query.is_empty() {
                         // A prefix filter that matched nothing is not an empty
                         // store: say what filtered it out, and how to undo it.
                         if state.endpoints.is_empty() {
+                            // A long query must not clip the Clear/Quit
+                            // segments before `fit_hints` can drop a whole one.
                             Cow::Owned(format!(
                                 " No match for \"{}\"  [Esc] Clear  {quit} ",
                                 state.search_query
                             ))
                         } else {
-                            Cow::Owned(format!(
+                            Cow::Borrowed(buffer.put(format_args!(
                                 " [Esc] Clear filter  [Tab] Pane  [?] Help  {quit} "
-                            ))
+                            )))
                         }
                     } else if state.endpoints.is_empty() {
                         // Nothing loaded: the row keys have nothing to act on.
-                        " [a] Add  [Ctrl+V] Import  [,] Settings  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit "
-                            .into()
+                        Cow::Borrowed(
+                            " [a] Add  [Ctrl+V] Import  [,] Settings  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit ",
+                        )
                     } else {
-                        " [→] Expand  [↑↓] Variant  [Ctrl+Enter/Ctrl+G] Connect  [,] Settings  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit "
-                            .into()
+                        Cow::Borrowed(
+                            " [→] Expand  [↑↓] Variant  [Ctrl+Enter/Ctrl+G] Connect  [,] Settings  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit ",
+                        )
                     }
                 }
                 (crate::FocusedPane::Pane1, crate::Pane1Tab::Sniffer) => {
-                    " [↑↓] Scroll  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit ".into()
+                    Cow::Borrowed(" [↑↓] Scroll  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit ")
                 }
-                (crate::FocusedPane::Pane1, crate::Pane1Tab::Dns) => {
-                    " [↑↓/PgUp/PgDn] Move  [t] Test  [s] Apply  [Space] Enable  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit "
-                        .into()
-                }
-                (crate::FocusedPane::Pane1, crate::Pane1Tab::Sources) => {
-                    " [a] Add  [A] Add DNS  [e] Edit  [d] Delete  [u] Update  [Space] Select  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit "
-                        .into()
-                }
+                (crate::FocusedPane::Pane1, crate::Pane1Tab::Dns) => Cow::Borrowed(
+                    " [↑↓/PgUp/PgDn] Move  [t] Test  [s] Apply  [Space] Enable  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit ",
+                ),
+                (crate::FocusedPane::Pane1, crate::Pane1Tab::Sources) => Cow::Borrowed(
+                    " [a] Add  [A] Add DNS  [e] Edit  [d] Delete  [u] Update  [Space] Select  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit ",
+                ),
                 (crate::FocusedPane::Pane1, crate::Pane1Tab::Logs) => {
                     // The tab's own keys are the scroll keys (documented in its
                     // manual section); the hints name what else is live here.
-                    " [↑↓] Scroll  [c] Clear  [t] Targets  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit "
-                        .into()
+                    Cow::Borrowed(
+                        " [↑↓] Scroll  [c] Clear  [t] Targets  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit ",
+                    )
                 }
-                (crate::FocusedPane::Pane2, _) => {
-                    match state.pane2_tab {
-                        crate::Pane2Tab::Metrics => {
-                            " [↑↓] Scroll  [Alt+↑↓] Resize  [1] Pane 1  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit "
-                                .into()
-                        }
-                        crate::Pane2Tab::Details => {
-                            " [↑↓] Scroll  [F1] Compact  [1] Pane 1  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit "
-                                .into()
-                        }
-                        crate::Pane2Tab::Tasks => {
-                            " [↑↓] Select  [d] Delete  [s] Stop  [r] Resume  [1] Pane 1  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit "
-                                .into()
-                        }
-                    }
-                }
+                (crate::FocusedPane::Pane2, _) => match state.pane2_tab {
+                    crate::Pane2Tab::Metrics => Cow::Borrowed(
+                        " [↑↓] Scroll  [Alt+↑↓] Resize  [1] Pane 1  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit ",
+                    ),
+                    crate::Pane2Tab::Details => Cow::Borrowed(
+                        " [↑↓] Scroll  [F1] Compact  [1] Pane 1  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit ",
+                    ),
+                    crate::Pane2Tab::Tasks => Cow::Borrowed(
+                        " [↑↓] Select  [d] Delete  [s] Stop  [r] Resume  [1] Pane 1  [Tab] Pane  [?] Help  [q/Ctrl+C] Quit ",
+                    ),
+                },
             }
         }
     }

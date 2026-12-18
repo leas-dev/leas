@@ -8,7 +8,7 @@ pub mod log_heed;
 pub mod ping;
 pub mod speed_test;
 
-pub use grpc_client::{SysStats, format_bytes, format_uptime};
+pub use grpc_client::{SysStats, format_bytes, format_bytes_display, format_uptime};
 pub use log_heed::HeedLogStorage;
 #[cfg(feature = "quic-ping")]
 pub use ping::QuicPingAdapter;

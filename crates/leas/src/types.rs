@@ -347,7 +347,7 @@ impl FocusedPane {
 pub struct LogLine {
     pub level: compact_str::CompactString,
     pub target: compact_str::CompactString,
-    pub message: String,
+    pub message: Arc<str>,
     /// Session-only structured-field rendering. Rendered by the Logs panel and
     /// never persisted.
     pub detail: Option<String>,
@@ -669,9 +669,9 @@ pub enum CoreEvent {
     /// session-only line moving it forward would step over every unread info+
     /// line behind it and lose them for good.
     TuiLog {
-        target: String,
-        level: String,
-        message: String,
+        target: Arc<str>,
+        level: Arc<str>,
+        message: Arc<str>,
         /// Session-only rendering of every structured field the tracing layer
         /// captured, INCLUDING `db.params`. It deliberately does not go into
         /// `LogMessage`: bind values are application data and one of ours

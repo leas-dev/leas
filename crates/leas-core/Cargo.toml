@@ -16,7 +16,7 @@ default = ["quic-ping"]
 quic-ping = ["dep:quinn", "dep:rustls"]
 [dependencies]
 # ============ Serialization ============
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 
 # ============ Error Handling ============
 thiserror.workspace = true

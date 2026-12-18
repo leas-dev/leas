@@ -1191,8 +1191,8 @@ impl AppState {
                     .into_iter()
                     .rev()
                     .map(|e| LogLine {
-                        level: e.level.into(),
-                        target: e.target.into(),
+                        level: compact_str::CompactString::new(e.level.as_ref()),
+                        target: compact_str::CompactString::new(e.target.as_ref()),
                         message: e.message,
                         // Read back from heed: `detail` is session-only by
                         // design and was never persisted, so it is absent here.
@@ -1350,12 +1350,16 @@ impl AppState {
             .unwrap_or_default()
             .as_nanos() as u64;
 
+        let level: std::sync::Arc<str> = std::sync::Arc::from(level);
+        let target: std::sync::Arc<str> = std::sync::Arc::from(target);
+        let message: std::sync::Arc<str> = std::sync::Arc::from(message);
+
         // Send to heed storage (via background batched writer)
         if let Some(sender) = &self.log_sender_tx {
             let _ = sender.try_send(leas_core::log_heed::LogMessage {
-                level: level.to_string(),
-                target: target.to_string(),
-                message: message.to_string(),
+                level: std::sync::Arc::clone(&level),
+                target: std::sync::Arc::clone(&target),
+                message: std::sync::Arc::clone(&message),
                 timestamp_nanos,
             });
         }
@@ -1366,9 +1370,9 @@ impl AppState {
         // in-flight lines.
         if let Some(tx) = &self.core_event_tx {
             let _ = tx.try_send(crate::CoreEvent::TuiLog {
-                target: target.to_string(),
-                level: level.to_string(),
-                message: message.to_string(),
+                target,
+                level,
+                message,
                 // `log_trace` has no tracing fields to render.
                 detail: None,
                 timestamp_nanos: i64::try_from(timestamp_nanos).unwrap_or(i64::MAX),
@@ -1390,9 +1394,9 @@ impl AppState {
     pub fn log_activity(&mut self, level: &str, target: &str, message: &str) {
         if let Some(tx) = &self.core_event_tx {
             let _ = tx.try_send(crate::CoreEvent::TuiLog {
-                target: target.to_string(),
-                level: level.to_string(),
-                message: message.to_string(),
+                target: target.into(),
+                level: level.into(),
+                message: message.into(),
                 // `log_activity` has no tracing fields to render.
                 detail: None,
                 // Event time, for the same reason as `log_trace`.
