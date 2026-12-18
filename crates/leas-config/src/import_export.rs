@@ -463,10 +463,18 @@ pub fn normalize_remark(s: &str) -> String {
     }
     let trimmed = out.trim();
     if trimmed.is_empty() {
-        String::new()
-    } else {
-        trimmed.to_string()
+        return String::new();
     }
+    if trimmed.len() == out.len() {
+        return out;
+    }
+    let start = out.len() - out.trim_start().len();
+    let end = out.trim_end().len();
+    out.truncate(end);
+    if start > 0 {
+        out.drain(..start);
+    }
+    out
 }
 
 #[inline]

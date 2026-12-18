@@ -20,7 +20,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 
 use super::StackError;
-use super::net::{Command, StackHandle, WRITE_HIGH_WATER, WgStack};
+use super::net::{
+    Command, StackHandle, WRITE_HIGH_WATER, WgStack, recycle_window_buffer, take_window_buffer,
+};
 
 /// Park on `notify`, retrying when it fires. `Ok(())` = retry now.
 fn park(
@@ -164,20 +166,28 @@ impl AsyncWrite for TcpFlow {
             // it the moment the command lands, and a later `fetch_add` would
             // resurrect it (and eventually wrap the counter).
             self.outstanding.fetch_add(data.len(), Ordering::Relaxed);
+            let mut buffer = take_window_buffer(&self.handle.write_pool, data.len());
+            buffer.copy_from_slice(data);
             let command = Command::TcpWrite {
                 handle: self.socket,
                 token: self.token,
-                data: data.to_vec(),
+                data: buffer,
                 credit: Arc::clone(&self.outstanding),
                 wake: Arc::clone(&self.wake),
             };
             match self.handle.cmd.try_send(command) {
                 Ok(()) => return Poll::Ready(Ok(data.len())),
-                Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(mpsc::error::TrySendError::Closed(command)) => {
+                    if let Command::TcpWrite { data, .. } = command {
+                        recycle_window_buffer(&self.handle.write_pool, data);
+                    }
                     self.outstanding.fetch_sub(data.len(), Ordering::Relaxed);
                     return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
                 }
-                Err(mpsc::error::TrySendError::Full(_)) => {
+                Err(mpsc::error::TrySendError::Full(command)) => {
+                    if let Command::TcpWrite { data, .. } = command {
+                        recycle_window_buffer(&self.handle.write_pool, data);
+                    }
                     self.outstanding.fetch_sub(data.len(), Ordering::Relaxed);
                     let space = Arc::clone(&self.space);
                     return match park(&mut self.waiting, &space, cx) {
@@ -281,20 +291,29 @@ impl UdpFlow {
     ///
     /// Fails when the stack closed or its command queue is momentarily full.
     pub fn try_send_to(&self, to: std::net::SocketAddr, data: &[u8]) -> Result<(), StackError> {
-        self.handle
-            .cmd
-            .try_send(Command::UdpSend {
-                handle: self.socket,
-                token: self.token,
-                to,
-                data: data.to_vec(),
-            })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Closed(_) => StackError::Closed,
-                mpsc::error::TrySendError::Full(_) => {
-                    StackError::RefusedRequest("command queue is full".into())
+        let mut buffer = take_window_buffer(&self.handle.write_pool, data.len());
+        buffer.copy_from_slice(data);
+        let command = Command::UdpSend {
+            handle: self.socket,
+            token: self.token,
+            to,
+            data: buffer,
+        };
+        match self.handle.cmd.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(command)) => {
+                if let Command::UdpSend { data, .. } = command {
+                    recycle_window_buffer(&self.handle.write_pool, data);
                 }
-            })
+                Err(StackError::Closed)
+            }
+            Err(mpsc::error::TrySendError::Full(command)) => {
+                if let Command::UdpSend { data, .. } = command {
+                    recycle_window_buffer(&self.handle.write_pool, data);
+                }
+                Err(StackError::RefusedRequest("command queue is full".into()))
+            }
+        }
     }
 
     /// The next datagram the tunnel delivered.
@@ -364,20 +383,29 @@ impl UdpWriter {
     ///
     /// Fails when the stack closed or its command queue is momentarily full.
     pub fn send_to(&self, to: std::net::SocketAddr, data: &[u8]) -> Result<(), StackError> {
-        self.handle
-            .cmd
-            .try_send(Command::UdpSend {
-                handle: self.socket,
-                token: self.token,
-                to,
-                data: data.to_vec(),
-            })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Closed(_) => StackError::Closed,
-                mpsc::error::TrySendError::Full(_) => {
-                    StackError::RefusedRequest("command queue is full".into())
+        let mut buffer = take_window_buffer(&self.handle.write_pool, data.len());
+        buffer.copy_from_slice(data);
+        let command = Command::UdpSend {
+            handle: self.socket,
+            token: self.token,
+            to,
+            data: buffer,
+        };
+        match self.handle.cmd.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(command)) => {
+                if let Command::UdpSend { data, .. } = command {
+                    recycle_window_buffer(&self.handle.write_pool, data);
                 }
-            })
+                Err(StackError::Closed)
+            }
+            Err(mpsc::error::TrySendError::Full(command)) => {
+                if let Command::UdpSend { data, .. } = command {
+                    recycle_window_buffer(&self.handle.write_pool, data);
+                }
+                Err(StackError::RefusedRequest("command queue is full".into()))
+            }
+        }
     }
 }
 
@@ -531,6 +559,7 @@ mod tests {
         let handle = StackHandle {
             cmd,
             space: Arc::clone(&space),
+            write_pool: Arc::new(parking_lot::Mutex::new(Vec::new())),
         };
         let (data_tx, data_rx) = mpsc::channel(2);
         let read_wake = Arc::new(Notify::new());
@@ -568,6 +597,7 @@ mod tests {
         let handle = StackHandle {
             cmd,
             space: Arc::clone(&space),
+            write_pool: Arc::new(parking_lot::Mutex::new(Vec::new())),
         };
         let (_data_tx, data_rx) = mpsc::channel(1);
         let mut flow = TcpFlow::new(
@@ -617,6 +647,7 @@ mod tests {
             StackHandle {
                 cmd,
                 space: Arc::new(Notify::new()),
+                write_pool: Arc::new(parking_lot::Mutex::new(Vec::new())),
             },
             SocketHandle::default(),
             1,

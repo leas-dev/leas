@@ -173,7 +173,7 @@ fn client_for(ctx: &LinkContext) -> Arc<Client> {
     }
     // The padding scheme is shared across the link's sessions; a server update
     // received on one session applies to every session created afterwards.
-    let padding = Arc::new(std::sync::RwLock::new(Arc::new(
+    let padding = Arc::new(parking_lot::RwLock::new(Arc::new(
         PaddingScheme::default_scheme().clone(),
     )));
     let client = Arc::new(Client::new(padding));
@@ -264,7 +264,7 @@ mod tests {
     use crate::protocol::AuthAckSlot;
 
     fn padding() -> Arc<Padding> {
-        Arc::new(std::sync::RwLock::new(Arc::new(
+        Arc::new(parking_lot::RwLock::new(Arc::new(
             PaddingScheme::default_scheme().clone(),
         )))
     }

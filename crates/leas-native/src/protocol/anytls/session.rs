@@ -20,10 +20,12 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::Instant;
+
+use parking_lot::{Mutex, RwLock};
 
 use bytes::Bytes;
 use sha2::{Digest as _, Sha256};
@@ -45,6 +47,10 @@ use crate::protocol::AuthAckSlot;
 const READ_CAPACITY: usize = 32;
 /// Session write queue capacity (frame batches).
 const WRITE_CAPACITY: usize = 64;
+/// Bounded recycled encoded frame buffers shared by the writer task and
+/// streams. A returned buffer is capped so an oversized frame cannot pin.
+const FRAME_POOL_CAP: usize = 64;
+const FRAME_MAX_CAPACITY: usize = 64 * 1024;
 
 /// The client's `client=` settings value; the protocol asks third-party
 /// implementations to identify themselves truthfully.
@@ -71,6 +77,7 @@ struct Inner {
     writer: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     padding: Arc<Padding>,
     last_used: Mutex<Instant>,
+    frames: Mutex<Vec<Vec<u8>>>,
 }
 
 /// One inbound session event delivered to a stream.
@@ -92,10 +99,7 @@ impl Session {
         ack: AuthAckSlot,
         seq: u64,
     ) -> Result<Self, NativeError> {
-        let scheme = padding
-            .read()
-            .expect("anytls padding lock poisoned")
-            .clone();
+        let scheme = padding.read().clone();
         let padding0 = scheme.padding0_len();
         let mut auth = Vec::with_capacity(32 + 2 + padding0);
         auth.extend_from_slice(&Sha256::digest(password.as_bytes()));
@@ -125,9 +129,10 @@ impl Session {
             writer: Mutex::new(None),
             padding: padding.clone(),
             last_used: Mutex::new(Instant::now()),
+            frames: Mutex::new(Vec::new()),
         });
         let (write_tx, write_rx) = mpsc::channel(WRITE_CAPACITY);
-        *inner.writer.lock().expect("anytls writer lock poisoned") = Some(write_tx);
+        *inner.writer.lock() = Some(write_tx);
 
         let settings = frame::frame(
             CMD_SETTINGS,
@@ -160,20 +165,12 @@ impl Session {
     /// Mark the session as just used, so the reaper cannot pick it for
     /// eviction between the pool handing it out and its first stream opening.
     pub fn touch(&self) {
-        *self
-            .inner
-            .last_used
-            .lock()
-            .expect("anytls used lock poisoned") = Instant::now();
+        *self.inner.last_used.lock() = Instant::now();
     }
 
     /// Idle time for the reaper.
     pub fn idle_since(&self) -> Instant {
-        *self
-            .inner
-            .last_used
-            .lock()
-            .expect("anytls used lock poisoned")
+        *self.inner.last_used.lock()
     }
 
     /// Open one stream to `target` (SYN + PSH with the SOCKS5 address).
@@ -183,28 +180,15 @@ impl Session {
         }
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let addr = encode_addr_port_last(target)?;
-        let mut batch = Vec::with_capacity(HEADER_LEN * 2 + addr.len());
+        let mut batch = self.inner.take_frame(HEADER_LEN * 2 + addr.len());
         frame::push_frame(&mut batch, CMD_SYN, id, &[]);
         frame::push_frame(&mut batch, CMD_PSH, id, &addr);
 
         let (tx, rx) = mpsc::channel(READ_CAPACITY);
-        self.inner
-            .streams
-            .lock()
-            .expect("anytls streams lock poisoned")
-            .insert(id, tx);
+        self.inner.streams.lock().insert(id, tx);
         self.inner.active.fetch_add(1, Ordering::Relaxed);
-        *self
-            .inner
-            .last_used
-            .lock()
-            .expect("anytls used lock poisoned") = Instant::now();
-        let writer = self
-            .inner
-            .writer
-            .lock()
-            .expect("anytls writer lock poisoned")
-            .clone();
+        *self.inner.last_used.lock() = Instant::now();
+        let writer = self.inner.writer.lock().clone();
         let Some(writer) = writer else {
             self.unregister(id);
             self.inner.active.fetch_sub(1, Ordering::Relaxed);
@@ -221,22 +205,13 @@ impl Session {
     /// Tear the session down: streams see EOF, tasks stop.
     pub fn close(&self) {
         self.inner.shutdown();
-        for task in self
-            .tasks
-            .lock()
-            .expect("anytls tasks lock poisoned")
-            .drain(..)
-        {
+        for task in self.tasks.lock().drain(..) {
             task.abort();
         }
     }
 
     fn unregister(&self, id: u32) {
-        self.inner
-            .streams
-            .lock()
-            .expect("anytls streams lock poisoned")
-            .remove(&id);
+        self.inner.streams.lock().remove(&id);
     }
 }
 
@@ -249,37 +224,45 @@ impl Drop for Session {
 }
 
 impl Inner {
+    fn take_frame(&self, capacity: usize) -> Vec<u8> {
+        let mut frames = self.frames.lock();
+        let mut buffer = frames.pop().unwrap_or_default();
+        drop(frames);
+        buffer.clear();
+        if buffer.capacity() < capacity {
+            buffer.reserve(capacity);
+        }
+        buffer
+    }
+
+    fn recycle_frame(&self, mut buffer: Vec<u8>) {
+        if buffer.capacity() == 0 || buffer.capacity() > FRAME_MAX_CAPACITY {
+            return;
+        }
+        buffer.clear();
+        let mut frames = self.frames.lock();
+        if frames.len() < FRAME_POOL_CAP {
+            frames.push(buffer);
+        }
+        drop(frames);
+    }
+
     fn shutdown(&self) {
         self.dead.store(true, Ordering::Relaxed);
         // Dropping the per-stream senders is the EOF every stream observes.
-        self.streams
-            .lock()
-            .expect("anytls streams lock poisoned")
-            .clear();
-        self.writer
-            .lock()
-            .expect("anytls writer lock poisoned")
-            .take();
+        self.streams.lock().clear();
+        self.writer.lock().take();
     }
 
     async fn deliver(&self, id: u32, payload: Bytes) {
-        let tx = self
-            .streams
-            .lock()
-            .expect("anytls streams lock poisoned")
-            .get(&id)
-            .cloned();
+        let tx = self.streams.lock().get(&id).cloned();
         if let Some(tx) = tx {
             let _ = tx.send(Event::Data(payload)).await;
         }
     }
 
     async fn finish(&self, id: u32, error: Option<String>) {
-        let tx = self
-            .streams
-            .lock()
-            .expect("anytls streams lock poisoned")
-            .remove(&id);
+        let tx = self.streams.lock().remove(&id);
         if let Some(tx) = tx {
             let event = error.map_or(Event::End, Event::Error);
             let _ = tx.send(event).await;
@@ -287,13 +270,11 @@ impl Inner {
     }
 
     async fn send_control(&self, command: u8, stream_id: u32) {
-        let writer = self
-            .writer
-            .lock()
-            .expect("anytls writer lock poisoned")
-            .clone();
+        let writer = self.writer.lock().clone();
         if let Some(writer) = writer {
-            let _ = writer.send(frame::frame(command, stream_id, &[])).await;
+            let mut frame_bytes = self.take_frame(HEADER_LEN);
+            frame::push_frame(&mut frame_bytes, command, stream_id, &[]);
+            let _ = writer.send(frame_bytes).await;
         }
     }
 }
@@ -345,8 +326,7 @@ async fn read_loop(
             }
             CMD_UPDATE_PADDING_SCHEME => {
                 if let Some(scheme) = PaddingScheme::parse(&payload) {
-                    *inner.padding.write().expect("anytls padding lock poisoned") =
-                        Arc::new(scheme);
+                    *inner.padding.write() = Arc::new(scheme);
                 } else {
                     tracing::warn!(
                         "anytls: server sent an unparseable padding scheme; keeping the current one"
@@ -392,17 +372,16 @@ async fn write_loop(
         let data = match pending.take() {
             Some(mut settings) => {
                 settings.extend_from_slice(&batch);
+                inner.recycle_frame(batch);
                 settings
             }
             None => batch,
         };
         counter += 1;
-        let scheme = inner
-            .padding
-            .read()
-            .expect("anytls padding lock poisoned")
-            .clone();
-        if let Err(error) = write_padded(&mut write_half, &data, counter, &scheme).await {
+        let scheme = inner.padding.read().clone();
+        let result = write_padded(&mut write_half, &data, counter, &scheme).await;
+        inner.recycle_frame(data);
+        if let Err(error) = result {
             tracing::debug!(%error, "anytls: session write failed");
             break;
         }
@@ -514,11 +493,7 @@ impl AnyTlsStream {
     }
 
     fn writer(&self) -> Option<mpsc::Sender<Vec<u8>>> {
-        self.inner
-            .writer
-            .lock()
-            .expect("anytls writer lock poisoned")
-            .clone()
+        self.inner.writer.lock().clone()
     }
 
     /// Drive the queue front: `Ok(accepted payload bytes)` once it is handed
@@ -576,11 +551,7 @@ impl AnyTlsStream {
     }
 
     fn unregister(&self) {
-        self.inner
-            .streams
-            .lock()
-            .expect("anytls streams lock poisoned")
-            .remove(&self.id);
+        self.inner.streams.lock().remove(&self.id);
     }
 }
 
@@ -663,7 +634,7 @@ impl AsyncWrite for AnyTlsStream {
                     return Poll::Ready(Ok(accepted));
                 }
                 let chunk = (buf.len() - accepted).min(frame::MAX_PAYLOAD);
-                let mut encoded = Vec::with_capacity(HEADER_LEN + chunk);
+                let mut encoded = self.inner.take_frame(HEADER_LEN + chunk);
                 frame::push_frame(
                     &mut encoded,
                     CMD_PSH,
@@ -942,6 +913,7 @@ mod tests {
             writer: Mutex::new(Some(writer)),
             padding: padding(),
             last_used: Mutex::new(Instant::now()),
+            frames: Mutex::new(Vec::new()),
         });
         let mut stream = AnyTlsStream::new(7, inner, rx);
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());

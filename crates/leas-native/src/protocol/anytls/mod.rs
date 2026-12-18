@@ -77,7 +77,7 @@ async fn start(
         .map(leas_proto::proto_spec::canonical::SecretString::exposed)
         .filter(|password| !password.is_empty())
         .ok_or_else(|| NativeError::Config("anytls: missing password".into()))?;
-    let padding: Arc<Padding> = Arc::new(std::sync::RwLock::new(Arc::new(
+    let padding: Arc<Padding> = Arc::new(parking_lot::RwLock::new(Arc::new(
         PaddingScheme::default_scheme().clone(),
     )));
     let session = Session::start(stream, password, padding, ctx.ack.clone(), 0).await?;

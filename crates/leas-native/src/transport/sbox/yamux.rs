@@ -14,8 +14,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+
+use parking_lot::Mutex;
+
+use super::{FrameSender, MAX_QUEUED_FRAMES};
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
@@ -61,16 +65,68 @@ pub const MAX_FRAME: usize = INITIAL_WINDOW as usize;
 /// Session-wide in-flight payload cap.
 const MAX_INFLIGHT: usize = 4 * 1024 * 1024;
 
-/// Encode one frame header, appending the payload when present.
-#[must_use]
-pub fn encode_frame(kind: u8, flags: u16, sid: u32, length: u32, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEADER + payload.len());
+const FRAME_POOL_CAP: usize = 64;
+const FRAME_MAX_CAPACITY: usize = 64 * 1024;
+
+fn take_frame(frames: &Arc<Mutex<Vec<Vec<u8>>>>, capacity: usize) -> Vec<u8> {
+    let mut pool = frames.lock();
+    let mut out = pool.pop().unwrap_or_default();
+    drop(pool);
+    out.clear();
+    if out.capacity() < capacity {
+        out.reserve(capacity);
+    }
+    out
+}
+
+fn recycle_frame(frames: &Arc<Mutex<Vec<Vec<u8>>>>, mut frame: Vec<u8>) {
+    if frame.capacity() == 0 || frame.capacity() > FRAME_MAX_CAPACITY {
+        return;
+    }
+    frame.clear();
+    let mut pool = frames.lock();
+    if pool.len() < FRAME_POOL_CAP {
+        pool.push(frame);
+    }
+    drop(pool);
+}
+
+fn encode_frame_into(
+    out: &mut Vec<u8>,
+    kind: u8,
+    flags: u16,
+    sid: u32,
+    length: u32,
+    payload: &[u8],
+) {
+    out.clear();
+    out.reserve(HEADER + payload.len());
     out.push(VERSION);
     out.push(kind);
     out.extend_from_slice(&flags.to_be_bytes());
     out.extend_from_slice(&sid.to_be_bytes());
     out.extend_from_slice(&length.to_be_bytes());
     out.extend_from_slice(payload);
+}
+
+fn encode_pooled(
+    frames: &Arc<Mutex<Vec<Vec<u8>>>>,
+    kind: u8,
+    flags: u16,
+    sid: u32,
+    length: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = take_frame(frames, HEADER + payload.len());
+    encode_frame_into(&mut out, kind, flags, sid, length, payload);
+    out
+}
+
+/// Encode one frame header, appending the payload when present.
+#[must_use]
+pub fn encode_frame(kind: u8, flags: u16, sid: u32, length: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_frame_into(&mut out, kind, flags, sid, length, payload);
     out
 }
 
@@ -159,10 +215,7 @@ impl Window {
     }
 
     fn take(&self, want: usize, cx: &Context<'_>) -> Credit {
-        let mut credit = self
-            .credit
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut credit = self.credit.lock();
         let taken = match (credit.2, credit.0) {
             (true, _) => Credit::Closed,
             (false, 0) => {
@@ -181,10 +234,7 @@ impl Window {
 
     fn add(&self, delta: u32) {
         let waker = {
-            let mut credit = self
-                .credit
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut credit = self.credit.lock();
             credit.0 = credit.0.saturating_add(delta);
             credit.1.take()
         };
@@ -195,10 +245,7 @@ impl Window {
 
     fn close(&self) {
         let waker = {
-            let mut credit = self
-                .credit
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut credit = self.credit.lock();
             credit.2 = true;
             credit.1.take()
         };
@@ -246,10 +293,7 @@ impl Inflight {
 
     /// Reserve `n` bytes, parking the caller when the cap is reached.
     fn try_add(&self, n: usize, cx: &Context<'_>) -> Reservation {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.lock();
         if state.dead {
             return Reservation::Dead;
         }
@@ -264,10 +308,7 @@ impl Inflight {
     /// Return `n` bytes and re-check every parked writer.
     fn release(&self, n: usize) {
         let wakers = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self.state.lock();
             if state.dead {
                 return;
             }
@@ -282,10 +323,7 @@ impl Inflight {
     /// The writer task exited: zero the counter and fail every parked writer.
     fn kill(&self) {
         let wakers = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self.state.lock();
             if state.dead {
                 return;
             }
@@ -307,8 +345,9 @@ struct StreamEntry {
 
 /// A live yamux session.
 pub struct YamuxSession {
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: FrameSender,
     streams: Arc<Mutex<HashMap<u32, StreamEntry>>>,
+    frames: Arc<Mutex<Vec<Vec<u8>>>>,
     next_id: AtomicU32,
     inflight: Arc<Inflight>,
     dead: Arc<AtomicBool>,
@@ -323,29 +362,60 @@ impl YamuxSession {
     #[must_use]
     pub fn new(carrier: BoxStream) -> Self {
         let (mut read_half, mut write_half) = tokio::io::split(carrier);
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (raw_tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let frames = Arc::new(Mutex::new(Vec::new()));
         let streams = Arc::new(Mutex::new(HashMap::<u32, StreamEntry>::new()));
         let dead = Arc::new(AtomicBool::new(false));
-        let inflight = Arc::new(Inflight::new());
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (close, close_rx) = tokio::sync::watch::channel(false);
+        let tx = FrameSender::new(
+            raw_tx,
+            Arc::clone(&queued),
+            Arc::clone(&dead),
+            close.clone(),
+            MAX_QUEUED_FRAMES,
+        );
+        let inflight = Arc::new(Inflight::new());
 
         let write_inflight = Arc::clone(&inflight);
+        let write_frames = Arc::clone(&frames);
+        let write_queued = Arc::clone(&queued);
+        let mut write_close = close.subscribe();
         tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
+            loop {
+                let frame = tokio::select! {
+                    _ = write_close.changed() => break,
+                    frame = rx.recv() => match frame {
+                        Some(frame) => frame,
+                        None => break,
+                    },
+                };
+                write_queued.fetch_sub(1, Ordering::Release);
+                let is_data = frame[1] == TYPE_DATA;
+                let len = if is_data {
+                    usize::try_from(u32::from_be_bytes([
+                        frame[8], frame[9], frame[10], frame[11],
+                    ]))
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
                 if let Err(error) = write_half.write_all(&frame).await {
+                    recycle_frame(&write_frames, frame);
                     tracing::debug!(%error, "sbox yamux writer stopped");
                     break;
                 }
-                if frame[1] == TYPE_DATA {
-                    let len = u32::from_be_bytes([frame[8], frame[9], frame[10], frame[11]]);
-                    write_inflight.release(usize::try_from(len).unwrap_or(0));
+                if is_data {
+                    write_inflight.release(len);
                 }
+                recycle_frame(&write_frames, frame);
             }
             write_inflight.kill();
             let _ = write_half.shutdown().await;
         });
 
         let reader_tx = tx.clone();
+        let read_frames = Arc::clone(&frames);
         let read_streams = Arc::clone(&streams);
         let read_dead = Arc::clone(&dead);
         tokio::spawn(async move {
@@ -367,13 +437,18 @@ impl YamuxSession {
                 match kind {
                     TYPE_PING => {
                         // Echo, per spec: same id/length with ACK.
-                        let _ = reader_tx.send(encode_frame(TYPE_PING, FLAG_ACK, sid, length, &[]));
+                        let _ = reader_tx.send(encode_pooled(
+                            &read_frames,
+                            TYPE_PING,
+                            FLAG_ACK,
+                            sid,
+                            length,
+                            &[],
+                        ));
                     }
                     TYPE_WINDOW_UPDATE => {
                         let entry = {
-                            let streams = read_streams
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let streams = read_streams.lock();
                             streams.get(&sid).cloned()
                         };
                         if let Some(entry) = entry {
@@ -382,16 +457,11 @@ impl YamuxSession {
                                 entry
                                     .recv
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .fail(io::Error::other("sbox yamux stream reset"));
                                 continue;
                             }
                             if flags & FLAG_FIN != 0 {
-                                entry
-                                    .recv
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .end();
+                                entry.recv.lock().end();
                             } else if length > 0 {
                                 entry.window.add(length);
                             }
@@ -419,15 +489,14 @@ impl YamuxSession {
                             }
                         }
                         let entry = {
-                            let streams = read_streams
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let streams = read_streams.lock();
                             streams.get(&sid).cloned()
                         };
                         let Some(entry) = entry else {
                             // A SYN from the server (we are a client): reset it.
                             if flags & FLAG_SYN != 0 {
-                                let _ = reader_tx.send(encode_frame(
+                                let _ = reader_tx.send(encode_pooled(
+                                    &read_frames,
                                     TYPE_WINDOW_UPDATE,
                                     FLAG_RST,
                                     sid,
@@ -440,7 +509,8 @@ impl YamuxSession {
                         if flags & FLAG_SYN != 0 {
                             // Server-initiated stream on a client session.
                             entry.window.close();
-                            let _ = reader_tx.send(encode_frame(
+                            let _ = reader_tx.send(encode_pooled(
+                                &read_frames,
                                 TYPE_WINDOW_UPDATE,
                                 FLAG_RST,
                                 sid,
@@ -454,15 +524,11 @@ impl YamuxSession {
                             entry
                                 .recv
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .fail(io::Error::other("sbox yamux stream reset"));
                             continue;
                         }
                         {
-                            let mut recv = entry
-                                .recv
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let mut recv = entry.recv.lock();
                             // The peer may send at most the window we granted;
                             // more means it ignored the credit, and the stream
                             // buffer (the only bound on the reader) is gone.
@@ -479,26 +545,19 @@ impl YamuxSession {
                             }
                         }
                         if flags & FLAG_FIN != 0 {
-                            entry
-                                .recv
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .end();
+                            entry.recv.lock().end();
                         }
                     }
                     _ => break,
                 }
             }
             read_dead.store(true, Ordering::Release);
-            let streams = read_streams
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let streams = read_streams.lock();
             for entry in streams.values() {
                 entry.window.close();
                 entry
                     .recv
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .fail(io::Error::other("sbox yamux session closed"));
             }
         });
@@ -506,6 +565,7 @@ impl YamuxSession {
         Self {
             tx,
             streams,
+            frames,
             next_id: AtomicU32::new(1),
             inflight,
             dead,
@@ -537,20 +597,24 @@ impl YamuxSession {
         }
         let recv = Arc::new(Mutex::new(RecvState::new()));
         let window = Arc::new(Window::new());
-        self.streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                id,
-                StreamEntry {
-                    recv: Arc::clone(&recv),
-                    window: Arc::clone(&window),
-                },
-            );
+        self.streams.lock().insert(
+            id,
+            StreamEntry {
+                recv: Arc::clone(&recv),
+                window: Arc::clone(&window),
+            },
+        );
         // A zero-delta window update carrying SYN opens the stream.
         if self
             .tx
-            .send(encode_frame(TYPE_WINDOW_UPDATE, FLAG_SYN, id, 0, &[]))
+            .send(encode_pooled(
+                &self.frames,
+                TYPE_WINDOW_UPDATE,
+                FLAG_SYN,
+                id,
+                0,
+                &[],
+            ))
             .is_err()
         {
             return Err(io::Error::new(
@@ -563,6 +627,7 @@ impl YamuxSession {
             recv,
             tx: self.tx.clone(),
             streams: Arc::clone(&self.streams),
+            frames: Arc::clone(&self.frames),
             window,
             inflight: Arc::clone(&self.inflight),
             fin_sent: false,
@@ -571,12 +636,19 @@ impl YamuxSession {
     }
 }
 
+impl Drop for YamuxSession {
+    fn drop(&mut self) {
+        let _ = self.close.send(true);
+    }
+}
+
 /// One yamux stream.
 pub struct YamuxStream {
     id: u32,
     recv: Arc<Mutex<RecvState>>,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: FrameSender,
     streams: Arc<Mutex<HashMap<u32, StreamEntry>>>,
+    frames: Arc<Mutex<Vec<Vec<u8>>>>,
     window: Arc<Window>,
     inflight: Arc<Inflight>,
     fin_sent: bool,
@@ -587,15 +659,17 @@ pub struct YamuxStream {
 impl Drop for YamuxStream {
     fn drop(&mut self) {
         if !self.fin_sent {
-            let _ = self
-                .tx
-                .send(encode_frame(TYPE_WINDOW_UPDATE, FLAG_FIN, self.id, 0, &[]));
+            let _ = self.tx.send(encode_pooled(
+                &self.frames,
+                TYPE_WINDOW_UPDATE,
+                FLAG_FIN,
+                self.id,
+                0,
+                &[],
+            ));
         }
         self.window.close();
-        self.streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.id);
+        self.streams.lock().remove(&self.id);
     }
 }
 
@@ -606,9 +680,14 @@ impl YamuxStream {
         if self.consumed >= WINDOW_UPDATE_AT {
             let delta = self.consumed;
             self.consumed = 0;
-            let _ = self
-                .tx
-                .send(encode_frame(TYPE_WINDOW_UPDATE, 0, self.id, delta, &[]));
+            let _ = self.tx.send(encode_pooled(
+                &self.frames,
+                TYPE_WINDOW_UPDATE,
+                0,
+                self.id,
+                delta,
+                &[],
+            ));
         }
     }
 }
@@ -622,10 +701,7 @@ impl AsyncRead for YamuxStream {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        let mut recv = self
-            .recv
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut recv = self.recv.lock();
         if let Some(front) = recv.chunks.pop_front() {
             let take = front.len().min(buf.remaining());
             buf.put_slice(&front[..take]);
@@ -660,6 +736,12 @@ impl AsyncWrite for YamuxStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        if self.tx.is_dead() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "sbox yamux session is closed",
+            )));
+        }
         let want = buf.len().min(WRITE_CHUNK);
         let take = match self.window.take(want, cx) {
             Credit::Bytes(take) => take,
@@ -678,6 +760,7 @@ impl AsyncWrite for YamuxStream {
                 return Poll::Pending;
             }
             Reservation::Dead => {
+                self.window.add(u32::try_from(take).expect("take ≤ credit"));
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "sbox yamux writer stopped",
@@ -686,7 +769,8 @@ impl AsyncWrite for YamuxStream {
         }
         if self
             .tx
-            .send(encode_frame(
+            .send(encode_pooled(
+                &self.frames,
                 TYPE_DATA,
                 0,
                 self.id,
@@ -696,6 +780,7 @@ impl AsyncWrite for YamuxStream {
             .is_err()
         {
             self.inflight.release(take);
+            self.window.add(u32::try_from(take).expect("take ≤ credit"));
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "sbox yamux session is closed",
@@ -711,9 +796,14 @@ impl AsyncWrite for YamuxStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.fin_sent {
             self.fin_sent = true;
-            let _ = self
-                .tx
-                .send(encode_frame(TYPE_WINDOW_UPDATE, FLAG_FIN, self.id, 0, &[]));
+            let _ = self.tx.send(encode_pooled(
+                &self.frames,
+                TYPE_WINDOW_UPDATE,
+                FLAG_FIN,
+                self.id,
+                0,
+                &[],
+            ));
         }
         Poll::Ready(Ok(()))
     }
@@ -989,14 +1079,7 @@ mod tests {
         assert!(matches!(inflight.try_add(1, &cb), Reservation::Dead));
         // A drained frame's release must not subtract from the zeroed counter.
         inflight.release(MAX_INFLIGHT);
-        assert_eq!(
-            inflight
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .bytes,
-            0
-        );
+        assert_eq!(inflight.state.lock().bytes, 0);
         assert!(matches!(inflight.try_add(1, &ca), Reservation::Dead));
     }
 
@@ -1025,17 +1108,10 @@ mod tests {
         let buffered = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 let entry = {
-                    let streams = session
-                        .streams
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let streams = session.streams.lock();
                     streams.get(&1).expect("stream 1").clone()
                 };
-                let buffered = entry
-                    .recv
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .buffered;
+                let buffered = entry.recv.lock().buffered;
                 if buffered == 20 * 8 * 1024 {
                     break buffered;
                 }

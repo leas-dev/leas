@@ -458,13 +458,14 @@ fn parse_batch(
             protocols.push(protocol);
         }
         for ep in parsed.endpoints {
-            let endpoint = crate::state::endpoint_from_essentials(&ep);
+            let literal_ip = ep.host.parse::<std::net::IpAddr>().ok();
+            let endpoint = crate::state::endpoint_from_essentials_owned(ep);
             let endpoint_id = endpoint.id;
             if seen_links.insert((protocol_id.get(), endpoint_id.get())) {
                 if seen_endpoints.insert(endpoint_id.get()) {
                     // An IP-literal host's address lives in `endpoint_ip`
                     // (db-rewamp D10) — the import writes it with the row.
-                    if let Ok(ip) = ep.host.parse::<std::net::IpAddr>() {
+                    if let Some(ip) = literal_ip {
                         ip_literals.push((endpoint_id, ip));
                     }
                     endpoints.push(endpoint);

@@ -59,20 +59,71 @@ fn encode_varint_stack(mut n: usize) -> ([u8; 8], usize) {
     }
 }
 
-/// Encode one VLESS byte chunk as a gRPC Hunk message. Pure, unit-tested.
-#[must_use]
-pub fn encode_frame(payload: &[u8]) -> Bytes {
+fn encode_frame_into(payload: &[u8], out: &mut Vec<u8>) {
     let (varint, varint_len) = encode_varint_stack(payload.len());
     let hunk_len = 1 + varint_len + payload.len();
     let mut hunk_header_stack = [0u8; 9];
     hunk_header_stack[0] = 0x0A; // field 1, wire type 2 (length-delimited)
     hunk_header_stack[1..=varint_len].copy_from_slice(&varint[..varint_len]);
-    let mut out = bytes::BytesMut::with_capacity(5 + hunk_len);
+    out.clear();
+    out.reserve(5 + hunk_len);
     out.extend_from_slice(&[0u8]);
     out.extend_from_slice(&u32::try_from(hunk_len).unwrap_or(u32::MAX).to_be_bytes());
     out.extend_from_slice(&hunk_header_stack[..=varint_len]);
     out.extend_from_slice(payload);
-    out.freeze()
+}
+
+/// Encode one VLESS byte chunk as a gRPC Hunk message. Pure, unit-tested.
+#[must_use]
+pub fn encode_frame(payload: &[u8]) -> Bytes {
+    let mut out = Vec::new();
+    encode_frame_into(payload, &mut out);
+    Bytes::from(out)
+}
+
+const FRAME_POOL_CAP: usize = 64;
+const FRAME_MAX_CAPACITY: usize = 64 * 1024;
+
+struct FrameBuf {
+    buf: Vec<u8>,
+    pool: std::sync::Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
+}
+
+impl AsRef<[u8]> for FrameBuf {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for FrameBuf {
+    fn drop(&mut self) {
+        if self.buf.capacity() == 0 || self.buf.capacity() > FRAME_MAX_CAPACITY {
+            return;
+        }
+        self.buf.clear();
+        let mut pool = self.pool.lock();
+        if pool.len() < FRAME_POOL_CAP {
+            pool.push(std::mem::take(&mut self.buf));
+        }
+        drop(pool);
+    }
+}
+
+fn encode_frame_owned(
+    payload: &[u8],
+    pool: &std::sync::Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
+) -> Bytes {
+    let mut buf = {
+        let mut buffers = pool.lock();
+        let buf = buffers.pop().unwrap_or_default();
+        drop(buffers);
+        buf
+    };
+    encode_frame_into(payload, &mut buf);
+    Bytes::from_owner(FrameBuf {
+        buf,
+        pool: std::sync::Arc::clone(pool),
+    })
 }
 
 /// Upper bound on a peer-declared gRPC frame (Hunk) length. A legitimate Hunk
@@ -237,6 +288,7 @@ pub struct GrpcStream {
     /// Decoded Hunk payloads awaiting the app: `decode_frame` slices the
     /// frozen staging buffer, so queueing moves `Bytes` — no `to_vec`.
     queued: VecDeque<Bytes>,
+    frame_pool: std::sync::Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
 }
 
 impl GrpcStream {
@@ -253,6 +305,7 @@ impl GrpcStream {
             response: Some(response),
             read_buf: BytesMut::new(),
             queued: VecDeque::new(),
+            frame_pool: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
     }
 }
@@ -379,7 +432,7 @@ impl AsyncWrite for GrpcStream {
         // `poll_capacity` before consuming keeps the AsyncWrite contract
         // (Pending = nothing consumed).
         let take = buf.len().min(16384);
-        let framed = encode_frame(&buf[..take]);
+        let framed = encode_frame_owned(&buf[..take], &self.frame_pool);
         self.send.reserve_capacity(framed.len());
         match Pin::new(&mut self.send).poll_capacity(cx) {
             Poll::Ready(Some(Ok(_))) => {}
@@ -423,6 +476,18 @@ impl AsyncWrite for GrpcStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pooled_frame_roundtrips_and_returns_buffer() {
+        let pool = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let bytes = encode_frame_owned(b"hello", &pool);
+        assert_eq!(bytes.as_ref(), encode_frame(b"hello").as_ref());
+        drop(bytes);
+        assert_eq!(pool.lock().len(), 1, "freed frame returns to the pool");
+        let reused = encode_frame_owned(b"world", &pool);
+        assert_eq!(reused.as_ref(), encode_frame(b"world").as_ref());
+        assert!(pool.lock().is_empty(), "reused buffer was taken back out");
+    }
     use leas_proto::proto_spec::common::GrpcConfig;
     use rstest::rstest;
 

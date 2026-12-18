@@ -685,12 +685,7 @@ fn security_embed(config: &ProtocolConfig) -> Security {
 /// split fills `domain`/`sub_domain`.
 #[must_use]
 pub fn endpoint_from_essentials(ep: &EndpointEssentials) -> Endpoint {
-    let host_type = match ep.host_type {
-        HostKind::Ipv4 => HostType::Ipv4,
-        HostKind::Ipv6 => HostType::Ipv6,
-        HostKind::Dns => HostType::Dns,
-        HostKind::Undefined => HostType::Undefined,
-    };
+    let host_type = endpoint_host_type(ep.host_type);
     let (id, domain, sub_domain) = Endpoint::derive_identity(&ep.host, host_type, ep.port);
     Endpoint {
         id,
@@ -704,6 +699,36 @@ pub fn endpoint_from_essentials(ep: &EndpointEssentials) -> Endpoint {
         created_at: leas_db::models::now_epoch(),
         links: Deferred::default(),
         group_links: Deferred::default(),
+    }
+}
+
+/// Owned variant for import loops that already own the parsed endpoint: moves
+/// `ports` instead of cloning the per-endpoint port list.
+#[must_use]
+pub fn endpoint_from_essentials_owned(ep: EndpointEssentials) -> Endpoint {
+    let host_type = endpoint_host_type(ep.host_type);
+    let (id, domain, sub_domain) = Endpoint::derive_identity(&ep.host, host_type, ep.port);
+    Endpoint {
+        id,
+        domain,
+        sub_domain,
+        port: ep.port,
+        ports: ep.ports,
+        last_source: None,
+        manual_protocol_override: None,
+        resolved_at: None,
+        created_at: leas_db::models::now_epoch(),
+        links: Deferred::default(),
+        group_links: Deferred::default(),
+    }
+}
+
+const fn endpoint_host_type(kind: HostKind) -> HostType {
+    match kind {
+        HostKind::Ipv4 => HostType::Ipv4,
+        HostKind::Ipv6 => HostType::Ipv6,
+        HostKind::Dns => HostType::Dns,
+        HostKind::Undefined => HostType::Undefined,
     }
 }
 

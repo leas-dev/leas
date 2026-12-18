@@ -20,6 +20,38 @@ const CONNECT_TIMEOUT_SECS: u64 = 12;
 /// Bytes one flow may have queued (accepted by the driver, not yet written
 /// into the socket) before its writer parks on its own credit.
 pub(crate) const WRITE_HIGH_WATER: usize = 128 * 1024;
+const BUFFER_POOL_CAP: usize = 64;
+const BUFFER_MAX_CAPACITY: usize = WRITE_HIGH_WATER;
+
+pub(crate) fn take_window_buffer(
+    pool: &Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
+    len: usize,
+) -> Vec<u8> {
+    let mut buffers = pool.lock();
+    let mut buffer = buffers.pop().unwrap_or_default();
+    drop(buffers);
+    buffer.clear();
+    if buffer.capacity() < len {
+        buffer.reserve(len);
+    }
+    buffer.resize(len, 0);
+    buffer
+}
+
+pub(crate) fn recycle_window_buffer(
+    pool: &Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
+    mut buffer: Vec<u8>,
+) {
+    if buffer.capacity() == 0 || buffer.capacity() > BUFFER_MAX_CAPACITY {
+        return;
+    }
+    buffer.clear();
+    let mut buffers = pool.lock();
+    if buffers.len() < BUFFER_POOL_CAP {
+        buffers.push(buffer);
+    }
+    drop(buffers);
+}
 
 /// What a successful TCP open hands back.
 pub(crate) struct TcpOpen {
@@ -84,6 +116,7 @@ pub(crate) struct StackHandle {
     /// Fired after every command the driver pops: a flow whose command could
     /// not be queued parks here and retries.
     pub(crate) space: Arc<tokio::sync::Notify>,
+    pub(crate) write_pool: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
 }
 
 /// A running stack: the driver task plus its command channel.
@@ -118,9 +151,11 @@ impl WgStack {
         }
         let (cmd, rx) = mpsc::channel(64);
         let space = Arc::new(tokio::sync::Notify::new());
+        let write_pool = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let handle = StackHandle {
             cmd,
             space: Arc::clone(&space),
+            write_pool: Arc::clone(&write_pool),
         };
         let read_wake = Arc::new(tokio::sync::Notify::new());
         let task = tokio::spawn(run(
@@ -129,6 +164,7 @@ impl WgStack {
             rx,
             Arc::clone(&read_wake),
             Arc::clone(&space),
+            write_pool,
         ));
         Ok(Self {
             handle,
@@ -195,31 +231,60 @@ const SPARE_CAP: usize = 64;
 pub(crate) struct PacketDevice {
     inbound: VecDeque<Vec<u8>>,
     outbound: Arc<parking_lot::Mutex<OutboundQueue>>,
+    rx_pool: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
     mtu: usize,
 }
 
 impl PacketDevice {
-    const fn new(mtu: usize, outbound: Arc<parking_lot::Mutex<OutboundQueue>>) -> Self {
+    const fn new(
+        mtu: usize,
+        outbound: Arc<parking_lot::Mutex<OutboundQueue>>,
+        rx_pool: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
+    ) -> Self {
         Self {
             inbound: VecDeque::new(),
             outbound,
+            rx_pool,
             mtu,
         }
     }
 
-    fn push(&mut self, packet: Vec<u8>) {
-        if self.inbound.len() < 64 {
-            self.inbound.push_back(packet);
+    fn push_from(&mut self, data: &[u8]) {
+        if self.inbound.len() >= 64 {
+            return;
         }
+        let mut buffers = self.rx_pool.lock();
+        let mut packet = buffers.pop().unwrap_or_default();
+        drop(buffers);
+        packet.clear();
+        packet.extend_from_slice(data);
+        self.inbound.push_back(packet);
     }
 }
 
-pub(crate) struct RxTokenImpl(Vec<u8>);
+pub(crate) struct RxTokenImpl {
+    packet: Vec<u8>,
+    pool: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Drop for RxTokenImpl {
+    fn drop(&mut self) {
+        if self.packet.capacity() == 0 || self.packet.capacity() > WRITE_HIGH_WATER {
+            return;
+        }
+        let packet = std::mem::take(&mut self.packet);
+        let mut buffers = self.pool.lock();
+        if buffers.len() < BUFFER_POOL_CAP {
+            buffers.push(packet);
+        }
+        drop(buffers);
+    }
+}
 pub(crate) struct TxTokenImpl(Arc<parking_lot::Mutex<OutboundQueue>>);
 
 impl smoltcp::phy::RxToken for RxTokenImpl {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        f(&self.0)
+        f(&self.packet)
     }
 }
 
@@ -245,7 +310,13 @@ impl Device for PacketDevice {
 
     fn receive(&mut self, _now: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let packet = self.inbound.pop_front()?;
-        Some((RxTokenImpl(packet), TxTokenImpl(self.outbound.clone())))
+        Some((
+            RxTokenImpl {
+                packet,
+                pool: Arc::clone(&self.rx_pool),
+            },
+            TxTokenImpl(self.outbound.clone()),
+        ))
     }
 
     fn transmit(&mut self, _now: Instant) -> Option<Self::TxToken<'_>> {
@@ -339,9 +410,11 @@ async fn run<L: PacketLink>(
     mut cmds: mpsc::Receiver<Command>,
     read_wake: Arc<tokio::sync::Notify>,
     space: Arc<tokio::sync::Notify>,
+    write_pool: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
 ) {
     let outbound = Arc::new(parking_lot::Mutex::new(OutboundQueue::default()));
-    let mut device = PacketDevice::new(config.mtu, outbound.clone());
+    let rx_pool = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let mut device = PacketDevice::new(config.mtu, outbound.clone(), rx_pool);
     let mut iface = Interface::new(
         IfaceConfig::new(HardwareAddress::Ip),
         &mut device,
@@ -402,6 +475,7 @@ async fn run<L: PacketLink>(
             if queue.spare.len() < SPARE_CAP {
                 queue.spare.push(frame);
             }
+            drop(queue);
         }
 
         // Retry writes the sockets could not take last round.
@@ -420,7 +494,18 @@ async fn run<L: PacketLink>(
                 wrote = true;
             }
         }
-        pending.retain(|_, write| !write.data.is_empty());
+        let mut drained = Vec::new();
+        pending.retain(|_, write| {
+            if write.data.is_empty() {
+                drained.push(std::mem::take(&mut write.data));
+                false
+            } else {
+                true
+            }
+        });
+        for data in drained {
+            recycle_window_buffer(&write_pool, data);
+        }
         if wrote {
             // The bytes just queued need one `poll` to become frames; without
             // this the loop would sleep with a full socket buffer.
@@ -547,6 +632,7 @@ async fn run<L: PacketLink>(
                     .credit
                     .fetch_sub(write.data.len(), std::sync::atomic::Ordering::Relaxed);
                 write.wake.notify_one();
+                recycle_window_buffer(&write_pool, write.data);
             }
             tcp_channels.remove(&handle);
             flows.remove(&handle);
@@ -561,7 +647,7 @@ async fn run<L: PacketLink>(
             received = link.recv(&mut rx_buf) => {
                 match received {
                     Ok(0) => {}
-                    Ok(len) => device.push(rx_buf[..len].to_vec()),
+                    Ok(len) => device.push_from(&rx_buf[..len]),
                     Err(_) => {
                         fail_device(&flows, &pending, &space);
                         return;
@@ -636,6 +722,7 @@ async fn run<L: PacketLink>(
                             credit
                                 .fetch_sub(data.len(), std::sync::atomic::Ordering::Relaxed);
                             wake.notify_one();
+                            recycle_window_buffer(&write_pool, data);
                             continue;
                         }
                         let mut data = data;
@@ -645,20 +732,22 @@ async fn run<L: PacketLink>(
                             credit.fetch_sub(written, std::sync::atomic::Ordering::Relaxed);
                             wake.notify_one();
                         }
-                        if !data.is_empty() {
-                            pending
-                                .entry(handle)
-                                .and_modify(|write| {
-                                    // Append, never replace: a second chunk must
-                                    // not overwrite bytes the socket has not
-                                    // taken yet.
-                                    write.data.extend_from_slice(&data);
-                                })
-                                .or_insert(PendingWrite {
+                        if data.is_empty() {
+                            recycle_window_buffer(&write_pool, data);
+                        } else if let Some(write) = pending.get_mut(&handle) {
+                            // Append, never replace: a second chunk must not
+                            // overwrite bytes the socket has not taken yet.
+                            write.data.extend_from_slice(&data);
+                            recycle_window_buffer(&write_pool, data);
+                        } else {
+                            pending.insert(
+                                handle,
+                                PendingWrite {
                                     data,
                                     credit,
                                     wake,
-                                });
+                                },
+                            );
                         }
                     }
                     Command::TcpShutdown { handle, token } => {
@@ -719,6 +808,7 @@ async fn run<L: PacketLink>(
                                 .get_mut::<udp::Socket>(handle)
                                 .send_slice(&data, endpoint(to));
                         }
+                        recycle_window_buffer(&write_pool, data);
                     }
                     Command::UdpClose { handle, token } => {
                         // The implicit retire above may already have freed the

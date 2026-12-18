@@ -13,8 +13,12 @@
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+
+use parking_lot::Mutex;
+
+use super::{FrameSender, MAX_QUEUED_FRAMES};
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
@@ -44,10 +48,35 @@ pub const MAX_INFLIGHT: usize = 4 * 1024 * 1024;
 /// One frame header's encoded size.
 pub const HEADER: usize = 8;
 
-/// Encode a frame header + payload.
-#[must_use]
-pub fn encode_frame(cmd: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEADER + payload.len());
+const FRAME_POOL_CAP: usize = 64;
+const FRAME_MAX_CAPACITY: usize = 64 * 1024;
+
+fn take_frame(frames: &Arc<Mutex<Vec<Vec<u8>>>>, capacity: usize) -> Vec<u8> {
+    let mut pool = frames.lock();
+    let mut out = pool.pop().unwrap_or_default();
+    drop(pool);
+    out.clear();
+    if out.capacity() < capacity {
+        out.reserve(capacity);
+    }
+    out
+}
+
+fn recycle_frame(frames: &Arc<Mutex<Vec<Vec<u8>>>>, mut frame: Vec<u8>) {
+    if frame.capacity() == 0 || frame.capacity() > FRAME_MAX_CAPACITY {
+        return;
+    }
+    frame.clear();
+    let mut pool = frames.lock();
+    if pool.len() < FRAME_POOL_CAP {
+        pool.push(frame);
+    }
+    drop(pool);
+}
+
+fn encode_frame_into(out: &mut Vec<u8>, cmd: u8, sid: u32, payload: &[u8]) {
+    out.clear();
+    out.reserve(HEADER + payload.len());
     out.push(VERSION);
     out.push(cmd);
     out.extend_from_slice(
@@ -57,6 +86,19 @@ pub fn encode_frame(cmd: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
     );
     out.extend_from_slice(&sid.to_le_bytes());
     out.extend_from_slice(payload);
+}
+
+fn encode_pooled(frames: &Arc<Mutex<Vec<Vec<u8>>>>, cmd: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = take_frame(frames, HEADER + payload.len());
+    encode_frame_into(&mut out, cmd, sid, payload);
+    out
+}
+
+/// Encode a frame header + payload.
+#[must_use]
+pub fn encode_frame(cmd: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_frame_into(&mut out, cmd, sid, payload);
     out
 }
 
@@ -117,10 +159,7 @@ impl Inflight {
 
     /// Try to reserve `n` bytes, parking the caller when over the cap.
     fn try_add(&self, n: usize, cx: &Context<'_>) -> Reservation {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.lock();
         if state.dead {
             return Reservation::Dead;
         }
@@ -135,10 +174,7 @@ impl Inflight {
     /// Return `n` bytes and re-check every parked writer.
     fn release(&self, n: usize) {
         let wakers = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self.state.lock();
             if state.dead {
                 return;
             }
@@ -153,10 +189,7 @@ impl Inflight {
     /// The writer task exited: zero the counter and fail every parked writer.
     fn kill(&self) {
         let wakers = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self.state.lock();
             if state.dead {
                 return;
             }
@@ -194,10 +227,7 @@ impl Bucket {
     async fn reserve(&self, n: usize) {
         loop {
             let admitted = {
-                let mut used = self
-                    .used
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut used = self.used.lock();
                 let admitted = *used + n <= MAX_INFLIGHT;
                 if admitted {
                     *used += n;
@@ -215,10 +245,7 @@ impl Bucket {
     /// Return consumed bytes to the budget.
     fn release(&self, n: usize) {
         {
-            let mut used = self
-                .used
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut used = self.used.lock();
             *used = used.saturating_sub(n);
         }
         self.notify.notify_one();
@@ -227,8 +254,9 @@ impl Bucket {
 
 /// A live smux session.
 pub struct SmuxSession {
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: FrameSender,
     streams: Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Event>>>>,
+    frames: Arc<Mutex<Vec<Vec<u8>>>>,
     next_id: AtomicU32,
     inflight: Arc<Inflight>,
     bucket: Arc<Bucket>,
@@ -250,32 +278,60 @@ impl SmuxSession {
     #[must_use]
     pub fn new(carrier: BoxStream) -> Self {
         let (mut read_half, mut write_half) = tokio::io::split(carrier);
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (raw_tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let frames = Arc::new(Mutex::new(Vec::new()));
         let streams = Arc::new(Mutex::new(
             HashMap::<u32, mpsc::UnboundedSender<Event>>::new(),
         ));
         let dead = Arc::new(AtomicBool::new(false));
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (close, close_rx) = tokio::sync::watch::channel(false);
+        let tx = FrameSender::new(
+            raw_tx,
+            Arc::clone(&queued),
+            Arc::clone(&dead),
+            close.clone(),
+            MAX_QUEUED_FRAMES,
+        );
         let inflight = Arc::new(Inflight::new());
         let bucket = Arc::new(Bucket::new());
-        let (close, close_rx) = tokio::sync::watch::channel(false);
 
         let write_inflight = Arc::clone(&inflight);
+        let write_frames = Arc::clone(&frames);
+        let write_queued = Arc::clone(&queued);
+        let mut write_close = close.subscribe();
         tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
+            loop {
+                let frame = tokio::select! {
+                    _ = write_close.changed() => break,
+                    frame = rx.recv() => match frame {
+                        Some(frame) => frame,
+                        None => break,
+                    },
+                };
+                write_queued.fetch_sub(1, Ordering::Release);
+                let is_data = frame[1] == CMD_PSH;
+                let payload = if is_data {
+                    usize::from(u16::from_le_bytes([frame[2], frame[3]]))
+                } else {
+                    0
+                };
                 if let Err(error) = write_half.write_all(&frame).await {
+                    recycle_frame(&write_frames, frame);
                     tracing::debug!(%error, "sbox smux writer stopped");
                     break;
                 }
-                if frame[1] == CMD_PSH {
-                    let payload = usize::from(u16::from_le_bytes([frame[2], frame[3]]));
+                if is_data {
                     write_inflight.release(payload);
                 }
+                recycle_frame(&write_frames, frame);
             }
             write_inflight.kill();
             let _ = write_half.shutdown().await;
         });
 
         let reader_tx = tx.clone();
+        let read_frames = Arc::clone(&frames);
         let read_streams = Arc::clone(&streams);
         let read_bucket = Arc::clone(&bucket);
         let read_dead = Arc::clone(&dead);
@@ -328,9 +384,7 @@ impl SmuxSession {
                 // receiver, its reserved budget with it.
                 let release: bool;
                 {
-                    let streams = read_streams
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let streams = read_streams.lock();
                     if let Some(stream) = streams.get(&sid) {
                         match cmd {
                             CMD_PSH => {
@@ -350,7 +404,7 @@ impl SmuxSession {
                     } else {
                         if cmd == CMD_SYN {
                             // We are a client: reject a server-initiated stream.
-                            let _ = reader_tx.send(encode_frame(CMD_FIN, sid, &[]));
+                            let _ = reader_tx.send(encode_pooled(&read_frames, CMD_FIN, sid, &[]));
                         }
                         // Nobody will consume this payload: hand its budget back.
                         release = true;
@@ -361,9 +415,7 @@ impl SmuxSession {
                 }
             }
             read_dead.store(true, Ordering::Release);
-            let streams = read_streams
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let streams = read_streams.lock();
             for stream in streams.values() {
                 let _ = stream.send(Event::Error(io::Error::other("sbox smux session closed")));
             }
@@ -372,6 +424,7 @@ impl SmuxSession {
         Self {
             tx,
             streams,
+            frames,
             // The reference's client starts at 1 and pre-increments by 2, so
             // the first stream id is 3.
             next_id: AtomicU32::new(3),
@@ -405,11 +458,12 @@ impl SmuxSession {
             return Err(io::Error::other("sbox smux stream ids exhausted"));
         }
         let (data_tx, data_rx) = mpsc::unbounded_channel();
-        self.streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, data_tx);
-        if self.tx.send(encode_frame(CMD_SYN, id, &[])).is_err() {
+        self.streams.lock().insert(id, data_tx);
+        if self
+            .tx
+            .send(encode_pooled(&self.frames, CMD_SYN, id, &[]))
+            .is_err()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "sbox smux session is closed",
@@ -420,6 +474,7 @@ impl SmuxSession {
             rx: data_rx,
             tx: self.tx.clone(),
             streams: Arc::clone(&self.streams),
+            frames: Arc::clone(&self.frames),
             inflight: Arc::clone(&self.inflight),
             bucket: Arc::clone(&self.bucket),
             read_eof: false,
@@ -429,12 +484,19 @@ impl SmuxSession {
     }
 }
 
+impl Drop for SmuxSession {
+    fn drop(&mut self) {
+        let _ = self.close.send(true);
+    }
+}
+
 /// One smux stream.
 pub struct SmuxStream {
     id: u32,
     rx: mpsc::UnboundedReceiver<Event>,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: FrameSender,
     streams: Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Event>>>>,
+    frames: Arc<Mutex<Vec<Vec<u8>>>>,
     inflight: Arc<Inflight>,
     bucket: Arc<Bucket>,
     /// The peer half-closed (or the session died): reads return EOF.
@@ -448,17 +510,16 @@ pub struct SmuxStream {
 impl Drop for SmuxStream {
     fn drop(&mut self) {
         if !self.fin_sent {
-            let _ = self.tx.send(encode_frame(CMD_FIN, self.id, &[]));
+            let _ = self
+                .tx
+                .send(encode_pooled(&self.frames, CMD_FIN, self.id, &[]));
         }
         // Return every reserved byte this stream never handed up (the
         // reference's `recycleTokens`). The drain and the removal happen under
         // the same lock the reader delivers through, so a frame cannot be
         // queued after the drain and lost with the receiver.
         let held = {
-            let mut streams = self
-                .streams
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut streams = self.streams.lock();
             let mut held = self.pending.as_ref().map_or(0, Bytes::len);
             while let Ok(event) = self.rx.try_recv() {
                 if let Event::Data(bytes) = event {
@@ -536,7 +597,7 @@ impl AsyncWrite for SmuxStream {
         }
         if self
             .tx
-            .send(encode_frame(CMD_PSH, self.id, &buf[..take]))
+            .send(encode_pooled(&self.frames, CMD_PSH, self.id, &buf[..take]))
             .is_err()
         {
             self.inflight.release(take);
@@ -555,7 +616,9 @@ impl AsyncWrite for SmuxStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.fin_sent {
             self.fin_sent = true;
-            let _ = self.tx.send(encode_frame(CMD_FIN, self.id, &[]));
+            let _ = self
+                .tx
+                .send(encode_pooled(&self.frames, CMD_FIN, self.id, &[]));
         }
         Poll::Ready(Ok(()))
     }
@@ -710,14 +773,7 @@ mod tests {
         assert!(matches!(inflight.try_add(1, &ca), Reservation::Dead));
         assert!(matches!(inflight.try_add(1, &cb), Reservation::Dead));
         inflight.release(MAX_INFLIGHT);
-        assert_eq!(
-            inflight
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .bytes,
-            0
-        );
+        assert_eq!(inflight.state.lock().bytes, 0);
         assert!(matches!(inflight.try_add(1, &ca), Reservation::Dead));
     }
 
@@ -737,12 +793,7 @@ mod tests {
                     !a_task.is_finished() && !b_task.is_finished(),
                     "a writer must park on the session cap, not finish"
                 );
-                let bytes = session
-                    .inflight
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .bytes;
+                let bytes = session.inflight.state.lock().bytes;
                 if bytes == MAX_INFLIGHT {
                     break;
                 }
@@ -825,11 +876,7 @@ mod tests {
         }
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let used = *session
-                    .bucket
-                    .used
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let used = *session.bucket.used.lock();
                 if used == MAX_INFLIGHT {
                     break;
                 }
@@ -870,11 +917,7 @@ mod tests {
         );
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                let used = *session
-                    .bucket
-                    .used
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let used = *session.bucket.used.lock();
                 if used == 0 {
                     break;
                 }
@@ -914,11 +957,7 @@ mod tests {
                 .expect("probe data");
             let mut got = [0u8; 2];
             probe.read_exact(&mut got).await.expect("probe read");
-            let used = *session
-                .bucket
-                .used
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let used = *session.bucket.used.lock();
             assert_eq!(used, 0, "round {round}: reserved bytes leaked");
         }
     }
