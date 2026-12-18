@@ -1,0 +1,16 @@
+[package]
+name = "leas-net-lab"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+
+[features]
+default = []
+compio-tests = ["leas-net/compio"]
+
+[dependencies]
+leas-net = { path = "../net", version = "0.1.0", default-features = false }
+
+[lints]
+workspace = true

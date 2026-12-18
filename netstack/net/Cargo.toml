@@ -1,0 +1,18 @@
+[package]
+name = "leas-net"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+
+[features]
+default = []
+std = []
+compio = ["std", "dep:compio"]
+perf-lab = ["compio"]
+
+[dependencies]
+compio = { version = "=0.19.2", optional = true, default-features = false, features = ["net", "time", "io-uring"] }
+
+[lints]
+workspace = true
