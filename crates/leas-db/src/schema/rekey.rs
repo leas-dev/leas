@@ -318,45 +318,107 @@ pub(crate) async fn marker_value(conn: &mut impl toasty::Executor, key: &str) ->
 }
 
 async fn rebuild_identities(tx: &mut impl toasty::Executor) -> Result<()> {
-    // (old id, new id, new sig, canonical encoded config)
-    let mut rekeyed: Vec<(i64, i64, i64, Vec<u8>)> = Vec::new();
-    for (old, kind, config) in read_protocols(tx).await? {
-        let parsed = leas_proto::proto_spec::ParsedProto {
-            endpoints: Vec::new(),
-            protocol: leas_proto::proto_spec::ProtocolEssentials {
-                proto_kind: kind,
-                config: config.clone(),
-            },
-        };
-        let encoded = crate::codec::encode(&config)
-            .map_err(|e| DatabaseError::Generic(format!("rekey: config codec: {e}")))?;
-        // The codec's buffer wipes on drop; the re-key map owns this copy.
-        rekeyed.push((old, parsed.uid(), parsed.sig(), encoded.to_vec()));
+    // Stage only the computed mapping on disk; configs are read and re-encoded
+    // one bounded page at a time instead of holding all decoded configs and a
+    // second encoded copy in memory.
+    toasty::sql::query("DROP TABLE IF EXISTS protocol_identity_map")
+        .exec(&mut *tx)
+        .await?;
+    toasty::sql::query(
+        "CREATE TABLE protocol_identity_map (old_id INTEGER PRIMARY KEY, \
+         new_id INTEGER NOT NULL, sig INTEGER NOT NULL, config BLOB NOT NULL)",
+    )
+    .exec(&mut *tx)
+    .await?;
+
+    let mut last_id = i64::MIN;
+    loop {
+        let page = read_protocols_page(tx, last_id, 200).await?;
+        if page.is_empty() {
+            break;
+        }
+        let page_len = page.len();
+        let mut sink = crate::bulk::BulkSink::new(&IDENTITY_MAP_SPEC);
+        for (old, kind, config) in &page {
+            let parsed = leas_proto::proto_spec::ParsedProto {
+                endpoints: Vec::new(),
+                protocol: leas_proto::proto_spec::ProtocolEssentials {
+                    proto_kind: *kind,
+                    config: config.clone(),
+                },
+            };
+            let encoded = crate::codec::encode(config)
+                .map_err(|e| DatabaseError::Generic(format!("rekey: config codec: {e}")))?;
+            sink.push(
+                &mut *tx,
+                vec![
+                    TypedValue {
+                        value: Value::I64(*old),
+                        ty: db::Type::Integer(8),
+                    },
+                    TypedValue {
+                        value: Value::I64(parsed.uid()),
+                        ty: db::Type::Integer(8),
+                    },
+                    TypedValue {
+                        value: Value::I64(parsed.sig()),
+                        ty: db::Type::Integer(8),
+                    },
+                    TypedValue {
+                        value: Value::Bytes(encoded.to_vec()),
+                        ty: db::Type::Blob,
+                    },
+                ],
+            )
+            .await?;
+        }
+        sink.finish(&mut *tx).await?;
+        last_id = page.last().expect("non-empty page").0;
+        if page_len < 200 {
+            break;
+        }
     }
 
     // Collision groups: identical recomputed identity, different old rows.
-    let mut groups: std::collections::BTreeMap<i64, Vec<i64>> = std::collections::BTreeMap::new();
-    for &(old, new, ..) in &rekeyed {
-        groups.entry(new).or_default().push(old);
-    }
-    let mut losers: Vec<(i64, i64)> = Vec::new(); // (loser old, survivor old)
-    for olds in groups.values().filter(|v| v.len() > 1) {
-        let survivor = *olds.iter().min().expect("non-empty group");
-        for &old in olds {
-            if old != survivor {
-                losers.push((old, survivor));
+    let rows = toasty::sql::query(
+        "SELECT old_id, new_id FROM protocol_identity_map ORDER BY new_id, old_id",
+    )
+    .exec(&mut *tx)
+    .await?;
+    let mut losers: Vec<(i64, i64)> = Vec::new();
+    let mut current: Option<(i64, i64)> = None;
+    for row in &rows {
+        let Value::Record(fields) = row else { continue };
+        let (Some(Value::I64(old)), Some(Value::I64(new))) = (fields.first(), fields.get(1)) else {
+            continue;
+        };
+        match current {
+            Some((group, survivor)) if group == *new => {
+                if *old != survivor {
+                    losers.push((*old, survivor));
+                }
             }
+            _ => current = Some((*new, *old)),
         }
     }
     if !losers.is_empty() {
         merge_collisions(tx, &losers).await?;
+        for chunk in losers.chunks(400) {
+            let list = chunk
+                .iter()
+                .map(|(loser, _)| loser.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            toasty::sql::statement(format!(
+                "DELETE FROM protocol_identity_map WHERE old_id IN ({list})"
+            ))
+            .exec(&mut *tx)
+            .await?;
+        }
     }
 
-    let losers_set: std::collections::BTreeSet<i64> = losers.iter().map(|(l, _)| *l).collect();
-    rekeyed.retain(|(old, ..)| !losers_set.contains(old));
-
-    rebuild_protocols(tx, &rekeyed).await?;
-    rebuild_profile_stats(tx, &rekeyed).await?;
+    rebuild_protocols(tx).await?;
+    rebuild_profile_stats(tx).await?;
 
     // `endpoints.manual_protocol_override` points at a protocol id; re-point
     // losers before their rows disappear, then move winners to their new ids.
@@ -368,14 +430,17 @@ async fn rebuild_identities(tx: &mut impl toasty::Executor) -> Result<()> {
         .exec(&mut *tx)
         .await?;
     }
-    for &(old, new, ..) in &rekeyed {
-        toasty::sql::statement(format!(
-            "UPDATE endpoints SET manual_protocol_override = {new} \
-             WHERE manual_protocol_override = {old}"
-        ))
+    toasty::sql::statement(
+        "UPDATE endpoints SET manual_protocol_override = \
+         (SELECT m.new_id FROM protocol_identity_map m \
+          WHERE m.old_id = endpoints.manual_protocol_override) \
+         WHERE manual_protocol_override IN (SELECT old_id FROM protocol_identity_map)",
+    )
+    .exec(&mut *tx)
+    .await?;
+    toasty::sql::query("DROP TABLE IF EXISTS protocol_identity_map")
         .exec(&mut *tx)
         .await?;
-    }
 
     // Rank rows and link states cache protocol ids; drop both caches so the
     // post-open rebuild derives them from the re-keyed links. The
@@ -722,6 +787,42 @@ pub(crate) async fn stamp_marker(
     Ok(())
 }
 
+/// Read one bounded page of protocol rows in ascending id order.
+async fn read_protocols_page(
+    tx: &mut impl toasty::Executor,
+    after: i64,
+    limit: usize,
+) -> Result<
+    Vec<(
+        i64,
+        leas_proto::proto_spec::ProtocolKind,
+        leas_proto::proto_spec::ProtocolConfig,
+    )>,
+> {
+    let rows = toasty::sql::query(format!(
+        "SELECT id, proto_kind, config FROM protocols WHERE id > {after} ORDER BY id LIMIT {limit}"
+    ))
+    .exec(tx)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (Some(id), Some(kind), Some(config)) =
+            (i64_at(&row, 0), text_at(&row, 1), value_at(&row, 2))
+        else {
+            return Err(DatabaseError::Generic(
+                "rekey: a protocols row has a NULL id/kind/config".into(),
+            ));
+        };
+        let kind = serde_json::from_value(serde_json::Value::String(kind.clone()))
+            .or_else(|_| serde_json::from_str(&kind))
+            .map_err(|e| DatabaseError::Generic(format!("rekey: bad proto_kind: {e}")))?;
+        let config: leas_proto::proto_spec::ProtocolConfig = crate::codec::decode_value(config)
+            .map_err(|e| DatabaseError::Generic(format!("rekey: bad protocol config: {e}")))?;
+        out.push((id, kind, config));
+    }
+    Ok(out)
+}
+
 /// Read `(id, kind, config)` from every protocol row.
 async fn read_protocols(
     tx: &mut impl toasty::Executor,
@@ -865,10 +966,7 @@ const IDENTITY_MAP_SPEC: crate::bulk::BulkSpec = crate::bulk::BulkSpec {
 };
 
 /// Rebuild `protocols` into a fresh table with the recomputed ids/sigs.
-async fn rebuild_protocols(
-    tx: &mut impl toasty::Executor,
-    rekeyed: &[(i64, i64, i64, Vec<u8>)],
-) -> Result<()> {
+async fn rebuild_protocols(tx: &mut impl toasty::Executor) -> Result<()> {
     let ddl = table_ddl(tx, "protocols", "protocols_identity_new").await?;
     let indexes = index_ddl(tx, "protocols").await?;
     toasty::sql::query("DROP TABLE IF EXISTS protocols_identity_new")
@@ -881,44 +979,6 @@ async fn rebuild_protocols(
         .map(|c| format!("\"{c}\""))
         .collect::<Vec<_>>()
         .join(", ");
-
-    // One mapping table + one join copy, not one statement per row: a feed's
-    // 100k protocols spent minutes in per-row INSERT/UPDATE before this.
-    toasty::sql::query("DROP TABLE IF EXISTS protocol_identity_map")
-        .exec(&mut *tx)
-        .await?;
-    toasty::sql::query(
-        "CREATE TABLE protocol_identity_map (old_id INTEGER PRIMARY KEY, \
-         new_id INTEGER NOT NULL, sig INTEGER NOT NULL, config BLOB NOT NULL)",
-    )
-    .exec(&mut *tx)
-    .await?;
-    let mut sink = crate::bulk::BulkSink::new(&IDENTITY_MAP_SPEC);
-    for (old, new, sig, config) in rekeyed {
-        sink.push(
-            &mut *tx,
-            vec![
-                TypedValue {
-                    value: Value::I64(*old),
-                    ty: db::Type::Integer(8),
-                },
-                TypedValue {
-                    value: Value::I64(*new),
-                    ty: db::Type::Integer(8),
-                },
-                TypedValue {
-                    value: Value::I64(*sig),
-                    ty: db::Type::Integer(8),
-                },
-                TypedValue {
-                    value: Value::Bytes(config.clone()),
-                    ty: db::Type::Blob,
-                },
-            ],
-        )
-        .await?;
-    }
-    sink.finish(&mut *tx).await?;
 
     let select = columns
         .iter()
@@ -951,10 +1011,7 @@ async fn rebuild_protocols(
 }
 
 /// Rebuild `profile_stats` into a fresh table with the recomputed protocol ids.
-async fn rebuild_profile_stats(
-    tx: &mut impl toasty::Executor,
-    _rekeyed: &[(i64, i64, i64, Vec<u8>)],
-) -> Result<()> {
+async fn rebuild_profile_stats(tx: &mut impl toasty::Executor) -> Result<()> {
     let ddl = table_ddl(tx, "profile_stats", "profile_stats_identity_new").await?;
     let indexes = index_ddl(tx, "profile_stats").await?;
     toasty::sql::query("DROP TABLE IF EXISTS profile_stats_identity_new")
@@ -994,9 +1051,6 @@ async fn rebuild_profile_stats(
     for sql in indexes {
         toasty::sql::query(sql).exec(&mut *tx).await?;
     }
-    toasty::sql::query("DROP TABLE IF EXISTS protocol_identity_map")
-        .exec(&mut *tx)
-        .await?;
     Ok(())
 }
 
@@ -1329,6 +1383,46 @@ mod tests {
             .expect("ids");
         let again: Vec<i64> = rows.iter().filter_map(|r| i64_at(r, 0)).collect();
         assert_eq!(again, ids);
+    }
+
+    #[tokio::test]
+    async fn identity_rekey_pages_more_than_two_hundred_protocols() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rekey-pages.db");
+        let mut expected = Vec::new();
+        {
+            let db = Database::open(&path).await.expect("open");
+            let mut conn = db.connection().await.expect("connection");
+            let mut protocols = Vec::new();
+            for i in 1..=205i64 {
+                let config = ProtocolConfig::Redirect(PlaceholderConfig::new(
+                    "redirect".to_string(),
+                    i.to_be_bytes().to_vec(),
+                ));
+                let (new, ..) = new_id(config);
+                expected.push(new);
+                protocols.push(protocol(i, i, &i.to_be_bytes()));
+            }
+            let mut tx = conn.transaction().await.expect("tx");
+            crate::upsert_protocols_bulk(&mut tx, &protocols)
+                .await
+                .expect("protocols");
+            tx.commit().await.expect("commit");
+            toasty::sql::query("DELETE FROM app_meta WHERE key = 'identity_version'")
+                .exec(&mut conn)
+                .await
+                .expect("clear marker");
+        }
+        let db = Database::open(&path).await.expect("reopen");
+        let mut conn = db.connection().await.expect("connection");
+        let rows = toasty::sql::query("SELECT id FROM protocols ORDER BY id")
+            .exec(&mut conn)
+            .await
+            .expect("ids");
+        let mut got: Vec<i64> = rows.iter().filter_map(|r| i64_at(r, 0)).collect();
+        got.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(got, expected, "all pages re-key exactly once");
     }
 
     fn vless_config(uuid: &str, encryption: Option<&str>) -> ProtocolConfig {
