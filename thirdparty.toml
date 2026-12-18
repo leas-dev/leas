@@ -51,6 +51,21 @@ tags = "#socks5 #rust #tokio #client"
 standards = "SOCKS5 (RFC 1928); SOCKS4/4a"
 
 [[entry]]
+name = "b4"
+kind = "git"
+status = "reference"
+host = "github"
+frozen = false
+remote = "https://github.com/DanielLavrushin/b4.git"
+ref = "main@309af19377c5"
+sha = "309af19377c5665ebc20824a0cd2e8fb779bf7f3"
+shallow = true
+what = "Bye Bye Big Bro: Go DPI bypass service with sets, NFQUEUE/TUN engine, web UI, discovery, watchdog and DPI detector"
+domain = "DPI bypass service"
+tags = "#dpi-bypass #censorship #go #netfilter #nftables #discovery"
+standards = "TCP/UDP/QUIC; TLS/HTTP/STUN/DNS/MTProto; NFQUEUE/TUN/TPROXY; fake/split/disorder/OOB/ipfrag/wssize/fake SYN/TCP MD5; geosite/geoip; DoH/DoT/DNS pins"
+
+[[entry]]
 name = "Bushuray-tui"
 kind = "git"
 status = "pinned-tag"
@@ -276,6 +291,21 @@ what = "Auto-updated public VPN config collection (GitLab)"
 domain = "subscription feed"
 tags = "#subscriptions #vpn-configs #gitlab"
 standards = "V2Ray/VLESS/Hysteria/Trojan/VMess/REALITY/Shadowsocks share links"
+
+[[entry]]
+name = "GoodbyeDPI"
+kind = "git"
+status = "reference"
+host = "github"
+frozen = false
+remote = "https://github.com/ValdikSS/GoodbyeDPI.git"
+ref = "master@f593a276f9ec"
+sha = "f593a276f9ec753889f80208c6a7c5cf455df94a"
+shallow = true
+what = "Windows WinDivert DPI circumvention utility: TCP fragmentation, fake requests, HTTP header tricks, DNS redirect"
+domain = "DPI bypass utility"
+tags = "#dpi-bypass #censorship #windows #windivert #c"
+standards = "HTTP/HTTPS/TLS; QUIC block; passive DPI RST/redirect drop; DNS redirect; TCP fragmentation; fake TTL/checksum/sequence"
 
 [[entry]]
 name = "hashify"
@@ -1133,6 +1163,21 @@ what = "Yet Another Multiplexer for Go"
 domain = "multiplexing"
 tags = "#yamux #mux #go"
 standards = "Stream-oriented multiplexing over TCP/UDS"
+
+[[entry]]
+name = "zapret2"
+kind = "git"
+status = "reference"
+host = "github"
+frozen = false
+remote = "https://github.com/bol-van/zapret2.git"
+ref = "master@581990d4f5c8"
+sha = "581990d4f5c8ccd39aed6f471ddc719ca3c7fd0f"
+shallow = true
+what = "Autonomous DPI circumvention toolkit: C packet engine (nfqws2/winws2) with Lua strategy library and blockcheck2 tester (bol-van)"
+domain = "DPI bypass toolkit"
+tags = "#dpi-bypass #censorship #c #lua #netfilter #windivert"
+standards = "TCP/UDP/QUIC/TLS/HTTP/XMPP/MTProto/DTLS; nftables/iptables/ipfw/pf/WinDivert; fake/split/disorder/OOB/ipfrag/wssize; autohostlist + blockcheck2"
 
 [[entry]]
 name = "zellij"

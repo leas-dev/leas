@@ -47,6 +47,7 @@ committed manifest (`what` / `domain` / `tags` / `standards` per entry).
 | `anytls-go` | AnyTLS proxy protocol reference implementation (Go) | proxy protocol | #anytls #tls-in-tls #go #reference | AnyTLS; TLS-in-TLS fingerprint mitigation; connection reuse |
 | `anytls-rs` | High-performance AnyTLS proxy in Rust, sing-box interop | proxy server | #anytls #rust #observability #socks5 | AnyTLS; SOCKS5; HTTP CONNECT; TLS cert hot reload; sing-box outbound |
 | `async-socks5` | Async SOCKS5/4/4a client, Tokio, no unsafe | SOCKS client | #socks5 #rust #tokio #client | SOCKS5 (RFC 1928); SOCKS4/4a |
+| `b4` | Bye Bye Big Bro: Go DPI bypass service with sets, NFQUEUE/TUN engine, web UI, discovery, watchdog and DPI detector | DPI bypass service | #dpi-bypass #censorship #go #netfilter #nftables #discovery | TCP/UDP/QUIC; TLS/HTTP/STUN/DNS/MTProto; NFQUEUE/TUN/TPROXY; fake/split/disorder/OOB/ipfrag/wssize/fake SYN/TCP MD5; geosite/geoip; DoH/DoT/DNS pins |
 | `Bushuray-tui` | Keyboard-driven Xray TUI (Go, bubbletea) | desktop TUI client | #tui #xray #go #bubbletea | Xray client; terminal UI |
 | `Corduit` | Synchronous no_std-ready unified proxy engine, Clash/sing-box-shaped (Rust, blueokanna) | proxy core | #proxy-core #rust #sync #no-std #clash | VLESS/VMess/Trojan/SS/SSR/Snell/WireGuard/Naive; opt-in TUIC/Hysteria/Hysteria2/ShadowTLS/REALITY; .srs/.mrs rulesets; geosite/geoip/mmdb; fake-IP DNS; smoltcp TUN netstack |
 | `Courierust` | Zero-dependency HTTP/1.1+2+3/WebSocket/gRPC stack with from-scratch TLS 1.2/1.3 (Rust, blueokanna) | HTTP stack library | #http #h2 #h3 #quic #tls #websocket #grpc #fingerprint | HTTP/1.1; H2 (RFC 9113, HPACK RFC 7541, RFC 9218 priority); H3/QUIC (RFC 9000); WS (RFC 6455/7692); gRPC; TLS 1.2/1.3; JA3/JA4 + Chrome h2 fingerprint |
@@ -62,6 +63,7 @@ committed manifest (`what` / `domain` / `tags` / `standards` per entry).
 | `geektls` | Multilingual TLS/HTTP full-stack fingerprint forge | fingerprint library | #tls #http2 #http3 #quic #ja3 #ja4 | JA3/JA4; HTTP/2 Akamai fingerprint + HPACK; HTTP/3 + QUIC; TCP-layer fingerprint; Python/Node/Go APIs |
 | `go-shadowsocks2` | Shadowsocks implementation in Go | proxy server | #shadowsocks #go #proxy | Shadowsocks; SOCKS5 UDP Associate; Linux netfilter TCP redirect |
 | `goida-vpn-configs` | Auto-updated public VPN config collection (GitLab) | subscription feed | #subscriptions #vpn-configs #gitlab | V2Ray/VLESS/Hysteria/Trojan/VMess/REALITY/Shadowsocks share links |
+| `GoodbyeDPI` | Windows WinDivert DPI circumvention utility: TCP fragmentation, fake requests, HTTP header tricks, DNS redirect | DPI bypass utility | #dpi-bypass #censorship #windows #windivert #c | HTTP/HTTPS/TLS; QUIC block; passive DPI RST/redirect drop; DNS redirect; TCP fragmentation; fake TTL/checksum/sequence |
 | `hashify` | Compile-time perfect hash macro crate (Rust) | compiler macro | #macro #hash #rust #no-alloc | Perfect hash lookups; no runtime deps; no unsafe |
 | `hysteria` | Hysteria 2 QUIC-based proxy (Go) | proxy server | #hysteria2 #quic #go #proxy | Hysteria 2; QUIC; congestion control (Brutal) |
 | `hysteria-legacy-v1` | Hysteria v1 (hy1 branch), QUIC proxy | proxy server | #hysteria #quic #go #legacy | Hysteria v1; QUIC |
@@ -119,18 +121,20 @@ committed manifest (`what` / `domain` / `tags` / `standards` per entry).
 | `xray-config-toolkit` | Xray config builder / Iranian-site bypass | config tool | #config-tool #xray #iran | Xray configs; subscription links; bypass rulesets |
 | `Xray-core` | XTLS Xray-core network tools (Go) | proxy core | #xray #xtls #go #proxy-core | VLESS; VMess; Trojan; SS; REALITY; XTLS Vision; XHTTP; TCP/WS/gRPC/QUIC |
 | `yamux` | Yet Another Multiplexer for Go | multiplexing | #yamux #mux #go | Stream-oriented multiplexing over TCP/UDS |
+| `zapret2` | Autonomous DPI circumvention toolkit: C packet engine (nfqws2/winws2) with Lua strategy library and blockcheck2 tester (bol-van) | DPI bypass toolkit | #dpi-bypass #censorship #c #lua #netfilter #windivert | TCP/UDP/QUIC/TLS/HTTP/XMPP/MTProto/DTLS; nftables/iptables/ipfw/pf/WinDivert; fake/split/disorder/OOB/ipfrag/wssize; autohostlist + blockcheck2 |
 | `zellij` | Terminal workspace / multiplexer (Rust) | terminal multiplexer | #terminal #multiplexer #rust #tui | Panes/tabs; terminal multiplexing (local edits) |
 | `ZeroNet` | Persian VPN client on Rust 'Zray' core | VPN client | #vpn-client #rust #persian | VPN protocols; Zray core (local edits) |
 
 ## Pins (exact tag / revision per entry)
 
-Total: 77 (gone: 2, frozen: 0, private-host: 0, ad-hoc-research: 0, pinned-tag: 23, reference: 52)
+Total: 80 (gone: 2, frozen: 0, private-host: 0, ad-hoc-research: 0, pinned-tag: 23, reference: 55)
 
 | folder | kind | status | host | ref | sha |
 | --- | --- | --- | --- | --- | --- |
 | `anytls-go` | git | reference | github | `main@fd6167acd6d7` | `fd6167acd6d7` |
 | `anytls-rs` | git | reference | github | `main@f09613e0102d` | `f09613e0102d` |
 | `async-socks5` | git | reference | github | `master@a6f55c11742c` | `a6f55c11742c` |
+| `b4` | git | reference | github | `main@309af19377c5` | `309af19377c5` |
 | `Bushuray-tui` | git | pinned-tag | github | `v0.2.3` | `b89fe5514328` |
 | `Corduit` | git | reference | github | `main@53260a4af3d6` | `53260a4af3d6` |
 | `Courierust` | git | reference | github | `main@e0eea1ee948c` | `e0eea1ee948c` |
@@ -146,6 +150,7 @@ Total: 77 (gone: 2, frozen: 0, private-host: 0, ad-hoc-research: 0, pinned-tag: 
 | `geektls` | git | reference | github | `bindings/golang/v0.2.2` | `3b64bcf0b0a1` |
 | `go-shadowsocks2` | git | reference | github | `master@e1fe9ea73740` | `e1fe9ea73740` |
 | `goida-vpn-configs` | git | reference | gitlab | `main@c8858d9a19eb` | `c8858d9a19eb` |
+| `GoodbyeDPI` | git | reference | github | `master@f593a276f9ec` | `f593a276f9ec` |
 | `hashify` | git | pinned-tag | github | `v0.3.2` | `b6f1ab99609d` |
 | `hysteria` | git | reference | github | `master@747a11182458` | `747a11182458` |
 | `hysteria-legacy-v1` | git | reference | github | `hy1@ac56271d0303` | `ac56271d0303` |
@@ -203,6 +208,7 @@ Total: 77 (gone: 2, frozen: 0, private-host: 0, ad-hoc-research: 0, pinned-tag: 
 | `xray-config-toolkit` | git | reference | github | `main@bbbd28ae0b55` | `bbbd28ae0b55` |
 | `Xray-core` | git | pinned-tag | github | `v26.11.9` | `676eaf66f8f0` |
 | `yamux` | git | pinned-tag | github | `v0.1.2` | `17017e907efc` |
+| `zapret2` | git | reference | github | `master@581990d4f5c8` | `581990d4f5c8` |
 | `zellij` | git | reference | github | `main@9e7be20f5c15` | `9e7be20f5c15` |
 | `ZeroNet` | git | pinned-tag | github | `v0.4.4` | `186469844ef7` |
 

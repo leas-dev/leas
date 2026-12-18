@@ -46,6 +46,7 @@ CURATION: dict[str, str] = {
     "anytls-go": "AnyTLS proxy protocol reference implementation (Go) | proxy protocol | #anytls #tls-in-tls #go #reference | AnyTLS; TLS-in-TLS fingerprint mitigation; connection reuse",
     "anytls-rs": "High-performance AnyTLS proxy in Rust, sing-box interop | proxy server | #anytls #rust #observability #socks5 | AnyTLS; SOCKS5; HTTP CONNECT; TLS cert hot reload; sing-box outbound",
     "async-socks5": "Async SOCKS5/4/4a client, Tokio, no unsafe | SOCKS client | #socks5 #rust #tokio #client | SOCKS5 (RFC 1928); SOCKS4/4a",
+    "b4": "Bye Bye Big Bro: Go DPI bypass service with sets, NFQUEUE/TUN engine, web UI, discovery, watchdog and DPI detector | DPI bypass service | #dpi-bypass #censorship #go #netfilter #nftables #discovery | TCP/UDP/QUIC; TLS/HTTP/STUN/DNS/MTProto; NFQUEUE/TUN/TPROXY; fake/split/disorder/OOB/ipfrag/wssize/fake SYN/TCP MD5; geosite/geoip; DoH/DoT/DNS pins",
     "Bushuray-tui": "Keyboard-driven Xray TUI (Go, bubbletea) | desktop TUI client | #tui #xray #go #bubbletea | Xray client; terminal UI",
     "craftls": "rustls fork with customizable ClientHello fingerprint | TLS library | #tls #rustls #rust #fingerprint | TLS 1.3; ClientHello customization",
     "Corduit": "Synchronous no_std-ready unified proxy engine, Clash/sing-box-shaped (Rust, blueokanna) | proxy core | #proxy-core #rust #sync #no-std #clash | VLESS/VMess/Trojan/SS/SSR/Snell/WireGuard/Naive; opt-in TUIC/Hysteria/Hysteria2/ShadowTLS/REALITY; .srs/.mrs rulesets; geosite/geoip/mmdb; fake-IP DNS; smoltcp TUN netstack",
@@ -61,6 +62,7 @@ CURATION: dict[str, str] = {
     "geektls": "Multilingual TLS/HTTP full-stack fingerprint forge | fingerprint library | #tls #http2 #http3 #quic #ja3 #ja4 | JA3/JA4; HTTP/2 Akamai fingerprint + HPACK; HTTP/3 + QUIC; TCP-layer fingerprint; Python/Node/Go APIs",
     "go-shadowsocks2": "Shadowsocks implementation in Go | proxy server | #shadowsocks #go #proxy | Shadowsocks; SOCKS5 UDP Associate; Linux netfilter TCP redirect",
     "goida-vpn-configs": "Auto-updated public VPN config collection (GitLab) | subscription feed | #subscriptions #vpn-configs #gitlab | V2Ray/VLESS/Hysteria/Trojan/VMess/REALITY/Shadowsocks share links",
+    "GoodbyeDPI": "Windows WinDivert DPI circumvention utility: TCP fragmentation, fake requests, HTTP header tricks, DNS redirect | DPI bypass utility | #dpi-bypass #censorship #windows #windivert #c | HTTP/HTTPS/TLS; QUIC block; passive DPI RST/redirect drop; DNS redirect; TCP fragmentation; fake TTL/checksum/sequence",
     "hashify": "Compile-time perfect hash macro crate (Rust) | compiler macro | #macro #hash #rust #no-alloc | Perfect hash lookups; no runtime deps; no unsafe",
     "hysteria": "Hysteria 2 QUIC-based proxy (Go) | proxy server | #hysteria2 #quic #go #proxy | Hysteria 2; QUIC; congestion control (Brutal)",
     "hysteria-legacy-v1": "Hysteria v1 (hy1 branch), QUIC proxy | proxy server | #hysteria #quic #go #legacy | Hysteria v1; QUIC",
@@ -118,6 +120,7 @@ CURATION: dict[str, str] = {
     "xray-config-toolkit": "Xray config builder / Iranian-site bypass | config tool | #config-tool #xray #iran | Xray configs; subscription links; bypass rulesets",
     "Xray-core": "XTLS Xray-core network tools (Go) | proxy core | #xray #xtls #go #proxy-core | VLESS; VMess; Trojan; SS; REALITY; XTLS Vision; XHTTP; TCP/WS/gRPC/QUIC",
     "yamux": "Yet Another Multiplexer for Go | multiplexing | #yamux #mux #go | Stream-oriented multiplexing over TCP/UDS",
+    "zapret2": "Autonomous DPI circumvention toolkit: C packet engine (nfqws2/winws2) with Lua strategy library and blockcheck2 tester (bol-van) | DPI bypass toolkit | #dpi-bypass #censorship #c #lua #netfilter #windivert | TCP/UDP/QUIC/TLS/HTTP/XMPP/MTProto/DTLS; nftables/iptables/ipfw/pf/WinDivert; fake/split/disorder/OOB/ipfrag/wssize; autohostlist + blockcheck2",
     "zellij": "Terminal workspace / multiplexer (Rust) | terminal multiplexer | #terminal #multiplexer #rust #tui | Panes/tabs; terminal multiplexing (local edits)",
     "ZeroNet": "Persian VPN client on Rust 'Zray' core | VPN client | #vpn-client #rust #persian | VPN protocols; Zray core (local edits)",
 }
