@@ -1012,7 +1012,9 @@ mod dead_tests {
 
 #[cfg(test)]
 mod outbound_tests {
-    use super::{OUTBOUND_CAP, OutboundQueue, TxTokenImpl};
+    use super::{
+        OUTBOUND_CAP, OutboundQueue, TxTokenImpl, recycle_window_buffer, take_window_buffer,
+    };
     use smoltcp::phy::TxToken;
     use std::sync::Arc;
 
@@ -1060,5 +1062,21 @@ mod outbound_tests {
             "new frame reused a returned spare buffer"
         );
         drop(guard);
+    }
+
+    #[test]
+    fn write_buffer_pool_reuses_and_zeroes_buffers() {
+        let pool = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut buffer = take_window_buffer(&pool, 16);
+        buffer.copy_from_slice(&[7u8; 16]);
+        let ptr = buffer.as_ptr();
+        let capacity = buffer.capacity();
+        recycle_window_buffer(&pool, buffer);
+        let reused = take_window_buffer(&pool, 8);
+        assert_eq!(reused.len(), 8);
+        assert_eq!(reused.as_ptr(), ptr, "the pooled allocation was reused");
+        assert_eq!(reused.capacity(), capacity);
+        assert!(reused.iter().all(|byte| *byte == 0));
+        assert!(pool.lock().is_empty(), "the pooled buffer was taken");
     }
 }

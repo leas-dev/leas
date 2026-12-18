@@ -287,12 +287,65 @@ impl Visit for RetryVisitor {
     fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
 }
 
+/// 161 worst-case UTF-8 code points (4 bytes) so the dump's 160-char
+/// truncation still adds its ellipsis when the statement is longer.
+const STATEMENT_PREVIEW_BYTES: usize = 161 * 4;
+
+/// Fixed inline preview of the statement text: the dump truncates at 160
+/// chars anyway, so the per-event visitor never allocates a String.
+struct StatementPreview {
+    bytes: [u8; STATEMENT_PREVIEW_BYTES],
+    len: usize,
+}
+
+impl Default for StatementPreview {
+    fn default() -> Self {
+        Self {
+            bytes: [0; STATEMENT_PREVIEW_BYTES],
+            len: 0,
+        }
+    }
+}
+
+impl StatementPreview {
+    fn push_str(&mut self, value: &str) {
+        if self.len >= self.bytes.len() {
+            return;
+        }
+        let mut end = 0;
+        for (idx, ch) in value.char_indices() {
+            let next = idx + ch.len_utf8();
+            if self.len + next > self.bytes.len() {
+                break;
+            }
+            end = next;
+        }
+        if end > 0 {
+            self.bytes[self.len..self.len + end].copy_from_slice(&value.as_bytes()[..end]);
+            self.len += end;
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
+struct PreviewWriter<'a>(&'a mut StatementPreview);
+
+impl std::fmt::Write for PreviewWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.push_str(s);
+        Ok(())
+    }
+}
+
 /// Extracts query metrics from a `toasty::query` event.
 #[derive(Default)]
 struct QueryVisitor {
     duration_ms: f64,
     is_err: bool,
-    statement: Option<String>,
+    statement: Option<StatementPreview>,
 }
 impl Visit for QueryVisitor {
     fn record_f64(&mut self, field: &Field, value: f64) {
@@ -302,20 +355,18 @@ impl Visit for QueryVisitor {
     }
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "db.statement" {
-            // Still one String per attributed event: the visitor cannot hold
-            // the event's borrow, and the text is needed only if this sample
-            // becomes the slowest. The fold's method KEY is the alloc that
-            // went away; this copy is pre-existing and bounded by the event
-            // rate of a local SQLite handle.
-            self.statement = Some(value.to_owned());
+            self.statement
+                .get_or_insert_with(StatementPreview::default)
+                .push_str(value);
         }
     }
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        // toasty records `db.statement` and `error` through `field::display`,
-        // which arrives here as `format_args!` (the bare Display string);
-        // the statement copy is the same per-event capture as `record_str`.
         match field.name() {
-            "db.statement" => self.statement = Some(format!("{value:?}")),
+            "db.statement" => {
+                let preview = self.statement.get_or_insert_with(StatementPreview::default);
+                let mut writer = PreviewWriter(preview);
+                let _ = std::fmt::Write::write_fmt(&mut writer, format_args!("{value:?}"));
+            }
             "error" => self.is_err = true,
             _ => {}
         }
@@ -398,8 +449,12 @@ where
             })
             .unwrap_or(UNATTRIBUTED);
 
-        self.monitor
-            .fold_query(method, v.duration_ms, v.is_err, v.statement.as_deref());
+        self.monitor.fold_query(
+            method,
+            v.duration_ms,
+            v.is_err,
+            v.statement.as_ref().map(StatementPreview::as_str),
+        );
     }
 
     fn on_close(&self, id: span::Id, ctx: Context<'_, S>) {
@@ -413,6 +468,23 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn statement_preview_keeps_a_complete_utf8_prefix() {
+        let mut preview = super::StatementPreview::default();
+        let prefix = "x".repeat(super::STATEMENT_PREVIEW_BYTES - 1);
+        preview.push_str(&prefix);
+        preview.push_str("é and trailing");
+        assert_eq!(
+            preview.as_str(),
+            prefix,
+            "a split multi-byte char is not copied"
+        );
+        assert!(std::str::from_utf8(preview.as_str().as_bytes()).is_ok());
+
+        let mut long = super::StatementPreview::default();
+        long.push_str(&"a".repeat(200));
+        assert!(super::truncate(long.as_str(), 160).ends_with('…'));
+    }
     use super::*;
 
     #[test]
