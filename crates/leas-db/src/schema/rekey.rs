@@ -758,7 +758,11 @@ async fn read_protocols(
 /// measured beats untested, then the lower `RankLink::key`. The survivor keeps
 /// its traffic counters and `purge_reason`.
 async fn merge_collisions(tx: &mut impl toasty::Executor, losers: &[(i64, i64)]) -> Result<()> {
-    let weights = crate::endpoint_rank::protocol_weights(&mut *tx).await?;
+    let survivor_ids: Vec<ProtocolId> = losers
+        .iter()
+        .map(|&(_, survivor)| ProtocolId::new(survivor))
+        .collect();
+    let weights = crate::endpoint_rank::protocol_weights_for(&mut *tx, &survivor_ids).await?;
     for &(loser, survivor) in losers {
         let loser_links: Vec<crate::models_toasty::ProfileStats> =
             crate::models_toasty::ProfileStats::filter(toasty::stmt::in_list(

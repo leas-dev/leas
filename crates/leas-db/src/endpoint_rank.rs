@@ -1696,11 +1696,55 @@ pub(crate) async fn backfill_all(conn: &mut impl toasty::Executor) -> crate::Res
 pub(crate) async fn protocol_weights(
     conn: &mut impl toasty::Executor,
 ) -> crate::Result<HashMap<ProtocolId, ConfigWeight>> {
-    let protocols: Vec<Protocol> = Protocol::all().exec(conn).await?;
-    Ok(protocols
+    let rows = toasty::sql::query("SELECT DISTINCT protocol_id FROM profile_stats")
+        .exec(conn)
+        .await?;
+    let ids: Vec<ProtocolId> = rows
         .iter()
-        .map(|p| (p.id, weight_of_protocol(p)))
-        .collect())
+        .filter_map(|row| match row {
+            Value::Record(record) => record.fields.first().and_then(as_i64),
+            _ => None,
+        })
+        .map(ProtocolId::new)
+        .collect();
+    protocol_weights_for_ids(conn, &ids).await
+}
+
+async fn protocol_weights_for_ids(
+    conn: &mut impl toasty::Executor,
+    ids: &[ProtocolId],
+) -> crate::Result<HashMap<ProtocolId, ConfigWeight>> {
+    let mut weights = HashMap::new();
+    for chunk in ids.chunks(RANK_CHUNK) {
+        let id_list = chunk
+            .iter()
+            .map(|id| id.get().to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let rows = toasty::sql::query(format!(
+            "SELECT id, transport_type, security_type, security_sni, security_fp \
+             FROM protocols WHERE id IN ({id_list})"
+        ))
+        .exec(conn)
+        .await?;
+        for row in &rows {
+            let Value::Record(record) = row else { continue };
+            let field = |i: usize| record.fields.get(i);
+            let Some(id) = field(0).and_then(as_i64) else {
+                continue;
+            };
+            weights.insert(
+                ProtocolId::new(id),
+                weight_from_discriminators(
+                    field(1).and_then(as_text),
+                    field(2).and_then(as_text),
+                    field(3).and_then(as_text),
+                    field(4).and_then(as_text),
+                ),
+            );
+        }
+    }
+    Ok(weights)
 }
 
 /// Weights for the protocols a caller already names.
@@ -1712,14 +1756,7 @@ pub(crate) async fn protocol_weights_for(
     conn: &mut impl toasty::Executor,
     ids: &[ProtocolId],
 ) -> crate::Result<HashMap<ProtocolId, ConfigWeight>> {
-    let protocols: Vec<Protocol> =
-        Protocol::filter(toasty::stmt::in_list(Protocol::fields().id(), ids.to_vec()))
-            .exec(conn)
-            .await?;
-    Ok(protocols
-        .iter()
-        .map(|p| (p.id, weight_of_protocol(p)))
-        .collect())
+    protocol_weights_for_ids(conn, ids).await
 }
 
 /// Backfill rank rows for endpoints that have links but no row yet.
@@ -3230,5 +3267,173 @@ mod tests {
         // A second drain is a no-op — the set is empty.
         let drained = db.drain_dirty_ranks().await.expect("second drain");
         assert_eq!(drained, 0, "second drain has nothing to do");
+    }
+
+    #[tokio::test]
+    async fn protocol_weights_projects_only_referenced_protocols_with_typed_oracle() {
+        use crate::models_toasty::{
+            Endpoint, HostType, Latency, Security, TrafficStats, Transport,
+        };
+        use leas_proto::proto_spec::common::TransportConfig;
+        use leas_proto::proto_spec::{
+            ProtocolConfig, ProtocolKind, SecurityConfig, SecurityType, TransportType, VlessConfig,
+        };
+
+        fn protocol(
+            id: i64,
+            transport: TransportType,
+            security: SecurityType,
+            sni: Option<&str>,
+            fp: Option<&str>,
+        ) -> Protocol {
+            Protocol {
+                testability: 0,
+                reason_code: None,
+                id: ProtocolId::new(id),
+                sig: id,
+                proto_kind: ProtocolKind::Vless,
+                transport: Transport { r#type: transport },
+                security: Security {
+                    r#type: security,
+                    sni: sni.map(ToString::to_string),
+                    fp: fp.map(ToString::to_string),
+                    insecure: None,
+                },
+                config: toasty::Deferred::from(crate::codec::Bin(ProtocolConfig::Vless(
+                    VlessConfig {
+                        uuid: "00000000-0000-0000-0000-000000000000".to_string().into(),
+                        uuid_origin: None,
+                        security: SecurityConfig::default(),
+                        transport: TransportConfig::Tcp,
+                        encryption: None,
+                        flow: None,
+                        path: None,
+                        splice: None,
+                        remarks: None,
+                        mux: None,
+                    },
+                ))),
+                created_at: 0,
+                links: toasty::Deferred::default(),
+            }
+        }
+
+        let db = crate::Database::in_memory().await.expect("db");
+        let (domain, sub_domain) = Endpoint::derive_domain("h.example", HostType::Dns);
+        db.upsert_endpoint(&Endpoint {
+            id: EndpointId::new(1),
+            domain,
+            sub_domain,
+            port: 443,
+            ports: Vec::new(),
+            last_source: None,
+            manual_protocol_override: None,
+            resolved_at: None,
+            created_at: 0,
+            links: toasty::Deferred::default(),
+            group_links: toasty::Deferred::default(),
+        })
+        .await
+        .expect("endpoint");
+        let referenced = protocol(
+            1,
+            TransportType::XHttp,
+            SecurityType::Tls,
+            Some("sni.example"),
+            Some("chrome"),
+        );
+        let unreferenced = protocol(2, TransportType::Tcp, SecurityType::None, None, None);
+        let expected = weight_of_protocol(&referenced);
+        db.upsert_protocol(&referenced)
+            .await
+            .expect("referenced protocol");
+        db.upsert_protocol(&unreferenced)
+            .await
+            .expect("unreferenced protocol");
+        db.upsert_link(&ProfileStats {
+            protocol_id: ProtocolId::new(1),
+            endpoint_id: EndpointId::new(1),
+            last_used_at: None,
+            last_seen_at: 1,
+            latency: Latency::default(),
+            speed_bps: None,
+            error: None,
+            purge_reason: None,
+            stab_mask: 0,
+            stab_len: 0,
+            traffic: TrafficStats {
+                today_up: 0,
+                today_down: 0,
+                total_up: 0,
+                total_down: 0,
+            },
+            created_at: 0,
+            updated_at: 0,
+            version: 1,
+            protocol: toasty::Deferred::default(),
+            endpoint: toasty::Deferred::default(),
+        })
+        .await
+        .expect("link");
+
+        let mut conn = db.connection().await.expect("conn");
+        let weights = protocol_weights(&mut conn).await.expect("weights");
+        assert_eq!(
+            weights.len(),
+            1,
+            "unreferenced protocols must not be materialized for startup weights"
+        );
+        assert_eq!(weights.get(&ProtocolId::new(1)), Some(&expected));
+        assert!(!weights.contains_key(&ProtocolId::new(2)));
+    }
+
+    #[tokio::test]
+    async fn protocol_weights_for_chunks_ids_and_missing_stays_zero_weight() {
+        let db = crate::Database::in_memory().await.expect("db");
+        let mut conn = db.connection().await.expect("conn");
+        let values = (1000..=1400)
+            .map(|id| {
+                format!(
+                    "({id}, {id}, 'vless', 'x_http', 'tls', 'sni.example', 'chrome', NULL, X'00', 0, 0, NULL)"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        toasty::sql::statement(format!(
+            "INSERT INTO protocols (id, sig, proto_kind, transport_type, security_type, \
+             security_sni, security_fp, security_insecure, config, created_at, testability, \
+             reason_code) VALUES {values}"
+        ))
+        .exec(&mut conn)
+        .await
+        .expect("protocols");
+
+        let ids: Vec<ProtocolId> = (1000..=1400).map(ProtocolId::new).collect();
+        let weights = protocol_weights_for(&mut conn, &ids)
+            .await
+            .expect("weights");
+        assert_eq!(weights.len(), 401, "all ids across the chunk boundary");
+        let expected = weight_from_discriminators(
+            Some("x_http"),
+            Some("tls"),
+            Some("sni.example"),
+            Some("chrome"),
+        );
+        assert!(weights.values().all(|weight| *weight == expected));
+        assert_eq!(
+            weights
+                .get(&ProtocolId::new(999_999))
+                .copied()
+                .unwrap_or(ZERO_WEIGHT),
+            ZERO_WEIGHT,
+            "a missing protocol falls back to worst-case weight"
+        );
+        assert!(
+            protocol_weights_for(&mut conn, &[])
+                .await
+                .expect("empty")
+                .is_empty(),
+            "empty id list performs no protocol read"
+        );
     }
 }
